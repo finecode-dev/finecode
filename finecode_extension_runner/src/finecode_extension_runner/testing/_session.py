@@ -131,7 +131,7 @@ class Session:
             wal_run_id=str(uuid.uuid4()),
         )
         with run_action_service.public_run_errors():
-            return await run_action_service.run_action(
+            raw_result = await run_action_service.run_action(
                 action_def=action_def,
                 payload=payload,
                 meta=meta,
@@ -141,6 +141,11 @@ class Session:
                 progress_sender=self.progress,
                 partial_result_observer=self.partial_results,
             )
+            if isinstance(raw_result, run_action_service.SeparateRunOutcome):
+                return run_action_service.separate_outcome_to_value(
+                    action_name, raw_result
+                )
+            return raw_result
 
     async def run_handlers(
         self,

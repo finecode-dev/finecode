@@ -1146,7 +1146,16 @@ async def run_action(server: ErServer, params: dict | None) -> dict:
             }
 
     result_by_format = response.to_dict()["result_by_format"]
-    if not result_by_format and options_schema.partial_result_token is not None:
+    extra: dict[str, typing.Any] = {}
+    if response.separate_partial_type:
+        # A stop is final here, not a stream; "none" is decided by the WM.
+        # Never "streamed" for these runs.
+        status = "stopped" if response.final_outcome == "stop" else "success"
+        extra = {
+            "separatePartialType": True,
+            "finalOutcome": response.final_outcome,
+        }
+    elif not result_by_format and options_schema.partial_result_token is not None:
         status = "streamed"
     converted_result_by_format = {
         fmt: convert_path_keys(result) if isinstance(result, dict) else result
@@ -1167,6 +1176,7 @@ async def run_action(server: ErServer, params: dict | None) -> dict:
         "resultByFormat": converted_result_by_format,
         "returnCode": response.return_code,
         "subtreeStopped": _verdict_of(top_ledgers),
+        **extra,
     }
 
 
@@ -1282,7 +1292,14 @@ async def run_handlers(server: ErServer, params: dict | None) -> dict:
         }
 
     result_by_format = response.result_by_format
-    if not result_by_format and options_schema.partial_result_token is not None:
+    extra: dict[str, typing.Any] = {}
+    if response.separate_partial_type:
+        status = "stopped" if response.final_outcome == "stop" else "success"
+        extra = {
+            "separatePartialType": True,
+            "finalOutcome": response.final_outcome,
+        }
+    elif not result_by_format and options_schema.partial_result_token is not None:
         status = "streamed"
     converted_result_by_format = {
         fmt: convert_path_keys(result) if isinstance(result, dict) else result
@@ -1305,6 +1322,7 @@ async def run_handlers(server: ErServer, params: dict | None) -> dict:
         "returnCode": response.return_code,
         "context": response.context,
         "subtreeStopped": _verdict_of(top_ledgers),
+        **extra,
     }
 
 
@@ -1334,6 +1352,23 @@ async def get_payload_schemas_cmd(server: ErServer, _params: dict | None) -> dic
     return services.get_payload_schemas(server._runner_context)
 
 
+def _render_merged(
+    result_formats: list[typing.Literal["json", "string"]],
+    merged: code_action.RunActionResult | None,
+) -> dict[str, typing.Any]:
+    result_by_format: dict[str, typing.Any] = {}
+    if merged is not None:
+        if "json" in result_formats:
+            result_by_format["json"] = dataclasses.asdict(merged)
+        if "string" in result_formats:
+            rendered = run_action_service.action_result_to_run_action_response(
+                merged, ["string"]
+            )
+            assert rendered.result_by_format is not None
+            result_by_format.update(rendered.result_by_format)
+    return result_by_format
+
+
 async def merge_results_cmd(
     server: ErServer, params: dict[str, typing.Any] | None
 ) -> dict[str, typing.Any]:
@@ -1349,20 +1384,10 @@ async def merge_results_cmd(
             results=results,
             runner_context=server._runner_context,
         )
-        result_by_format: dict[str, typing.Any] = {}
-        if merged is not None:
-            result_formats: list[typing.Literal["json", "string"]] = params.get(
-                "resultFormats", ["json"]
-            )
-            if "json" in result_formats:
-                result_by_format["json"] = dataclasses.asdict(merged)
-            if "string" in result_formats:
-                rendered = run_action_service.action_result_to_run_action_response(
-                    merged, ["string"]
-                )
-                assert rendered.result_by_format is not None
-                result_by_format.update(rendered.result_by_format)
-        return {"resultByFormat": result_by_format}
+        result_formats: list[typing.Literal["json", "string"]] = params.get(
+            "resultFormats", ["json"]
+        )
+        return {"resultByFormat": _render_merged(result_formats, merged)}
     except Exception as exception:
         logger.exception(f"Merge results error: {exception}")
         return {"error": str(exception)}
@@ -1502,7 +1527,8 @@ def create_er_server(wal_writer: er_wal.ErWalWriter | None = None) -> ErServer:
 
     def send_partial_result(
         token: int | str,
-        partial_result: code_action.RunActionResult,
+        partial_result: code_action.RunActionResult
+        | code_action.RunActionPartialResult,
         result_formats: list[str] | None = None,
     ) -> None:
         _formats = result_formats or ["json"]
@@ -1511,11 +1537,15 @@ def create_er_server(wal_writer: er_wal.ErWalWriter | None = None) -> ErServer:
             result_by_format["json"] = dataclasses.asdict(partial_result)
         if "string" in _formats:
             text = partial_result.to_text()
+            # Separate-type partials carry no coverage, so there is no
+            # unhandled block to render for them.
+            unhandled_block = (
+                coverage_sink.render_unhandled_block(partial_result.unhandled)
+                if isinstance(partial_result, code_action.RunActionResult)
+                else ""
+            )
             # The streamed-partial twin of the final-result render in
             # action_result_to_run_action_response — bounded, omitted when clean.
-            unhandled_block = coverage_sink.render_unhandled_block(
-                partial_result.unhandled
-            )
             if isinstance(text, _textstyler.StyledText):
                 if unhandled_block:
                     text.append(unhandled_block)

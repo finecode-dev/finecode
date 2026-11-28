@@ -127,6 +127,8 @@ class _ScriptedProxyCtx:
         self.responses: list[RunActionResponse] = []
         if responses is not None:
             self.responses.extend(responses)
+        # A result-typed slot decides no separate final.
+        self.slot_final: None = None
         self._exit_error = exit_error
         self.exited = False
         # Scripted production is queued eagerly, and ended like the real
@@ -243,7 +245,7 @@ async def test_service_yields_stream_while_producer_is_still_running(
         rest = await asyncio.wait_for(_drain_it(it), timeout=5)
         assert rest == []
         final = await asyncio.wait_for(stream.final_result(), timeout=5)
-        assert final == {"returnCode": 0}
+        assert final == {"returnCode": 0, "slotFinals": {}}
 
 
 async def test_service_error_surfaces_only_after_its_prefix(
@@ -418,7 +420,7 @@ def _make_matrix_action(*, interpreters: list[str]) -> domain.Action:
 
 
 def _make_matrix_project() -> typing.Any:
-    return types.SimpleNamespace(dir_path=pathlib.Path("/fake/project"))
+    return types.SimpleNamespace(dir_path=pathlib.Path("/fake/project"), actions=[])
 
 
 def _scripted_matrix_dispatch(

@@ -30,6 +30,7 @@ from finecode.wm_server.services.run_service import (
     matrix_runner,
     matrix_streaming,
     run_with_partial_results,
+    separate_final,
     start_required_environments,
 )
 from finecode.wm_server.utils import stream_completion
@@ -41,6 +42,7 @@ class StreamFinal(typing.TypedDict):
     """Final data carried by a completed direct-service run."""
 
     returnCode: int
+    slotFinals: dict[str, separate_final.SlotResult]
 
 
 class PartialResultsStream:
@@ -63,6 +65,7 @@ class PartialResultsStream:
             stream_completion.CompletionStream[domain.ProgressRawValue] | None
         ) = stream_completion.CompletionStream() if with_progress else None
         self._outcome: stream_completion.TerminalOutcome[StreamFinal] | None = None
+        self._slot_finals: dict[str, separate_final.SlotResult] = {}
         self._done = asyncio.Event()
 
     @property
@@ -101,7 +104,10 @@ class PartialResultsStream:
         if isinstance(outcome, stream_completion.RunInterrupted):
             raise outcome.error
         if isinstance(outcome, stream_completion.RunSucceeded):
-            return {"returnCode": outcome.response["returnCode"]}
+            return {
+                "returnCode": outcome.response["returnCode"],
+                "slotFinals": outcome.response.get("slotFinals", {}),
+            }
         raise ActionRunFailed("stream finished without a terminal outcome")
 
 
@@ -374,6 +380,11 @@ async def run_action_with_partial_results(
             action_def = next(
                 (a for a in project.actions if a.name == action_name), None
             )
+            if action_def is not None and action_def.canonical_source is None:
+                await proxy_utils.ensure_action_metadata(
+                    action_def, project, ws_context, selected_envs=selected_envs
+                )
+            separate_action = separate_final.is_separate_action(action_def)
             if action_def is not None and matrix_runner.is_matrixed(action_def):
                 logger.trace(
                     f"partial_results: run_one (matrixed) start project={project.name}"
@@ -383,13 +394,14 @@ async def run_action_with_partial_results(
                 async def _on_partial(
                     interpreter_canonical: str, result_by_format: dict
                 ) -> None:
-                    stream._partials.append(
-                        {
-                            "project": str(project.dir_path),
-                            "interpreter": interpreter_canonical,
-                            "resultByFormat": result_by_format,
-                        }
-                    )
+                    entry: dict[str, typing.Any] = {
+                        "project": str(project.dir_path),
+                        "interpreter": interpreter_canonical,
+                        "resultByFormat": result_by_format,
+                    }
+                    if separate_action:
+                        entry["separatePartialType"] = True
+                    stream._partials.append(entry)
 
                 async def _on_prefix(
                     fence: stream_completion.PrefixFence,
@@ -416,6 +428,12 @@ async def run_action_with_partial_results(
                     origin=origin,
                 )
                 return_codes.append(matrix_return_code)
+                if separate_action:
+                    combined_rbf: dict[str, typing.Any] = dict(_combined_rbf)
+                    stream._slot_finals[str(project.dir_path)] = {
+                        "resultByFormat": combined_rbf,
+                        "returnCode": matrix_return_code,
+                    }
                 return
 
             partial_count = 0
@@ -453,12 +471,13 @@ async def run_action_with_partial_results(
                         )
                         # event.value is a result_by_format envelope {"json": ...}
                         # already filtered to requested formats by the ER.
-                        stream._partials.append(
-                            {
-                                "project": str(project.dir_path),
-                                "resultByFormat": event.value,
-                            }
-                        )
+                        entry: dict[str, typing.Any] = {
+                            "project": str(project.dir_path),
+                            "resultByFormat": event.value,
+                        }
+                        if separate_action:
+                            entry["separatePartialType"] = True
+                        stream._partials.append(entry)
                     logger.trace(
                         f"partial_results: partial iteration done for project={project.name}, got {partial_count} partials"
                     )
@@ -477,10 +496,22 @@ async def run_action_with_partial_results(
                         aggregator.on_progress(project.name, event.value)
 
                 async with asyncio.TaskGroup() as forward_tg:
-                    forward_tg.create_task(_forward_partials())
-                    forward_tg.create_task(_forward_progress())
+                    _ = forward_tg.create_task(_forward_partials())
+                    _ = forward_tg.create_task(_forward_progress())
 
             # Responses collected by the context manager from runner tasks
+            if separate_action:
+                slot = ctx.slot_final
+                if slot is None:
+                    raise ActionRunFailed(
+                        f"Run of {action_name} in {project.dir_path} produced "
+                        "no separate-partial-type final result"
+                    )
+                stream._slot_finals[str(project.dir_path)] = separate_final.slot_result(
+                    slot
+                )
+                return_codes.append(slot.return_code)
+                return
             for resp in ctx.responses:
                 if resp.status == "streamed":
                     return_codes.append(resp.return_code)
@@ -538,7 +569,10 @@ async def run_action_with_partial_results(
         else:
             stream._finish(
                 stream_completion.RunSucceeded(
-                    StreamFinal(returnCode=max(return_codes) if return_codes else 0)
+                    StreamFinal(
+                        returnCode=max(return_codes) if return_codes else 0,
+                        slotFinals=dict(stream._slot_finals),
+                    )
                 )
             )
 

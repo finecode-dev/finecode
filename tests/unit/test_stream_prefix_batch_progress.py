@@ -98,8 +98,9 @@ async def test_direct_progress_completes_prefix_before_response(
         params: typing.Any = None,
         timeout: float | None = None,
         on_response: typing.Any | None = None,
+        await_reply_after_cancel: typing.Any | None = None,
     ) -> typing.Any:
-        _ = (method, params, timeout)
+        _ = (method, params, timeout, await_reply_after_cancel)
         assert on_response is not None
         admit_runner_progress(
             runner,

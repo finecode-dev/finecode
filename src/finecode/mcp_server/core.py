@@ -47,6 +47,19 @@ from finecode.wm_server import wm_lifecycle
 __all__ = ["ToolService", "prepare_wm"]
 
 
+def _value_is_marked(value: typing.Any) -> bool:
+    """Whether a partial notification value carries the separate-type marker."""
+    if not isinstance(value, dict):
+        return False
+    if value.get("separatePartialType") is True:
+        return True
+    results = value.get("results")
+    return isinstance(results, dict) and any(
+        isinstance(entry, dict) and entry.get("separatePartialType") is True
+        for entry in results.values()
+    )
+
+
 def prepare_wm(workdir: pathlib.Path, port_file: pathlib.Path | None) -> int:
     """Start or discover the WM server and wait until it accepts connections.
 
@@ -81,6 +94,9 @@ class ToolService:
         self._tool_name_to_source: dict[str, str] = {}
         self._partial_result_queues: dict[str, asyncio.Queue[JsonValue]] = {}
         self._progress_queues: dict[str, asyncio.Queue[ProgressValue]] = {}
+        # Tokens whose notifications carried a separate-partial-type marker.
+        # Marked runs drain every queued partial before returning.
+        self._marked_tokens: set[str] = set()
         self._held_questions: dict[int | str, asyncio.Task[QuestionResult]] = {}
         self._ending_questions: list[asyncio.Task[QuestionResult]] = []
 
@@ -422,6 +438,8 @@ class ToolService:
             if token and value is not None:
                 queue = self._partial_result_queues.get(token)
                 if queue is not None:
+                    if _value_is_marked(value):
+                        self._marked_tokens.add(token)
                     queue.put_nowait(typing.cast(JsonValue, value))
 
         self._client.on_notification("actions/partialResult", _on_partial_result)
@@ -571,6 +589,9 @@ class ToolService:
             try:
                 while True:
                     value = await queue.get()
+                    if value is None:
+                        # End of a separate-partial-type run's partials.
+                        return
                     await self._effects.partial_result(value)
             except asyncio.CancelledError:
                 pass
@@ -598,10 +619,22 @@ class ToolService:
         try:
             result = await result_task
         finally:
-            # Yield to let any notification handler tasks that were scheduled
-            # concurrently with result_task completion finish enqueuing their
-            # values.
-            await asyncio.sleep(0)
+            # No yield is needed before reading the queue or the marker: the WM
+            # client creates each notification's handler task before it
+            # resolves the response that follows, tasks run in FIFO order, and
+            # _on_partial_result enqueues and marks without awaiting. So every
+            # partial sent before the response is already queued and marked by
+            # the time result_task completes. Unmarked runs forward partials on
+            # a best-effort basis only; their final data is the merged result.
+            if token in self._marked_tokens:
+                # A separate-partial-type run forwards every queued partial, in
+                # order, before the tool returns. The server sends nothing for
+                # this token after the response, so an end marker behind the
+                # queued partials lets the forwarder, the only consumer, finish
+                # its send in flight and the rest. _on_partial_result never
+                # enqueues None, so None is free to be the marker.
+                queue.put_nowait(None)
+                _ = await asyncio.gather(forward_task, return_exceptions=True)
             forward_task.cancel()
             progress_forward_task.cancel()
             await asyncio.gather(
@@ -609,6 +642,7 @@ class ToolService:
             )
             self._partial_result_queues.pop(token, None)
             self._progress_queues.pop(progress_token, None)
+            self._marked_tokens.discard(token)
         # Expose the WM's type-safely merged results, flattening
         # {project: {actionSource: {resultByFormat, returnCode}}} to the
         # {project: resultByFormat} shape MCP reports.

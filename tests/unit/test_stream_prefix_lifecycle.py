@@ -51,6 +51,8 @@ class _FakeStreamingCtx:
         self._partials = partials
         self.responses = responses
         self.progress: None = None
+        # A result-typed slot decides no separate final.
+        self.slot_final: None = None
 
     def __aiter__(self) -> typing.AsyncIterator[dict[str, typing.Any]]:
         async def _gen() -> typing.AsyncIterator[dict[str, typing.Any]]:

@@ -32,6 +32,10 @@ class ProjectExecutor:
     def __init__(self, ws_context: context.WorkspaceContext) -> None:
         self._ws_context = ws_context
 
+    @property
+    def ws_context(self) -> context.WorkspaceContext:
+        return self._ws_context
+
     def _find_action_name(
         self, action_source: str, project: domain.CollectedProject
     ) -> str | None:
@@ -79,6 +83,7 @@ class ProjectExecutor:
         selected_envs: set[str] | None = None,
         *,
         origin: elicitation_bridge.RunDispatchOrigin | None,
+        partial_type_check: dict[str, typing.Any] | None = None,
     ) -> RunActionResponse:
         if orchestration_depth >= policy.max_recursion_depth:
             raise ActionRunFailed(
@@ -109,6 +114,7 @@ class ProjectExecutor:
             allow_no_handlers=allow_no_handlers,
             selected_envs=selected_envs,
             origin=origin,
+            partial_type_check=partial_type_check,
         )
 
     @contextlib.asynccontextmanager
@@ -128,6 +134,7 @@ class ProjectExecutor:
         *,
         origin: elicitation_bridge.RunDispatchOrigin | None,
         delegated_progress_limit: int | None = None,
+        partial_type_check: dict[str, typing.Any] | None = None,
     ) -> collections.abc.AsyncIterator[proxy_utils.RunWithPartialResultsContext]:
         if orchestration_depth >= policy.max_recursion_depth:
             raise ActionRunFailed(
@@ -156,5 +163,6 @@ class ProjectExecutor:
             wal_writer=self._ws_context.wal_writer,
             origin=origin,
             delegated_progress_limit=delegated_progress_limit,
+            partial_type_check=partial_type_check,
         ) as ctx:
             yield ctx

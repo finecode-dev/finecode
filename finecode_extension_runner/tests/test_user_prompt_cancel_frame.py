@@ -2,7 +2,9 @@
 
 REQUIREMENT: when a handler stops waiting for ``ask_choice`` the WM is told, so
 the question leaves the user's screen. No other request the runner makes to the
-WM carries a cancel: the WM keeps serving those, and a stray cancel would turn a
+WM carries a cancel, except delegated runs (``finecode/runActionInProject`` and
+``finecode/runActionInWorkspace``), whose cancellation is covered in
+``test_delegated_call_cancellation.py``: the WM keeps serving those, and a stray cancel would turn a
 caller's timeout or teardown into lost work.
 """
 
@@ -75,9 +77,7 @@ async def test_cancelled_question_writes_one_cancel_for_its_request() -> None:
     ]
 
 
-@pytest.mark.parametrize(
-    "method", ["finecode/runActionInProject", "finecode/elicitAvailability"]
-)
+@pytest.mark.parametrize("method", ["finecode/elicitAvailability"])
 async def test_cancelling_any_other_request_writes_no_cancel(method: str) -> None:
     server, transport = _server()
     send = er_server.make_wm_request_sender(server)

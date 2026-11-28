@@ -28,6 +28,7 @@ import prompt_toolkit.input
 import prompt_toolkit.output
 from loguru import logger
 
+from finecode.cli_app.stderr_line import StderrLine
 from finecode.wm_client import RequestEndedWithoutAnswer
 from finecode.wm_server.runner import elicitation_bridge
 
@@ -133,6 +134,7 @@ class TerminalQuestions:
         prompt_input: prompt_toolkit.input.Input | None = None,
         prompt_output: prompt_toolkit.output.Output | None = None,
         fallback_margin_sec: float = 5.0,
+        stderr_line: StderrLine | None = None,
     ) -> None:
         self._prompt_idle = prompt_idle
         self._discard_pending_input = discard_pending_input
@@ -140,6 +142,7 @@ class TerminalQuestions:
         self._prompt_input = prompt_input
         self._prompt_output = prompt_output
         self._fallback_margin_sec = fallback_margin_sec
+        self._stderr_line = stderr_line
         self._held: dict[int | str, _HeldQuestion] = {}
         self._queue: list[_HeldQuestion] = []
         self._pump: asyncio.Task[None] | None = None
@@ -291,6 +294,8 @@ class TerminalQuestions:
 
             self._discard_pending_input()
             held.shown = True
+            if self._stderr_line is not None:
+                self._stderr_line.before_other_output()
             click.echo("", err=True)
             click.echo(click.style(_escape_message(held.message), bold=True), err=True)
             if held.kind == "choice":

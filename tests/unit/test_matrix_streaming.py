@@ -46,11 +46,11 @@ def _make_matrix_action(*, interpreters: list[str]) -> domain.Action:
 def _make_project() -> typing.Any:
     """A minimal stand-in for a ``domain.CollectedProject``.
 
-    ``run_matrix_with_partial_results`` only ever reads ``project.dir_path``
-    off it (it forwards ``action`` separately), so a lightweight namespace is
-    enough — no need to build a full collected project.
+    The variant kind comes from the action's ``separate_partial_type`` mark,
+    so the stub carries an (empty) action list like a project with no marked
+    action, besides the ``dir_path`` the fan-out reads.
     """
-    return types.SimpleNamespace(dir_path=pathlib.Path("/fake/project"))
+    return types.SimpleNamespace(dir_path=pathlib.Path("/fake/project"), actions=[])
 
 
 class _FakeCtx:

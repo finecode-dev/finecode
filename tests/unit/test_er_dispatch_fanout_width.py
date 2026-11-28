@@ -13,11 +13,12 @@ import pathlib
 
 import pytest
 
+from finecode_jsonrpc import JsonRpcHandlerError
+
 from finecode.wm_server import context
 from finecode.wm_server import testing as wm_testing
 from finecode.wm_server.runner import _internal_client_types
 from finecode.wm_server.services.run_service import er_dispatch
-from finecode.wm_server.services.run_service.exceptions import ActionRunFailed
 
 _CANONICAL_SOURCE = "test.actions.TestAction"
 
@@ -91,11 +92,13 @@ async def test_depth_limit_is_enforced_on_the_back_channel(
         ws_context=ws_context,
     )
 
-    with pytest.raises(ActionRunFailed) as exc_info:
+    # The back-channel rewraps every failure as a coded reply that also carries
+    # the subtree verdict; the depth message must survive the rewrap.
+    with pytest.raises(JsonRpcHandlerError) as exc_info:
         await er_dispatch._BridgeHandlers().run_action_in_workspace(
             runner=runner,
             params=_make_params(orchestration_depth=8),
             ws_context=ws_context,
         )
 
-    assert "Orchestration depth 8 reached limit 8" in str(exc_info.value)
+    assert "Orchestration depth 8 reached limit 8" in exc_info.value.message

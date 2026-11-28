@@ -720,6 +720,11 @@ Each `yield`ed value is treated as a partial result. The framework:
 
 The final accumulated result becomes the action's return value. If no value is accumulated (generator yields nothing), the result is `None`.
 
+An action that declares a separate partial-result type (`PARTIAL_RESULT_TYPE`)
+refuses async-generator handlers: the generator is closed before its first item
+and the run fails naming the action and the handler. Stream explicit sends from a
+coroutine handler instead, and give the partial type its own `update()`.
+
 ### Pattern: yield before blocking
 
 For handlers that start a server or watcher and then block indefinitely, yield the result as soon as the resource is ready, then enter the blocking loop:
@@ -767,6 +772,19 @@ Both checks happen in the same place in `execute_action_handler` (`finecode_exte
 ### Sub-action partial results
 
 Calling `run_action(sub_action, ...)` discards all intermediate yields — only the final accumulated result is returned. To receive intermediate yields from a sub-action, use `run_action_iter(sub_action, ...)` instead. The queue path above is what makes this work.
+
+### Separate partial-result types
+
+An action with a declared `PARTIAL_RESULT_TYPE` (a dataclass based on
+`RunActionPartialResult`) streams a side channel: sends are checked against the
+declared type at the `send` call, never folded into the final result, and never
+carrying coverage. Same-type sends in one window fold with the type's own
+`update()`; a send of a different concrete type flushes the window first. A
+`RunActionWithPartialResultsContext` run context is refused for these actions at
+load. The ER reply carries the final value with its outcome (`stop`, `returned`
+or `none`); the WM takes that reply as the final result, marks each partial
+notification with `"separatePartialType": true`, and never merges partials into
+the final result.
 
 ### MCP real-time streaming
 

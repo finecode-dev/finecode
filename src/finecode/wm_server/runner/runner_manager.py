@@ -1831,6 +1831,7 @@ def propagate_action_meta(
             action.meta_from_cache = resolved.meta_from_cache
             action.scope = resolved.scope
             action.runs_concurrently = resolved.runs_concurrently
+            action.separate_partial_type = resolved.separate_partial_type
             if action.parent_action_source is None:
                 action.parent_action_source = resolved.parent_action_source
             if action.language is None:
@@ -1953,6 +1954,7 @@ async def refresh_runner_action_meta(
                     action.file_loc = meta.get("fileLoc")
 
             action.runs_concurrently = meta["runs_concurrently"]
+            action.separate_partial_type = bool(meta.get("separatePartialType", False))
             action.scope = domain.ActionScope(meta["scope"])
 
             # Scope and other class-level attributes are identical across every

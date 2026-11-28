@@ -21,7 +21,9 @@ class _RecordingSender:
     def __init__(self) -> None:
         self.results: list[RunAgentTaskRunResult] = []
 
-    async def send(self, result: code_action.RunActionResult) -> None:
+    async def send(
+        self, result: code_action.RunActionResult | code_action.RunActionPartialResult
+    ) -> None:
         self.results.append(typing.cast(RunAgentTaskRunResult, result))
 
 
@@ -88,7 +90,10 @@ def test_sender_failure_is_swallowed_but_cancellation_propagates() -> None:
         def __init__(self, failure: Exception | asyncio.CancelledError) -> None:
             self.failure = failure
 
-        async def send(self, result: code_action.RunActionResult) -> None:
+        async def send(
+            self,
+            result: code_action.RunActionResult | code_action.RunActionPartialResult,
+        ) -> None:
             _ = result
             raise self.failure
 

@@ -12,7 +12,10 @@ from finecode.wm_server.services.action_meta_cache import (
     resolve_unresolved as resolve_unresolved_metadata,
 )
 
-from . import er_dispatch  # noqa: F401
+from . import (
+    er_dispatch,  # noqa: F401
+    separate_final,
+)
 from .exceptions import ActionRunFailed, StartingEnvironmentsFailed
 from .execution_scopes import OrchestrationPolicy
 from .project_executor import ProjectExecutor
@@ -42,5 +45,6 @@ __all__ = [
     "resolve_unresolved_metadata",
     "run_actions_in_projects",
     "run_with_partial_results",
+    "separate_final",
     "start_required_environments",
 ]

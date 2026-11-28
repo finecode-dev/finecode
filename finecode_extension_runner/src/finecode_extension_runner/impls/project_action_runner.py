@@ -210,6 +210,70 @@ def dispatch_partial_result_from_wm(token: int | str, value: dict[str, Any]) -> 
         queue.put_nowait(value)
 
 
+def _check_same_env_partial_match(
+    action_name: str,
+    action_class: type | None,
+    expected: type | None,
+) -> None:
+    """Match a same-env parent ref against the child class.
+
+    The rule of ``partialTypeCheck`` applied to classes: the expected type
+    must name a class in the child's declared MRO, strictly between the
+    declared type and ``RunActionPartialResult``. Runs nothing on mismatch.
+    """
+    declared = getattr(action_class, "PARTIAL_RESULT_TYPE", None)
+    if expected is None and declared is None:
+        return
+    expected_name = (
+        f"{expected.__module__}.{expected.__qualname__}"
+        if expected is not None
+        else None
+    )
+    try:
+        run_action_service.check_partial_type_names(
+            action_name, declared, expected_name
+        )
+    except run_action_service.ActionFailedException as exc:
+        raise iprojectactionrunner.ActionRunFailed(exc.message) from exc
+
+
+class _ActionRunIteratorImpl(typing.Generic[ResultT]):
+    """Object implementing ``ActionRunIterator`` around a private generator."""
+
+    def __init__(
+        self,
+        gen: collections.abc.AsyncGenerator[ResultT, None],
+        outbox: dict[str, typing.Any] | None = None,
+    ) -> None:
+        self._gen = gen
+        self._exhausted = False
+        self._outbox = outbox if outbox is not None else {}
+
+    def __aiter__(self) -> _ActionRunIteratorImpl[ResultT]:
+        return self
+
+    async def __anext__(self) -> ResultT:
+        try:
+            return await self._gen.__anext__()
+        except StopAsyncIteration:
+            self._exhausted = True
+            raise
+
+    async def aclose(self) -> None:
+        await self._gen.aclose()
+
+    def final_result(self) -> ResultT:
+        # The separate-type final, recorded by the iterator body at normal
+        # end. An aclose() after exhaustion keeps it; anything else — before
+        # the end, an early aclose, a cancellation, a failed child, or a
+        # result-typed child — leaves the box empty.
+        if self._exhausted and "final" in self._outbox:
+            return typing.cast(ResultT, self._outbox["final"])
+        raise iprojectactionrunner.FinalResultUnavailable(
+            "final_result() is not available for this action"
+        )
+
+
 class ProjectActionRunnerImpl(iprojectactionrunner.IProjectActionRunner):
     """Calls the WM back-channel finecode/runActionInProject.
 
@@ -222,7 +286,12 @@ class ProjectActionRunnerImpl(iprojectactionrunner.IProjectActionRunner):
         self,
         send_request_to_wm: Callable[[str, dict], Awaitable[Any]],
         run_action_func: Callable[
-            ..., collections.abc.Awaitable[code_action.RunActionResult | None]
+            ...,
+            collections.abc.Awaitable[
+                code_action.RunActionResult
+                | run_action_service.SeparateRunOutcome
+                | None
+            ],
         ],
         actions_getter: Callable[[], dict[str, domain.ActionDeclaration]],
         current_env_name_getter: Callable[[], str],
@@ -315,6 +384,7 @@ class ProjectActionRunnerImpl(iprojectactionrunner.IProjectActionRunner):
                 source=action_def.source,
                 result_type=cls.RESULT_TYPE,
                 action_type=cls,
+                partial_result_type=cls.PARTIAL_RESULT_TYPE,
             )
 
         # Everything not resolved locally may live in another env. A WM
@@ -346,6 +416,7 @@ class ProjectActionRunnerImpl(iprojectactionrunner.IProjectActionRunner):
                 # only resolves in the env owning the class (docs/wm-er-protocol.md).
                 source=canonical_source,
                 result_type=parent_action_type.RESULT_TYPE,
+                partial_result_type=parent_action_type.PARTIAL_RESULT_TYPE,
             )
 
         return result
@@ -402,6 +473,10 @@ class ProjectActionRunnerImpl(iprojectactionrunner.IProjectActionRunner):
                 result = await self._run_action_func(
                     action_def, payload, meta, caller_kwargs=caller_kwargs
                 )
+                if isinstance(result, run_action_service.SeparateRunOutcome):
+                    result = run_action_service.separate_outcome_to_value(
+                        action_def.name, result
+                    )
             if result is None:
                 raise iprojectactionrunner.ActionRunFailed(
                     f"Action '{action_def.name}' returned no result"
@@ -481,7 +556,7 @@ class ProjectActionRunnerImpl(iprojectactionrunner.IProjectActionRunner):
         coverage_sink.deposit_from(result)
         return result
 
-    async def run_action_iter(
+    def run_action_iter(
         self,
         action_type: iprojectactionrunner.ActionRef,
         payload: PayloadT,
@@ -489,7 +564,29 @@ class ProjectActionRunnerImpl(iprojectactionrunner.IProjectActionRunner):
         caller_kwargs: code_action.CallerRunContextKwargs | None = None,
         *,
         progress: code_action.ProgressContext | None = None,
-    ) -> collections.abc.AsyncIterator[ResultT]:
+    ) -> iprojectactionrunner.ActionRunIterator[typing.Any, ResultT]:
+        """Stream partial results; see ``IProjectActionRunner.run_action_iter``."""
+        outbox: dict[str, typing.Any] = {}
+        gen = self._run_action_iter_impl(
+            action_type,
+            payload,
+            meta,
+            caller_kwargs,
+            progress=progress,
+            _outbox=outbox,
+        )
+        return _ActionRunIteratorImpl[ResultT](gen, outbox)
+
+    async def _run_action_iter_impl(
+        self,
+        action_type: iprojectactionrunner.ActionRef,
+        payload: PayloadT,
+        meta: code_action.RunActionMeta,
+        caller_kwargs: code_action.CallerRunContextKwargs | None = None,
+        *,
+        progress: code_action.ProgressContext | None = None,
+        _outbox: dict[str, typing.Any] | None = None,
+    ) -> collections.abc.AsyncGenerator[ResultT, None]:
         work_slots.ensure_outside_scope(f"dispatching action {action_type.source}")
         global _last_wm_token
 
@@ -508,6 +605,10 @@ class ProjectActionRunnerImpl(iprojectactionrunner.IProjectActionRunner):
             progress_sender: code_action.ProgressSender | None = None
             if forwarder is not None:
                 progress_sender = typing.cast(code_action.ProgressSender, forwarder)
+            ref_partial = action_type.partial_result_type
+            _check_same_env_partial_match(
+                action_def.name, action_type.action_type, ref_partial
+            )
             task = asyncio.ensure_future(
                 self._run_action_func(
                     action_def,
@@ -529,12 +630,25 @@ class ProjectActionRunnerImpl(iprojectactionrunner.IProjectActionRunner):
                     if item is _SENTINEL:
                         break
                     result = typing.cast(ResultT, item)
-                    # Per yield: there is no final result object on
-                    # this path, so each partial carries its own coverage forward.
-                    coverage_sink.deposit_from(result)
+                    if ref_partial is None:
+                        # Per yield: there is no final result object on
+                        # this path, so each partial carries its own coverage forward.
+                        # Separate-type partials carry no coverage of their own;
+                        # the final's coverage is deposited once at normal end.
+                        coverage_sink.deposit_from(result)
                     yield result  # type: ignore[misc]
                 with run_action_service.public_run_errors():
-                    await task
+                    task_outcome = await task
+                    if ref_partial is not None:
+                        final_value = run_action_service.separate_outcome_to_value(
+                            action_source,
+                            typing.cast(
+                                run_action_service.SeparateRunOutcome, task_outcome
+                            ),
+                        )
+                        coverage_sink.deposit_from(final_value)
+                        if _outbox is not None:
+                            _outbox["final"] = final_value
             finally:
                 # The forwarder is closed and drained before any await, so a
                 # second cancellation cannot re-enable it. A child task still
@@ -610,6 +724,20 @@ class ProjectActionRunnerImpl(iprojectactionrunner.IProjectActionRunner):
         traceparent = er_telemetry.get_current_traceparent()
         ledger = delegation_ledger.current()
         child_call = ledger.open_call() if ledger is not None else None
+        # The parent's expectation for the child's partial type.
+        # Sent on every run_action_iter call; run_action calls do not send it.
+        ref_partial = action_type.partial_result_type
+        if ref_partial is None:
+            expected_partial_name = None
+        elif isinstance(ref_partial, type):
+            expected_partial_name = (
+                f"{ref_partial.__module__}.{ref_partial.__qualname__}"
+            )
+        else:
+            raise iprojectactionrunner.ActionRunFailed(
+                f"Action '{action_source}' ref carries an invalid "
+                f"partial_result_type {ref_partial!r}"
+            )
 
         async def _call_wm() -> None:
             try:
@@ -629,6 +757,7 @@ class ProjectActionRunnerImpl(iprojectactionrunner.IProjectActionRunner):
                     wm_params["progressToken"] = work_token
                 if serialized_kwargs is not None:
                     wm_params["callerKwargs"] = serialized_kwargs
+                wm_params["partialTypeCheck"] = {"expected": expected_partial_name}
                 raw_result = await self._send(
                     "finecode/runActionInProject",
                     wm_params,
@@ -693,11 +822,59 @@ class ProjectActionRunnerImpl(iprojectactionrunner.IProjectActionRunner):
                     kind, value = item
                     if kind == "error":
                         raise value  # type: ignore[misc]
+                    if ref_partial is not None:
+                        # A separate-type child's final arrives in the reply's
+                        # result; structure it into the ref's result type.
+                        # A reply without it fails at the end of iteration.
+                        raw_final = (
+                            value.get("result") if isinstance(value, dict) else None
+                        )
+                        if (
+                            not isinstance(value, dict)
+                            or not value.get("separatePartialType")
+                            or not isinstance(raw_final, dict)
+                        ):
+                            raise iprojectactionrunner.ActionRunFailed(
+                                f"Action '{action_source}' reply carries no "
+                                "separate final result"
+                            )
+                        final_value = self._build_result(action_type, raw_final)
+                        # The final's coverage is deposited once at normal end,
+                        # whether or not final_result() is read; partials carry
+                        # none of their own, as on the same-env path.
+                        coverage_sink.deposit_from(final_value)
+                        if _outbox is not None:
+                            _outbox["final"] = final_value
+                        break
                     # kind == "final": WM streaming mode guarantees that result data
                     # was already delivered via partial-result notifications. The final
                     # tuple is only an end-of-stream marker plus completion metadata.
                     _ = typing.cast(WmRawResult, value)
                     break
+                if ref_partial is not None:
+                    # Each queued value of a separate-type child is a marked
+                    # envelope; its json structures into the ref's partial type
+                    # with extra subclass keys dropped by the converter. A bare
+                    # value fails the iteration.
+                    envelope_json = item.get("json") if isinstance(item, dict) else None
+                    if (
+                        not isinstance(item, dict)
+                        or item.get("separatePartialType") is not True
+                        or not isinstance(envelope_json, dict)
+                    ):
+                        raise iprojectactionrunner.ActionRunFailed(
+                            f"Action '{action_source}' sent a partial result "
+                            "without a separate-partial-type envelope"
+                        )
+                    partial = _converter.structure(envelope_json, ref_partial)
+                    yield typing.cast(ResultT, partial)
+                elif isinstance(item, dict) and item.get("separatePartialType") is True:
+                    # A marked envelope for a ref without a partial type
+                    # fails the iteration.
+                    raise iprojectactionrunner.ActionRunFailed(
+                        f"Action '{action_source}' sent a separate-partial-type "
+                        "partial result while the parent ref declares no partial type"
+                    )
                 else:
                     # Non-tuple item: partial payload from dispatch_partial_result_from_wm.
                     result = self._build_result(action_type, item)

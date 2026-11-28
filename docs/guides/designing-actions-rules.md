@@ -192,7 +192,8 @@ If one logical workflow seems to need both, split it into multiple actions and o
 
 ## R-304: Partial results and progress are separate contracts
 
-Partial results MUST carry structured result data in the action's result shape.
+Partial results MUST carry structured result data in the action's result shape,
+or — when the action declares one — in its separate partial-result type.
 
 Progress MUST carry execution status, not result data.
 
@@ -339,9 +340,12 @@ whether they are observed. The framework decides whether a caller receives them:
 a top-level caller observes partials by supplying a token, and a parent observes
 child partials with `run_action_iter()`; `run_action()` returns only the child's
 final result. When partials have the action's result type, the final result MUST
-be their `update()` merge in arrival order. If the handler sends no partials, its
-returned value is the final result. A handler whose final result differs between
-token and no-token runs does not conform to this rule.
+be their `update()` merge in arrival order. When the action declares a separate
+partial-result type, the final result MUST be what its handlers return (or stop
+with), never a merge of its partials — and the conformance test is token run
+against no-token run: both callers MUST observe the same final result. If the
+handler sends no partials, its returned value is the final result. A handler whose
+final result differs between token and no-token runs does not conform to this rule.
 
 ## Handler Observability
 

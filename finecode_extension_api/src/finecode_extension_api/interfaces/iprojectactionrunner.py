@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import collections.abc
 import dataclasses
 import typing
 
@@ -8,6 +7,17 @@ from finecode_extension_api import code_action, service
 
 PayloadT = typing.TypeVar("PayloadT", bound=code_action.RunActionPayload)
 ResultT = typing.TypeVar("ResultT", bound=code_action.RunActionResult)
+PartialT = typing.TypeVar(
+    "PartialT", bound=code_action.RunActionResult | code_action.RunActionPartialResult
+)
+PartialT_co = typing.TypeVar(
+    "PartialT_co",
+    bound=code_action.RunActionResult | code_action.RunActionPartialResult,
+    covariant=True,
+)
+ResultT_co = typing.TypeVar(
+    "ResultT_co", bound=code_action.RunActionResult, covariant=True
+)
 ActionT = typing.TypeVar(
     "ActionT",
     bound=code_action.Action[typing.Any, typing.Any, typing.Any],
@@ -65,6 +75,7 @@ class ActionRef:
     source: str
     result_type: type
     action_type: type | None = None
+    partial_result_type: type | None = None
 
     @classmethod
     def from_type(cls, action_type: type) -> ActionRef:
@@ -73,7 +84,20 @@ class ActionRef:
             source=f"{action_type.__module__}.{action_type.__qualname__}",
             result_type=action_type.RESULT_TYPE,
             action_type=action_type,
+            partial_result_type=action_type.PARTIAL_RESULT_TYPE,
         )
+
+
+class ActionRunIterator(typing.Protocol[PartialT_co, ResultT_co]):
+    """Async iterator over a delegated action's partial results."""
+
+    def __aiter__(self) -> ActionRunIterator[PartialT_co, ResultT_co]: ...
+
+    async def __anext__(self) -> PartialT_co: ...
+
+    async def aclose(self) -> None: ...
+
+    def final_result(self) -> ResultT_co: ...
 
 
 class IProjectActionRunner(service.Service, typing.Protocol):
@@ -117,7 +141,7 @@ class IProjectActionRunner(service.Service, typing.Protocol):
         caller_kwargs: code_action.CallerRunContextKwargs | None = None,
         *,
         progress: code_action.ProgressContext | None = None,
-    ) -> collections.abc.AsyncIterator[ResultT]:
+    ) -> ActionRunIterator[PartialT, ResultT]:
         """Stream partial results of a delegated action, relaying live progress.
 
         Passing ``progress`` opts into delegated-progress relay: child
@@ -150,6 +174,10 @@ class IProjectActionRunner(service.Service, typing.Protocol):
         run and waits up to 5.0 s for its stop; the 2.0 s release
         round-trip runs inside that bound. The same-env path cancels its child
         task the same way.
+
+        ``final_result()`` returns the delegated run's final result once the
+        iterator is exhausted (including after ``aclose()`` following
+        exhaustion); it raises ``FinalResultUnavailable`` before the end.
         """
         ...
 
@@ -166,6 +194,9 @@ class InvalidActionRunPayload(BaseRunActionException): ...
 
 
 class ActionRunFailed(BaseRunActionException): ...
+
+
+class FinalResultUnavailable(BaseRunActionException): ...
 
 
 class ActionRunCancelled(BaseRunActionException): ...

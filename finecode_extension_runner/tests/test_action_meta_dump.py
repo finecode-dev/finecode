@@ -245,6 +245,45 @@ def test_dump_subcommand_is_lean_and_print_safe(tmp_path) -> None:
         assert "DUMP_RETURNED" not in text
 
 
+def test_separate_partial_type_key(tmp_path, fixtures_on_path) -> None:
+    """Cold import and cached dump agree on the separate-type marker."""
+    from finecode_extension_runner import action_meta
+
+    project_dir = FIXTURES_DIR
+    doc = action_meta.dump(
+        ["action_meta_fixtures.simple.SimpleAction"],
+        project_dir=project_dir,
+    )
+    meta = doc["entries"]["action_meta_fixtures.simple.SimpleAction"]["meta"]
+    cls = action_meta._import_member("action_meta_fixtures.simple.SimpleAction")
+    assert meta == action_meta.action_meta(cls, project_dir)
+    assert meta["separatePartialType"] is False
+
+    import dataclasses as _dataclasses
+
+    from finecode_extension_api import code_action as _ca
+
+    @_dataclasses.dataclass
+    class _ProbeDelta(_ca.RunActionPartialResult):
+        text: str = ""
+
+        def update(self, other) -> None:
+            self.text += other.text
+
+    class _ProbeAction(_ca.Action):
+        PARTIAL_RESULT_TYPE = _ProbeDelta
+
+    assert (
+        action_meta.action_meta(_ProbeAction, project_dir)["separatePartialType"]
+        is True
+    )
+    # Editing PARTIAL_RESULT_TYPE invalidates the narrow cache: the attribute is
+    # part of the stamped attribute set, so a narrow entry covers it.
+    import inspect as _inspect
+
+    assert "PARTIAL_RESULT_TYPE" in _inspect.getsource(action_meta._narrow_files)
+
+
 def test_cli_version_and_start_help_regression() -> None:
     """The lean-import move keeps the existing commands working."""
     from click.testing import CliRunner

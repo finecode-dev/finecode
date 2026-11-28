@@ -214,10 +214,17 @@ async def _handle_run_action_with_partial_results(
 
             final = await stream.final_result()
 
+        slot_finals: dict[str, typing.Any] = {}
+        if isinstance(final, dict):
+            raw_slots = final.get("slotFinals", {})
+            if isinstance(raw_slots, dict):
+                slot_finals = raw_slots
+        results: dict[str, typing.Any] = {}
         if merge_results_enabled and json_by_project:
             return_code = final.get("returnCode", 0) if isinstance(final, dict) else 0
-            results: dict[str, dict] = {}
             for project_str, payloads in json_by_project.items():
+                if project_str in slot_finals:
+                    continue
                 merged_result = await merge_slot_results(
                     project_path=pathlib.Path(project_str),
                     action_name=action_name,
@@ -232,8 +239,14 @@ async def _handle_run_action_with_partial_results(
                             "returnCode": return_code,
                         }
                     }
-            if results:
-                final = {**final, "results": results}
+        for project_str, slot in slot_finals.items():
+            results[project_str] = {action_source: slot}
+        if results:
+            final = (
+                {**final, "results": results}
+                if isinstance(final, dict)
+                else {"results": results}
+            )
 
         logger.trace(
             f"run+partialResults: done, sent {partial_count} partials, final keys={list(final.keys()) if isinstance(final, dict) else type(final)}"
@@ -410,6 +423,7 @@ async def _handle_run_batch_with_partial_results(
         # callers (CLI --save-results).  Keyed by project path str -> action source ->
         # {resultByFormat, returnCode}, matching the runBatch response `results` shape.
         merged_results: dict[str, dict[str, BatchSlotResult]] = {}
+        separate_written = False
         # Optional mixed progress pipeline: when the batch request
         # also carries a progressToken, each non-matrix action context is
         # given its existing child progress identity and its progress events
@@ -463,6 +477,7 @@ async def _handle_run_batch_with_partial_results(
               ctx.responses holds the complete result.
             Both modes must produce an actions/partialResult notification to the CLI.
             """
+            nonlocal separate_written
             er_token = str(uuid.uuid4())
 
             project_def = ws_context.ws_projects.get(project_path)
@@ -471,12 +486,31 @@ async def _handle_run_batch_with_partial_results(
                 if isinstance(project_def, domain.CollectedProject)
                 else None
             )
+            if (
+                action_def is not None
+                and action_def.canonical_source is None
+                and isinstance(project_def, domain.CollectedProject)
+            ):
+                await proxy_utils.ensure_action_metadata(
+                    action_def, project_def, ws_context
+                )
+            separate_action = (
+                action_def is not None and action_def.separate_partial_type
+            )
             if action_def is not None and matrix_runner.is_matrixed(action_def):
                 selected_envs = selection_by_project.get(project_path)
 
                 async def _on_partial(
                     interpreter_canonical: str, result_by_format: dict
                 ) -> None:
+                    entry_results: dict[str, typing.Any] = {
+                        action_source: {
+                            "resultByFormat": result_by_format,
+                            "returnCode": 0,
+                        }
+                    }
+                    if separate_action:
+                        entry_results[action_source]["separatePartialType"] = True
                     async with writer_lock:
                         _notify_client(
                             writer,
@@ -486,12 +520,7 @@ async def _handle_run_batch_with_partial_results(
                                 "value": {
                                     "project": str(project_path),
                                     "interpreter": interpreter_canonical,
-                                    "results": {
-                                        action_source: {
-                                            "resultByFormat": result_by_format,
-                                            "returnCode": 0,
-                                        }
-                                    },
+                                    "results": entry_results,
                                     "returnCode": 0,
                                 },
                             },
@@ -528,13 +557,15 @@ async def _handle_run_batch_with_partial_results(
                     selected_envs=selected_envs,
                     origin=origin,
                 )
-                if parsed.merge_results:
+                if parsed.merge_results or separate_action:
                     merged_results.setdefault(str(project_path), {})[action_source] = {
                         "resultByFormat": typing.cast(
                             _internal_client_types.ResultByFormat, combined_rbf
                         ),
                         "returnCode": matrix_return_code,
                     }
+                    if separate_action:
+                        separate_written = True
                 return matrix_return_code
 
             action_return_code = 0
@@ -576,12 +607,28 @@ async def _handle_run_batch_with_partial_results(
                     nonlocal partial_count
                     async for value in ctx:
                         partial_count += 1
-                        if parsed.merge_results and isinstance(value, dict):
+                        if (
+                            parsed.merge_results
+                            and not separate_action
+                            and isinstance(value, dict)
+                        ):
                             entries.append(
                                 typing.cast(
                                     _internal_client_types.ResultByFormat, value
                                 )
                             )
+                        action_entry: dict[str, typing.Any] = {
+                            "resultByFormat": strip_unrequested_formats(
+                                typing.cast(
+                                    _internal_client_types.ResultByFormat,
+                                    value,
+                                ),
+                                parsed.result_formats,
+                            ),
+                            "returnCode": 0,
+                        }
+                        if separate_action:
+                            action_entry["separatePartialType"] = True
                         async with writer_lock:
                             _notify_client(
                                 writer,
@@ -590,18 +637,7 @@ async def _handle_run_batch_with_partial_results(
                                     "token": token,
                                     "value": {
                                         "project": str(project_path),
-                                        "results": {
-                                            action_source: {
-                                                "resultByFormat": strip_unrequested_formats(
-                                                    typing.cast(
-                                                        _internal_client_types.ResultByFormat,
-                                                        value,
-                                                    ),
-                                                    parsed.result_formats,
-                                                ),
-                                                "returnCode": 0,
-                                            }
-                                        },
+                                        "results": {action_source: action_entry},
                                         "returnCode": 0,
                                     },
                                 },
@@ -636,6 +672,22 @@ async def _handle_run_batch_with_partial_results(
                         _ = mixed_group.create_task(_forward_mixed_progress())
                 else:
                     await _forward_mixed_partials()
+            if separate_action:
+                slot = ctx.slot_final
+                if slot is None:
+                    raise ActionRunFailed(
+                        f"Run of {action_name} in {project_path} produced no "
+                        "separate-partial-type final result"
+                    )
+                merged_results.setdefault(str(project_path), {})[action_source] = {
+                    "resultByFormat": typing.cast(
+                        _internal_client_types.ResultByFormat,
+                        dict(slot.result_by_format),
+                    ),
+                    "returnCode": slot.return_code,
+                }
+                separate_written = True
+                return slot.return_code
             for resp in ctx.responses:
                 action_return_code |= resp.return_code
             # Direct result mode: no $/progress notifications were sent, so the complete
@@ -684,7 +736,9 @@ async def _handle_run_batch_with_partial_results(
             # Merge every partial streamed for this (project, action) into one result
             # for the response, so a caller that replaces-by-key keeps complete data
             # rather than only the last partial.
-            if parsed.merge_results:
+            # Separate-type slots never merge: their response entry is the
+            # decided SlotFinal, written above.
+            if parsed.merge_results and not separate_action:
                 try:
                     merged_result = await merge_slot_results(
                         project_path=project_path,
@@ -846,7 +900,7 @@ async def _handle_run_batch_with_partial_results(
                 ordered_results[project_str] = ordered_actions
 
         response: dict = {"returnCode": overall_return_code}
-        if parsed.merge_results:
+        if parsed.merge_results or separate_written:
             response["results"] = ordered_results
         return response
 

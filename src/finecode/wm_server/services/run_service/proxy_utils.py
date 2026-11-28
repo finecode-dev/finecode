@@ -31,7 +31,7 @@ from finecode.wm_server.services import (
 )
 from finecode.wm_server.utils import stream_completion as completion_streams
 
-from . import matrix_runner
+from . import matrix_runner, separate_final
 from .delegated_progress import is_owed_progress_value
 from .exceptions import (
     ActionCancelledError,
@@ -212,6 +212,7 @@ async def run_action_and_notify(
     orchestration_depth: int,
     wal_writer: wal.WalWriter | None,
     child_stops: DelegatedChildStops | None,
+    partial_type_check: dict[str, typing.Any] | None = None,
 ) -> runner_client.RunActionResponse:
     options: dict[str, typing.Any] = {
         "partialResultToken": partial_result_token,
@@ -228,6 +229,8 @@ async def run_action_and_notify(
         options["resultFormats"] = result_formats
     if caller_kwargs is not None:
         options["callerKwargs"] = caller_kwargs
+    if partial_type_check is not None:
+        options["partialTypeCheck"] = partial_type_check
     logger.trace(
         f"run_action_and_notify: sending to runner {runner.readable_id}, action={action_name}, token={partial_result_token}, options_keys={list(options.keys())}"
     )
@@ -397,6 +400,9 @@ class RunWithPartialResultsContext:
         self.partials = partials
         self.progress = progress
         self.responses: list[runner_client.RunActionResponse] = []
+        # Decided final for a separate-partial-type slot, set once every
+        # producer completes (None for result-typed slots and on failure).
+        self.slot_final: separate_final.SlotFinal | None = None
 
     def __aiter__(self):
         return self.partials.__aiter__()
@@ -421,6 +427,7 @@ async def run_with_partial_results(
     wal_writer: wal.WalWriter | None = None,
     origin: elicitation_bridge.RunDispatchOrigin | None,
     delegated_progress_limit: int | None = None,
+    partial_type_check: dict[str, typing.Any] | None = None,
 ) -> collections.abc.AsyncIterator[RunWithPartialResultsContext]:
     logger.trace(f"Run {action_name} in project {project_dir_path}")
     wal_run_id = wal.new_wal_run_id()
@@ -474,6 +481,11 @@ async def run_with_partial_results(
         action = next(
             action for action in project.actions if action.name == action_name
         )
+        if action.canonical_source is None and isinstance(
+            project, domain.CollectedProject
+        ):
+            await ensure_action_metadata(action, project, ws_context)
+        separate_action = separate_final.is_separate_action(action)
         # Variant scoping for matrixed actions on the streaming path is
         # handled by `matrix_streaming`, one layer above: it calls this
         # function once per interpreter, passing `interpreter=` to restrict
@@ -489,6 +501,16 @@ async def run_with_partial_results(
                 if handler.interpreter == interpreter.canonical
             ]
         action_envs = ordered_set.OrderedSet([handler.env for handler in handlers])
+        separate_action = separate_final.is_separate_action(action)
+        env_formats = result_formats
+        if (
+            separate_action
+            and result_formats is not None
+            and runner_client.RunResultFormat.JSON not in result_formats
+        ):
+            # A concurrent separate-type slot joins complete values, which
+            # needs every env's json beside the requested formats.
+            env_formats = [*result_formats, runner_client.RunResultFormat.JSON]
         if not action_envs:
             await user_messages.warning(
                 f"Action '{action_name}' has no handlers configured in project"
@@ -506,7 +528,10 @@ async def run_with_partial_results(
             discovery_halted = asyncio.Event()
 
             async def _produce(
-                slot: int, runner: runner_client.ExtensionRunnerInfo
+                slot: int,
+                runner: runner_client.ExtensionRunnerInfo,
+                segment: tuple[list[str], dict | None, dict | None] | None = None,
+                out: list[typing.Any] | None = None,
             ) -> None:
                 with contextlib.ExitStack() as owned:
                     partial_subscription = owned.enter_context(
@@ -535,24 +560,52 @@ async def run_with_partial_results(
                             )
                         )
                     pipeline_error: BaseException | None = None
+                    target = out if out is not None else slots
                     try:
-                        slots[slot] = await run_action_and_notify(
-                            action_name=action_name,
-                            params=params,
-                            partial_result_token=partial_result_token,
-                            runner=runner,
-                            run_trigger=run_trigger,
-                            dev_env=dev_env,
-                            wal_run_id=wal_run_id,
-                            result_formats=result_formats,
-                            progress_token=progress_token,
-                            caller_kwargs=caller_kwargs,
-                            orchestration_depth=orchestration_depth,
-                            wal_writer=wal_writer,
-                            child_stops=origin.delegated_call
-                            if origin is not None
-                            else None,
-                        )
+                        if segment is None:
+                            target[slot] = await run_action_and_notify(
+                                action_name=action_name,
+                                params=params,
+                                partial_result_token=partial_result_token,
+                                runner=runner,
+                                run_trigger=run_trigger,
+                                dev_env=dev_env,
+                                wal_run_id=wal_run_id,
+                                result_formats=env_formats,
+                                progress_token=progress_token,
+                                caller_kwargs=caller_kwargs,
+                                orchestration_depth=orchestration_depth,
+                                wal_writer=wal_writer,
+                                child_stops=origin.delegated_call
+                                if origin is not None
+                                else None,
+                                partial_type_check=partial_type_check,
+                            )
+                        else:
+                            handler_names, previous_result, previous_context = segment
+                            target[slot] = await _run_handlers_in_env_runner(
+                                action_name=action_name,
+                                handler_names=handler_names,
+                                payload=params,
+                                previous_result=previous_result,
+                                previous_context=previous_context,
+                                env_name=runner.env_name,
+                                project_def=project,
+                                ws_context=ws_context,
+                                run_trigger=run_trigger,
+                                dev_env=dev_env,
+                                result_formats=list(env_formats or []),
+                                wal_run_id=wal_run_id,
+                                initialize_all_handlers=initialize_all_handlers,
+                                progress_token=None,
+                                orchestration_depth=orchestration_depth,
+                                caller_kwargs=caller_kwargs,
+                                child_stops=origin.delegated_call
+                                if origin is not None
+                                else None,
+                                partial_result_token=partial_result_token,
+                                partial_type_check=partial_type_check,
+                            )
                     except Exception as exception:
                         failures.append(exception)
                         pipeline_error = _pipeline_cause(exception)
@@ -590,7 +643,112 @@ async def run_with_partial_results(
                             if progress_result is not None:
                                 progress_result.abort(fault)
 
+            async def _coordinate_sequential_segments() -> None:
+                """Run a separate-type multi-env sequential action segment by segment.
+
+                Later segments never run after a stop; otherwise the last
+                segment's reply decides. Each segment runs with the partial
+                token and a subscription on its own runner, so its partials
+                reach the caller as sent.
+                """
+                segments = _build_sequential_segments(handlers)
+                seg_slots: list[runner_client.RunHandlersResponse | None] = [
+                    None
+                ] * len(segments)
+                deciding: separate_final.EnvFinal | None = None
+                previous_result: dict | None = None
+                previous_context: dict | None = None
+                try:
+                    for index, (env_name, handler_names) in enumerate(segments):
+                        if discovery_halted.is_set():
+                            break
+                        wal.emit_run_event(
+                            wal_writer,
+                            event_type=wal.WalEventType.RUNNER_SELECTED,
+                            wal_run_id=wal_run_id,
+                            action_name=action_name,
+                            project_path=project.dir_path,
+                            run_trigger=run_trigger.value,
+                            dev_env=dev_env.value,
+                            payload=wal.RunnerSelectedPayload(env_name=env_name),
+                        )
+                        try:
+                            runner = await runner_start_service.get_or_start_runner_with_auto_prepare(
+                                project_def=project,
+                                env_name=env_name,
+                                ws_context=ws_context,
+                                initialize_all_handlers=initialize_all_handlers,
+                                action_names_to_initialize=[action_name],
+                            )
+                        except runner_manager.RunnerFailedToStart as exception:
+                            raise ActionRunFailed(
+                                f"Runner {env_name} in project {project.dir_path} failed: {exception.message}"
+                            ) from exception
+                        if discovery_halted.is_set():
+                            break
+                        producer = asyncio.ensure_future(
+                            _produce(
+                                index,
+                                runner,
+                                (handler_names, previous_result, previous_context),
+                                seg_slots,
+                            )
+                        )
+                        await producer
+                        seg = seg_slots[index]
+                        if seg is None:
+                            break
+                        env = separate_final.env_final_from_response(
+                            env_name,
+                            seg,
+                            action_name=action_name,
+                            project=str(project.dir_path),
+                            is_separate=True,
+                        )
+                        assert env is not None
+                        deciding = env
+                        if env.outcome == "stop":
+                            break
+                        if env.outcome == "none":
+                            # A valueless segment seeds nothing: its empty reply
+                            # carries no value to chain.
+                            previous_result = None
+                            previous_context = None
+                        else:
+                            previous_result = seg.raw_result
+                            previous_context = seg.context
+                except Exception as exception:
+                    failures.append(exception)
+                if not failures:
+                    if deciding is None:
+                        failures.append(
+                            ActionRunFailed(
+                                f"Run of {action_name} in {project.dir_path} produced no segment result"
+                            )
+                        )
+                    else:
+                        try:
+                            ctx.slot_final = separate_final.decide_single_env(
+                                action_name, str(project.dir_path), deciding
+                            )
+                        except Exception as exception:
+                            # A decided failure (a malformed or
+                            # meta-mismatched reply) ends the run like any other
+                            # fault: the stream still ends below so consumers
+                            # cannot wait on it forever.
+                            failures.append(exception)
+                result.end()
+                if progress_result is not None:
+                    progress_result.end()
+
             async def _coordinate() -> None:
+                if (
+                    separate_action
+                    and len(action_envs) > 1
+                    and not action.runs_concurrently
+                ):
+                    await _coordinate_sequential_segments()
+                    return
                 producer_tasks: list[asyncio.Task[None]] = []
                 try:
                     try:
@@ -638,6 +796,49 @@ async def run_with_partial_results(
                                 *producer_tasks, return_exceptions=True
                             )
                     ctx.responses.extend(slot for slot in slots if slot is not None)
+                    if separate_action and not failures:
+                        try:
+                            decided_envs: list[separate_final.EnvFinal] = []
+                            for env_name, resp in zip(
+                                action_envs,
+                                [slot for slot in slots if slot is not None],
+                            ):
+                                env = separate_final.env_final_from_response(
+                                    env_name,
+                                    resp,
+                                    action_name=action_name,
+                                    project=str(project.dir_path),
+                                    is_separate=True,
+                                )
+                                assert env is not None
+                                decided_envs.append(env)
+
+                            async def _merge_separate(
+                                json_values: list[dict[str, typing.Any]],
+                            ) -> dict[str, runner_client.RunActionRawResult]:
+                                return await separate_final.merge_with_runner(
+                                    ws_context,
+                                    project_dir_path,
+                                    action_name,
+                                    list(action_envs),
+                                    list(env_formats)
+                                    if env_formats
+                                    else [runner_client.RunResultFormat.JSON],
+                                    json_values,
+                                )
+
+                            ctx.slot_final = await separate_final.decide_env_finals(
+                                action_name,
+                                str(project.dir_path),
+                                decided_envs,
+                                merge_results=_merge_separate,
+                            )
+                        except Exception as exception:
+                            # A decided failure (two stops, a malformed or
+                            # meta-mismatched reply) ends the run like any other
+                            # fault: the stream still ends below so consumers
+                            # cannot wait on it forever.
+                            failures.append(exception)
                     result.end()
                     if progress_result is not None:
                         progress_result.end()
@@ -1384,6 +1585,7 @@ async def run_action(
     cancellable: bool = False,
     *,
     origin: elicitation_bridge.RunDispatchOrigin | None,
+    partial_type_check: dict[str, typing.Any] | None = None,
 ) -> RunActionResponse:
     """Run a single action in the project's extension runner(s).
 
@@ -1506,6 +1708,13 @@ async def run_action(
                     f"Action '{action_name}' not found in project '{project_def.dir_path}'"
                 )
 
+            if action.canonical_source is None and isinstance(
+                project_def, domain.CollectedProject
+            ):
+                await ensure_action_metadata(
+                    action, project_def, ws_context, selected_envs=selected_envs
+                )
+
             if matrix_runner.is_matrixed(action):
                 response = await matrix_runner.run_matrix_action(
                     action=action,
@@ -1567,6 +1776,7 @@ async def _execute_action(
     caller_kwargs: dict | None,
     allow_no_handlers: bool,
     child_stops: DelegatedChildStops | None,
+    partial_type_check: dict[str, typing.Any] | None = None,
 ) -> RunActionResponse:
     """Run *action*'s handlers (all in one env, or fanned out across envs)."""
     all_handlers_envs = ordered_set.OrderedSet(
@@ -1605,6 +1815,8 @@ async def _execute_action(
             orchestration_depth=orchestration_depth,
             caller_kwargs=caller_kwargs,
             child_stops=child_stops,
+            is_separate=separate_final.is_separate_action(action),
+            partial_type_check=partial_type_check,
         )
     else:
         run_concurrently = action.runs_concurrently
@@ -1626,6 +1838,7 @@ async def _execute_action(
                 orchestration_depth=orchestration_depth,
                 caller_kwargs=caller_kwargs,
                 child_stops=child_stops,
+                partial_type_check=partial_type_check,
             )
         else:
             response = await _run_multi_env_sequential(
@@ -1644,6 +1857,7 @@ async def _execute_action(
                 orchestration_depth=orchestration_depth,
                 caller_kwargs=caller_kwargs,
                 child_stops=child_stops,
+                partial_type_check=partial_type_check,
             )
 
     return response
@@ -1666,6 +1880,8 @@ async def _run_action_in_env_runner(
     caller_kwargs: dict | None = None,
     *,
     child_stops: DelegatedChildStops | None,
+    is_separate: bool = False,
+    partial_type_check: dict[str, typing.Any] | None = None,
 ):
     wal.emit_run_event(
         ws_context.wal_writer,
@@ -1708,6 +1924,8 @@ async def _run_action_in_env_runner(
             options["progressToken"] = progress_token
         if caller_kwargs is not None:
             options["callerKwargs"] = caller_kwargs
+        if partial_type_check is not None:
+            options["partialTypeCheck"] = partial_type_check
         wal.emit_run_event(
             ws_context.wal_writer,
             event_type=wal.WalEventType.RUN_DISPATCHED,
@@ -1786,6 +2004,26 @@ async def _run_action_in_env_runner(
         await user_messages.error(error_message)
         raise ActionRunFailed(error_message) from error
 
+    if is_separate:
+        env = separate_final.env_final_from_response(
+            env_name,
+            response,
+            action_name=action_name,
+            project=str(project_def.dir_path),
+            is_separate=True,
+        )
+        assert env is not None
+        slot = separate_final.decide_single_env(
+            action_name, str(project_def.dir_path), env
+        )
+        return runner_client.RunActionResponse(
+            result_by_format=slot.result_by_format,
+            return_code=slot.return_code,
+            status="stopped" if env.outcome == "stop" else "success",
+            separate_partial_type=True,
+            final_outcome=env.outcome,
+        )
+
     return response
 
 
@@ -1842,6 +2080,8 @@ async def _run_handlers_in_env_runner(
     caller_kwargs: dict | None = None,
     *,
     child_stops: DelegatedChildStops | None,
+    partial_result_token: int | str | None = None,
+    partial_type_check: dict[str, typing.Any] | None = None,
 ) -> runner_client.RunHandlersResponse:
     """Call actions/runHandlers on the ER for one segment of a multi-env run."""
     wal.emit_run_event(
@@ -1881,6 +2121,10 @@ async def _run_handlers_in_env_runner(
     }
     if progress_token is not None:
         options["progressToken"] = progress_token
+    if partial_result_token is not None:
+        options["partialResultToken"] = partial_result_token
+    if partial_type_check is not None:
+        options["partialTypeCheck"] = partial_type_check
 
     wal.emit_run_event(
         ws_context.wal_writer,
@@ -1985,16 +2229,19 @@ async def _run_multi_env_sequential(
     caller_kwargs: dict | None = None,
     *,
     child_stops: DelegatedChildStops | None,
+    partial_type_check: dict[str, typing.Any] | None = None,
 ) -> runner_client.RunActionResponse:
     """Drive multi-env sequential execution segment-by-segment."""
+    is_separate = separate_final.is_separate_action(action)
     segments = _build_sequential_segments(action.handlers)
     previous_result: dict | None = None
     previous_context: dict | None = None
     final_response: runner_client.RunHandlersResponse | None = None
+    final_env: separate_final.EnvFinal | None = None
 
     for idx, (env_name, handler_names) in enumerate(segments):
         is_last = idx == len(segments) - 1
-        segment_formats = result_formats if is_last else []
+        segment_formats = result_formats if (is_last or is_separate) else []
 
         seg_response = await _run_handlers_in_env_runner(
             action_name=action_name,
@@ -2015,7 +2262,37 @@ async def _run_multi_env_sequential(
             orchestration_depth=orchestration_depth,
             caller_kwargs=caller_kwargs,
             child_stops=child_stops,
+            partial_type_check=partial_type_check,
         )
+
+        if is_separate:
+            env = separate_final.env_final_from_response(
+                env_name,
+                seg_response,
+                action_name=action_name,
+                project=str(project_def.dir_path),
+                is_separate=True,
+            )
+            assert env is not None
+            if env.outcome == "stop":
+                return runner_client.RunActionResponse(
+                    result_by_format=env.result_by_format,
+                    return_code=env.return_code,
+                    status="stopped",
+                    separate_partial_type=True,
+                    final_outcome="stop",
+                )
+            if env.outcome == "none":
+                # A valueless segment seeds nothing: its empty reply carries
+                # no value to chain.
+                previous_result = None
+                previous_context = None
+            else:
+                previous_result = seg_response.raw_result
+                previous_context = seg_response.context
+            final_response = seg_response
+            final_env = env
+            continue
 
         if seg_response.status == "stopped":
             return runner_client.RunActionResponse(
@@ -2029,6 +2306,18 @@ async def _run_multi_env_sequential(
         final_response = seg_response
 
     assert final_response is not None
+    if is_separate:
+        assert final_env is not None
+        slot = separate_final.decide_single_env(
+            action_name, str(project_def.dir_path), final_env
+        )
+        return runner_client.RunActionResponse(
+            result_by_format=slot.result_by_format,
+            return_code=slot.return_code,
+            status="success",
+            separate_partial_type=True,
+            final_outcome=final_env.outcome,
+        )
     return runner_client.RunActionResponse(
         result_by_format=final_response.result_by_format,
         return_code=final_response.return_code,
@@ -2053,10 +2342,17 @@ async def _run_multi_env_concurrent(
     caller_kwargs: dict | None = None,
     *,
     child_stops: DelegatedChildStops | None,
+    partial_type_check: dict[str, typing.Any] | None = None,
 ) -> runner_client.RunActionResponse:
     """Drive multi-env concurrent execution: dispatch all env groups in parallel."""
+    is_separate = separate_final.is_separate_action(action)
     groups = _build_concurrent_groups(action.handlers)
     group_tasks: list[asyncio.Task] = []
+    group_env_formats = list(result_formats)
+    if is_separate and runner_client.RunResultFormat.JSON not in group_env_formats:
+        # A separate-type concurrent slot joins complete values, which needs
+        # every env's json beside the requested formats.
+        group_env_formats.append(runner_client.RunResultFormat.JSON)
 
     try:
         async with asyncio.TaskGroup() as tg:
@@ -2072,7 +2368,7 @@ async def _run_multi_env_concurrent(
                         ws_context=ws_context,
                         run_trigger=run_trigger,
                         dev_env=dev_env,
-                        result_formats=[],
+                        result_formats=group_env_formats if is_separate else [],
                         wal_run_id=wal_run_id,
                         traceparent=traceparent,
                         initialize_all_handlers=initialize_all_handlers,
@@ -2080,6 +2376,7 @@ async def _run_multi_env_concurrent(
                         orchestration_depth=orchestration_depth,
                         caller_kwargs=caller_kwargs,
                         child_stops=child_stops,
+                        partial_type_check=partial_type_check,
                     )
                 )
                 group_tasks.append(task)
@@ -2100,6 +2397,49 @@ async def _run_multi_env_concurrent(
         ) from eg
 
     raw_results = [task.result().raw_result for task in group_tasks]
+
+    if is_separate:
+        envs: list[separate_final.EnvFinal] = []
+        for env_name, task in zip(groups, group_tasks):
+            resp = task.result()
+            env = separate_final.env_final_from_response(
+                env_name,
+                resp,
+                action_name=action_name,
+                project=str(project_def.dir_path),
+                is_separate=True,
+            )
+            assert env is not None
+            envs.append(env)
+
+        async def _merge_separate(
+            json_values: list[dict[str, typing.Any]],
+        ) -> dict[str, runner_client.RunActionRawResult]:
+            return await separate_final.merge_with_runner(
+                ws_context,
+                project_def.dir_path,
+                action_name,
+                list(groups),
+                group_env_formats,
+                json_values,
+            )
+
+        slot = await separate_final.decide_env_finals(
+            action_name,
+            str(project_def.dir_path),
+            envs,
+            merge_results=_merge_separate,
+        )
+        outcome: separate_final.EnvOutcome = (
+            "stop" if any(e.outcome == "stop" for e in envs) else "returned"
+        )
+        return runner_client.RunActionResponse(
+            result_by_format=slot.result_by_format,
+            return_code=slot.return_code,
+            status="stopped" if outcome == "stop" else "success",
+            separate_partial_type=True,
+            final_outcome=outcome,
+        )
 
     if len(raw_results) == 1:
         merged_raw = raw_results[0]

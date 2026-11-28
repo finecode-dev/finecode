@@ -57,6 +57,9 @@ def _make_project(path: pathlib.Path) -> domain.ResolvedProject:
         handlers=[handler],
         config={},
     )
+    # A resolved project: the ER has reported the canonical source, so the
+    # streaming entries do not re-resolve metadata before dispatching.
+    action.canonical_source = "test.actions.TestAction"
     return domain.ResolvedProject.from_collected(
         domain.CollectedProject(
             name=path.name,

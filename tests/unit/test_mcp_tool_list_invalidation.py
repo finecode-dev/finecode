@@ -25,8 +25,10 @@ class _RecordingSession:
     def __init__(self) -> None:
         self.notifications: list[tuple[str, dict]] = []
 
-    def on_request(self, method: str, handler: typing.Any) -> None:
-        pass
+    def on_request(
+        self, method: str, handler: typing.Any, **kwargs: typing.Any
+    ) -> None:
+        _ = kwargs
 
     def on_notification(self, method: str, handler: typing.Any) -> None:
         pass
@@ -43,8 +45,8 @@ class _StubWmClient:
     def on_notification(self, name: str, handler: typing.Any) -> None:
         pass
 
-    def on_request(self, name: str, handler: typing.Any) -> None:
-        pass
+    def on_request(self, name: str, handler: typing.Any, **kwargs: typing.Any) -> None:
+        _ = kwargs
 
     def configure_reconnect(self, *args: typing.Any, **kwargs: typing.Any) -> None:
         pass

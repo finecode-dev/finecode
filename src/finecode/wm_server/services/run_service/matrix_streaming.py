@@ -38,7 +38,8 @@ from finecode.wm_server.runner import (
 from finecode.wm_server.runner.runner_client import RunActionResponse
 from finecode.wm_server.utils import stream_completion
 
-from . import matrix_runner, proxy_utils
+from . import matrix_runner, proxy_utils, separate_final
+from .exceptions import ActionRunFailed
 from .merge_helpers import merge_slot_results, strip_unrequested_formats
 
 __all__ = ["run_matrix_with_partial_results"]
@@ -196,6 +197,26 @@ async def _run_variant(
     return_code = 0
     for resp in finished.responses:
         return_code |= resp.return_code
+
+    variant_action = next((a for a in project.actions if a.name == action_name), None)
+    if separate_final.is_separate_action(variant_action):
+        # A separate-partial-type variant's value is its decided SlotFinal:
+        # no dict update of direct finals, no merge_slot_results. Combining
+        # across variants stays matrix_runner's keyed combination.
+        slot = finished.slot_final
+        if slot is None:
+            raise ActionRunFailed(
+                f"Matrix variant '{interpreter.canonical}' of action "
+                f"'{action_name}' produced no separate-partial-type final result"
+            )
+        return RunActionResponse(
+            result_by_format=typing.cast(
+                dict[str, runner_client.RunActionRawResult],
+                dict(slot.result_by_format),
+            ),
+            return_code=slot.return_code,
+            status="success",
+        )
 
     # Direct result mode: the ER sent no $/progress notifications for this
     # variant, so the complete result sits in ctx.responses. Forward it as a
