@@ -41,3 +41,6 @@ Additions:
 - `RunActionContext.delegated_calls_outcome()` and
   `code_action.DelegatedCallsOutcome`: whether every delegated call of the
   handler's own action run ended stopped.
+- `finecode_extension_api.interfaces` — a curated facade re-exporting the
+  22 core service interfaces as the same class objects, so extension
+  authors import them from one place.

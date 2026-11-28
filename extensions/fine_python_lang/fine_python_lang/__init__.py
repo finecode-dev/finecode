@@ -20,6 +20,7 @@ from fine_python_lang.get_src_artifact_language_python_handler import (
 from fine_python_lang.group_src_artifact_files_by_lang_python_handler import (
     GroupSrcArtifactFilesByLangPythonHandler,
 )
+from fine_python_lang.ipypackagelayoutinfoprovider import IPyPackageLayoutInfoProvider
 from fine_python_lang.lint_python_files_action import LintPythonFilesAction
 from fine_python_lang.list_obtainable_python_interpreters_action import (
     ListObtainablePythonInterpretersAction,
@@ -88,6 +89,7 @@ __all__ = [
     "GetLintFixesPythonFilesAction",
     "GetSrcArtifactLanguagePythonHandler",
     "GroupSrcArtifactFilesByLangPythonHandler",
+    "IPyPackageLayoutInfoProvider",
     "LintPythonFilesAction",
     "ListObtainablePythonInterpretersAction",
     "ListObtainablePythonInterpretersRunContext",

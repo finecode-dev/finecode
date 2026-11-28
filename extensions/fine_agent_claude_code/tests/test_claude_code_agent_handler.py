@@ -24,7 +24,7 @@ import typing
 from typing import Any
 
 import pytest
-from fine_agent import AGENT_QUESTION_OPT_IN_KEY
+from fine_agent.question_support import AGENT_QUESTION_OPT_IN_KEY
 from fine_agent.history_types import (
     AgentBackend,
     HistoryDiscoveryStatus,

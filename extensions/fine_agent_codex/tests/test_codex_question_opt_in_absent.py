@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 
-import fine_agent
+from fine_agent.question_support import AGENT_QUESTION_OPT_IN_KEY
 
 from fine_agent_codex.codex_agent_handler import (
     CodexAgentHandlerConfig,
@@ -21,6 +21,6 @@ from fine_agent_codex.codex_agent_handler import (
 def test_the_opt_in_key_is_absent_from_codex_config_and_profile() -> None:
     """Nothing offers what no backend implements yet."""
     for cls in (CodexAgentHandlerConfig, CodexAgentProfile):
-        assert fine_agent.AGENT_QUESTION_OPT_IN_KEY not in {
+        assert AGENT_QUESTION_OPT_IN_KEY not in {
             field.name for field in dataclasses.fields(cls)
         }

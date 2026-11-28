@@ -17,7 +17,6 @@ from __future__ import annotations
 import dataclasses
 
 from finecode_common.host_readers import (
-    CgroupMemory,
     HostPressure,
     MemInfo,
     read_cgroup_memory,
@@ -27,7 +26,6 @@ from finecode_common.host_readers import (
 )
 
 __all__ = [
-    "CgroupMemory",
     "HostPressure",
     "MemInfo",
     "MemoryPressureReading",

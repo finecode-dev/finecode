@@ -13,7 +13,6 @@ from fine_format.format_action import (
     FormatTarget,
 )
 from fine_format.format_file_action import (
-    FILE_OPERATION_AUTHOR,
     FileInfo,
     FormatFileAction,
     FormatFileCallerRunContextKwargs,
@@ -35,7 +34,6 @@ from fine_format.format_files_iterate_handler import FormatFilesIterateHandler
 from fine_format.format_handler import FormatHandler
 
 __all__ = [
-    "FILE_OPERATION_AUTHOR",
     "CheckFormattingAction",
     "CheckFormattingHandler",
     "CheckFormattingRunContext",

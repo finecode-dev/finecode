@@ -11,7 +11,6 @@ from finecode_extension_api.interfaces.iworkspaceactionregistry import (
 
 __all__ = [
     "ActionInfo",
-    "HandlerInfo",
     "IWorkspaceActionRegistry",
     "parse_workspace_actions",
 ]

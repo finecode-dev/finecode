@@ -1,6 +1,5 @@
-from .lint_files_handler import Flake8LintFilesHandler, Flake8LintFilesHandlerConfig
+from .lint_files_handler import Flake8LintFilesHandler
 
 __all__ = [
     "Flake8LintFilesHandler",
-    "Flake8LintFilesHandlerConfig",
 ]

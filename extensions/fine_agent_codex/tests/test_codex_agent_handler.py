@@ -48,7 +48,7 @@ from finecode_extension_runner._services import run_action as run_action_service
 from finecode_extension_runner.testing import handler_test_session, run_handler
 
 import fine_agent_codex
-from fine_agent_codex import codex_agent_handler
+from fine_agent_codex import codex_agent_handler, install_codex_handler
 from fine_agent_codex.codex_agent_handler import (
     CodexAgentHandler,
     CodexAgentHandlerConfig,
@@ -1038,15 +1038,16 @@ async def test_schema_mismatching_value_passes_through_for_the_caller() -> None:
     assert result.structured_output == {"wrong": 1}
 
 
-def test_package_root_exposes_the_agent_backend_alongside_the_installer() -> None:
+def test_agent_backend_members_arrive_with_the_installer_exports() -> None:
     """Swapping backends is an import away: handler, config, profile and
-    sandbox mode arrive with the installer exports they must not disturb."""
-    assert fine_agent_codex.CodexAgentHandler is CodexAgentHandler
-    assert fine_agent_codex.CodexAgentHandlerConfig is CodexAgentHandlerConfig
-    assert fine_agent_codex.CodexAgentProfile is CodexAgentProfile
-    assert fine_agent_codex.CodexSandboxMode is CodexSandboxMode
+    sandbox mode arrive from their defining modules alongside the installer
+    exports they must not disturb."""
+    assert codex_agent_handler.CodexAgentHandler is CodexAgentHandler
+    assert codex_agent_handler.CodexAgentHandlerConfig is CodexAgentHandlerConfig
+    assert codex_agent_handler.CodexAgentProfile is CodexAgentProfile
+    assert codex_agent_handler.CodexSandboxMode is CodexSandboxMode
     assert fine_agent_codex.InstallCodexHandler is not None
-    assert fine_agent_codex.InstallCodexHandlerConfig is not None
+    assert install_codex_handler.InstallCodexHandlerConfig is not None
 
 
 def _is_gone(pid: int) -> bool:

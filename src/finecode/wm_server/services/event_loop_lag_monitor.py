@@ -50,7 +50,6 @@ __all__ = [
     "LagSummary",
     "ProcessUsage",
     "read_host_load",
-    "read_process_usage",
     "snapshot_context",
 ]
 
