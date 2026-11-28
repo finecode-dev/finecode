@@ -1,34 +1,46 @@
+"""FineCode Extension Runner command line.
+"""
+
+import argparse
+import json
 import os
 import sys
 from importlib import metadata
 from pathlib import Path
 
-import click
+
+def _existing_dir(value: str) -> Path:
+    """Argparse type: an existing directory, returned as an absolute real path."""
+    path = Path(value)
+    if not value or not path.exists() or not path.is_dir():
+        raise argparse.ArgumentTypeError(
+            f"invalid --project-path value: {value!r} (must be an existing directory)"
+        )
+    return path.resolve()
 
 
-@click.group()
-def main():
-    """FineCode Extension Runner CLI"""
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="cli")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    start = sub.add_parser("start", help="Start the extension runner server.")
+    _ = start.add_argument("--log-level", default="INFO")
+    _ = start.add_argument("--debug", action="store_true", default=False)
+    _ = start.add_argument("--wal", action="store_true", default=False)
+    _ = start.add_argument("--project-path", type=_existing_dir, required=True)
+    _ = start.add_argument("--env-name", default=None)
+
+    dump = sub.add_parser(
+        "dump-action-meta",
+        help="One-shot action-metadata dump for the WM per-venv cache.",
+    )
+    _ = dump.add_argument("--project-path", type=_existing_dir, required=True)
+
+    _ = sub.add_parser("version", help="Show version information.")
+    return parser
 
 
-@main.command()
-@click.option("--log-level", "log_level", type=str, default="INFO")
-@click.option("--debug", "debug", is_flag=True, default=False)
-@click.option("--wal", "wal", is_flag=True, default=False)
-@click.option(
-    "--project-path",
-    "project_path",
-    type=click.Path(exists=True, file_okay=False, resolve_path=True, path_type=Path),
-    required=True,
-)
-@click.option("--env-name", "env_name", type=str)
-def start(
-    log_level: str,
-    debug: bool,
-    wal: bool,
-    project_path: Path,
-    env_name: str | None,
-):
+def _run_start(args: argparse.Namespace) -> None:
     from loguru import logger
 
     import finecode_extension_runner.start as runner_start
@@ -39,7 +51,7 @@ def start(
     )
 
     debug_port: int = 0
-    if debug is True:
+    if args.debug is True:
         import debugpy
 
         # avoid debugger warnings printed to stdout, they affect I/O communication
@@ -48,88 +60,79 @@ def start(
         debug_port = runner_start._find_free_port()
         try:
             debugpy.listen(debug_port)
-            click.echo(f"Debug session: 127.0.0.1:{debug_port}")
+            print(f"Debug session: 127.0.0.1:{debug_port}", flush=True)
             debugpy.wait_for_client()
             debugpy.breakpoint()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - debugger failure must not fail startup
             logger.info(e)
 
-    if env_name is None:
-        click.echo("Environment name(--env-name) is required", err=True)
+    if args.env_name is None:
+        print("Environment name(--env-name) is required", file=sys.stderr)
         sys.exit(1)
 
-    global_state.log_level = log_level
-    global_state.project_dir_path = project_path
-    global_state.env_name = env_name
-    wal_writer = er_wal.ErWalWriter() if wal else None
+    global_state.log_level = args.log_level
+    global_state.project_dir_path = args.project_path
+    global_state.env_name = args.env_name
+    wal_writer = er_wal.ErWalWriter() if args.wal else None
 
     log_file_path = (
-        project_path / ".venvs" / env_name / "logs" / "runner" / "runner.log"
+        args.project_path / ".venvs" / args.env_name / "logs" / "runner" / "runner.log"
     )
 
     global_state.log_file_path = logs.setup_logging(
-        log_level=log_level,
+        log_level=args.log_level,
         log_file_path=log_file_path,
     )
 
-    if debug is True:
+    if args.debug is True:
         logger.info(f"Started debugger on 127.0.0.1:{debug_port}")
 
     runner_start.start_runner_sync(wal_writer=wal_writer)
 
 
-@main.command("dump-action-meta")
-@click.option(
-    "--project-path",
-    "project_path",
-    type=click.Path(exists=True, file_okay=False, resolve_path=True, path_type=Path),
-    required=True,
-)
-@click.pass_context
-def dump_action_meta(ctx: click.Context, project_path: Path):
-    """One-shot action-metadata dump for the WM per-venv cache.
-
-    Protocol (caller: wm_server/runner/action_meta_dump.py): stdin takes
-    {"sources": [...]}, stdout carries only the format-1 JSON document and
-    stderr carries diagnostics. Exit 0 answers even with per-source failures.
-    """
-    import json
-
+def _run_dump_action_meta(args: argparse.Namespace) -> None:
     try:
         payload = json.loads(sys.stdin.read())
     except (json.JSONDecodeError, UnicodeError) as exc:
-        click.echo(f"Invalid stdin JSON: {exc}", err=True)
-        ctx.exit(1)
-        return
+        print(f"Invalid stdin JSON: {exc}", file=sys.stderr)
+        sys.exit(1)
     sources = payload.get("sources") if isinstance(payload, dict) else None
     if not isinstance(sources, list) or not all(
         isinstance(item, str) for item in sources
     ):
-        click.echo('stdin JSON must be {"sources": [str, ...]}', err=True)
-        ctx.exit(1)
-        return
+        print('stdin JSON must be {"sources": [str, ...]}', file=sys.stderr)
+        sys.exit(1)
 
     # dump() imports arbitrary extension modules, which may print to stdout at
     # Python or fd level and corrupt the stdout JSON. Park fd 1 aside, point
     # both sys.stdout and fd 1 at stderr for the imports, then emit the
-    # document with os.write to the parked fd: click.echo would follow the
+    # document with os.write to the parked fd: print would follow the
     # redirected stdout and cannot address the parked fd.
     saved = os.dup(1)
-    os.dup2(2, 1)
-    sys.stdout = sys.stderr  # type: ignore[assignment]
+    _ = os.dup2(2, 1)
+    sys.stdout = sys.stderr
     from finecode_extension_runner import action_meta
 
-    document = action_meta.dump(sources, project_dir=project_path)
-    os.write(saved, json.dumps(document).encode())
+    document = action_meta.dump(sources, project_dir=args.project_path)
+    _ = os.write(saved, json.dumps(document).encode())
     os.close(saved)
-    ctx.exit(0)
 
 
-@main.command()
-def version():
-    """Show version information"""
+def _run_version() -> None:
     package_version = metadata.version("finecode_extension_runner")
-    click.echo(f"FineCode Extension Runner {package_version}")
+    print(f"FineCode Extension Runner {package_version}")
+
+
+def main() -> None:
+    """Entry point: parse process argv and run the selected command."""
+    parser = _build_parser()
+    args = parser.parse_args()
+    if args.command == "start":
+        _run_start(args)
+    elif args.command == "dump-action-meta":
+        _run_dump_action_meta(args)
+    elif args.command == "version":
+        _run_version()
 
 
 if __name__ == "__main__":
