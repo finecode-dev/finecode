@@ -8,7 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
+import os
+import shutil
+import subprocess
+import sys
 import uuid
+from importlib import metadata
+from pathlib import Path
 
 import pytest
 from loguru import logger
@@ -147,3 +154,197 @@ def emit_log_method(monkeypatch: pytest.MonkeyPatch):
     methods = dict(wm_server._METHODS)
     methods["test/emitLog"] = _emit
     monkeypatch.setattr(wm_server, "_METHODS", methods)
+
+
+@dataclasses.dataclass
+class ClickFreeEnv:
+    """Paths only for the Click-free leaf proof; installer and dependency
+    reports stay in the test that consumes them."""
+
+    python_path: Path
+    project_dir: Path
+    wheel_dir: Path
+
+
+_CLICK_FREE_PACKAGES = (
+    "finecode_extension_runner",
+    "finecode_extension_api",
+    "finecode_jsonrpc",
+    "finecode_common",
+)
+
+_CLICK_FREE_FIXTURES = ("click_free_probe.py", "leaf_noisy_probe.py")
+
+
+def _clean_env() -> dict[str, str]:
+    """Subprocess environment without host venv leakage for leaf checks."""
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")
+    }
+
+
+def _repo_root() -> Path:
+    return Path(__file__).parents[2]
+
+
+def _venv_python(env_dir: Path) -> Path:
+    """Interpreter inside a venv without naming the platform's script dir."""
+    for relative in ("bin/python", "Scripts/python.exe"):
+        candidate = env_dir / relative
+        if candidate.exists():
+            return candidate
+    raise AssertionError(f"no python in {env_dir}")
+
+
+def _purelib(python: Path) -> Path:
+    """Absolute purelib dir of another interpreter, so .pth placement never guesses."""
+    completed = subprocess.run(
+        [
+            str(python),
+            "-c",
+            "import sysconfig; print(sysconfig.get_paths()['purelib'])",
+        ],
+        capture_output=True,
+        text=True,
+        env=_clean_env(),
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return Path(completed.stdout.strip())
+
+
+@pytest.fixture(scope="session")
+def click_free_env(tmp_path_factory: pytest.TempPathFactory) -> ClickFreeEnv:
+    """Fresh Click-free leaf env plus a space-containing project that uses it.
+
+    Wheels are built from disposable copies of the four workspace packages
+    (generated build/version files land in the staging copies, never in the
+    checkout; the checkout runner's resolved SCM version seeds the staged
+    runner build) and resolved into a fresh venv with nothing else added,
+    so nothing from the WM/dev host can leak into the leaf. The
+    ``dev_workspace`` copy keeps the existing development dependencies and
+    never becomes the leaf env.
+    """
+    project_dir = tmp_path_factory.mktemp("click free project")
+    wheel_dir = tmp_path_factory.mktemp("click_free_wheels")
+    stage = tmp_path_factory.mktemp("click_free_stage")
+    fixture_modules = tmp_path_factory.mktemp("click_free_fixture_modules")
+    for name in _CLICK_FREE_FIXTURES:
+        _ = shutil.copy(
+            _repo_root() / "tests" / "integration" / "fixtures" / name,
+            fixture_modules / name,
+        )
+    leaf_env_name = "clickfree"
+    venvs_dir = project_dir / ".venvs"
+    venvs_dir.mkdir(exist_ok=True)
+    leaf_dir = venvs_dir / leaf_env_name
+    created = subprocess.run(
+        [sys.executable, "-m", "venv", str(leaf_dir)],
+        capture_output=True,
+        text=True,
+        env=_clean_env(),
+        timeout=300,
+        check=False,
+    )
+    assert created.returncode == 0, created.stderr
+    leaf_python = _venv_python(leaf_dir)
+    runner_version = metadata.version("finecode_extension_runner")
+    for package in _CLICK_FREE_PACKAGES:
+        staged = stage / package
+        _ = shutil.copytree(
+            _repo_root() / package,
+            staged,
+            ignore=lambda _d, names: [
+                name
+                for name in names
+                if name in ("build", "dist", "__pycache__")
+                or name.endswith((".egg-info", ".pyc"))
+            ],
+        )
+        build_env = dict(_clean_env())
+        if package == "finecode_extension_runner":
+            build_env["SETUPTOOLS_SCM_PRETEND_VERSION"] = runner_version
+        built = subprocess.run(
+            [
+                str(leaf_python),
+                "-m",
+                "pip",
+                "wheel",
+                "--no-deps",
+                "-w",
+                str(wheel_dir),
+                str(staged),
+            ],
+            capture_output=True,
+            text=True,
+            env=build_env,
+            timeout=900,
+            check=False,
+        )
+        assert built.returncode == 0, (
+            f"wheel build failed for {package}:\n{built.stdout}\n{built.stderr}"
+        )
+    wheels = sorted(wheel_dir.glob("*.whl"))
+    assert len(wheels) >= len(_CLICK_FREE_PACKAGES), [w.name for w in wheels]
+    _ = wheel_dir.joinpath("identities.txt").write_text(
+        "\n".join(w.name for w in wheels) + "\n", encoding="utf-8"
+    )
+    installed = subprocess.run(
+        [str(leaf_python), "-m", "pip", "install", *(str(w) for w in wheels)],
+        capture_output=True,
+        text=True,
+        env=_clean_env(),
+        timeout=1200,
+        check=False,
+    )
+    assert installed.returncode == 0, installed.stderr[-4000:]
+
+    source_env = Path(sys.executable).parent.parent
+    dev_dir = venvs_dir / "dev_workspace"
+    _ = shutil.copytree(
+        source_env,
+        dev_dir,
+        symlinks=True,
+        ignore=lambda _d, names: [
+            n for n in names if n == "__pycache__" or n.endswith(".pyc")
+        ],
+    )
+    for candidate in (
+        dev_dir / "Scripts" / "activate.bat",
+        dev_dir / "bin" / "activate",
+    ):
+        if candidate.exists():
+            _ = candidate.write_text(
+                candidate.read_text(encoding="utf-8").replace(
+                    str(source_env), str(dev_dir)
+                ),
+                encoding="utf-8",
+            )
+    for env_python in (leaf_python, _venv_python(dev_dir)):
+        purelib = _purelib(env_python)
+        purelib.mkdir(parents=True, exist_ok=True)
+        _ = (purelib / "click_free_probe.pth").write_text(
+            str(fixture_modules) + "\n", encoding="utf-8"
+        )
+
+    _ = project_dir.joinpath("pyproject.toml").write_text(
+        f"""[project]
+name = "click-free-probe"
+version = "0.0.0"
+
+[dependency-groups]
+dev_workspace = ["finecode"]
+{leaf_env_name} = ["finecode_extension_runner"]
+
+[tool.finecode.action.click_free_probe]
+source = "click_free_probe.ClickFreeProbeAction"
+handlers = [{{ name = "probe", source = "click_free_probe.ClickFreeProbeHandler", env = "{leaf_env_name}" }}]
+""",
+        encoding="utf-8",
+    )
+    return ClickFreeEnv(
+        python_path=leaf_python, project_dir=project_dir, wheel_dir=wheel_dir
+    )

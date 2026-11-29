@@ -1,6 +1,6 @@
 [project]
 name = "finecode_common"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shared stdlib-plus-psutil internals for FineCode: event-loop lag mechanics and host readers. Imports neither FineCode packages nor OpenTelemetry."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -31,6 +31,9 @@ interpreters = [
 [tool.importlinter]
 root_package = "finecode_common"
 include_external_packages = true
+contract_types = [
+  "domain_purity: fine_python_import_linter.contracts.DomainPurityContract"
+]
 
 [[tool.importlinter.contracts]]
 id = "finecode-common-is-leaf"
@@ -105,6 +108,15 @@ forbidden_modules = [
   "fine_wal_events",
   "fine_wal_explorer",
   "opentelemetry",
+]
+
+[[tool.importlinter.contracts]]
+id = "env-layout-purity"
+name = "Managed layout resolver and cache proof stay stdlib-only"
+type = "domain_purity"
+domain_modules = [
+  "finecode_common.env_layout",
+  "finecode_common.cache_reuse",
 ]
 
 [tool.setuptools.package-dir]

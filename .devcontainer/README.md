@@ -57,7 +57,7 @@ and why a server started lazily after a crash is not one — is described under
 
 When the WM looks stalled, `py-spy` shows what its threads are doing without
 restarting it or changing its code. It lives in the root `dev_workspace` group, so
-it is at `.venvs/dev_workspace/bin/py-spy` after `prepare-envs --env=dev_workspace`
+it is at `$(scripts/fc-env env-path . dev_workspace)/bin/py-spy` after `prepare-envs --env=dev_workspace`
 (or `scripts/setup-dev-workspace.sh`).
 
 Use `sudo`: Yama's `ptrace_scope=1` lets a process attach only to its own
@@ -71,10 +71,10 @@ pgrep -f 'start-wm-server --port-file'
 pgrep -f 'start-wm-server.*--keep-alive'
 
 # one stack dump per thread
-sudo .venvs/dev_workspace/bin/py-spy dump --pid "$PID"
+sudo "$(scripts/fc-env env-path . dev_workspace)/bin/py-spy" dump --pid "$PID"
 
 # a 90-second flame graph
-sudo .venvs/dev_workspace/bin/py-spy record --pid "$PID" --duration 90 --output wm-profile.svg
+sudo "$(scripts/fc-env env-path . dev_workspace)/bin/py-spy" record --pid "$PID" --duration 90 --output wm-profile.svg
 ```
 
 `--subprocesses` is deliberately left off: it would fold every Extension Runner into

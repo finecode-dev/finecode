@@ -12,6 +12,7 @@ from loguru import logger
 
 from finecode import logger_utils, user_messages
 from finecode.wm_server.errors import WmError
+from finecode_common import env_layout
 
 if typing.TYPE_CHECKING:
     from finecode.cli_app import utils
@@ -406,6 +407,11 @@ def run(ctx) -> None:
                 )
                 sys.exit(1)
             else:
+                try:
+                    env_layout.find_layout(provided_workdir_path)
+                except env_layout.DeclarationRefused as exc:
+                    click.echo(f"FineCode: {exc.case}: {exc.message}", err=True)
+                    sys.exit(1)
                 workdir_path = provided_workdir_path
         elif arg.startswith("--project"):
             if projects is None:

@@ -2,6 +2,7 @@ import typing
 
 import cattrs
 from finecode_extension_api.interfaces import iserviceregistry
+from loguru import logger
 
 from finecode_extension_runner._converter import converter as _converter
 from finecode_extension_runner.di.registry import Registry
@@ -22,6 +23,16 @@ class ServiceRegistry(iserviceregistry.IServiceRegistry):
         # must never be re-pointed at another interface's instance by the
         # concrete-type aliasing below.
         self._self_bound_types: set[type] = set()
+        self._refused_interfaces: set[type] = set()
+        self._refusal_source: object = "unknown"
+
+    def refuse_interface(self, interface: type) -> None:
+        """Refuse every later binding of ``interface``; the binding stays unchanged."""
+        self._refused_interfaces.add(interface)
+
+    def with_source(self, source: object) -> iserviceregistry.IServiceRegistry:
+        """Return a view that logs ``source`` when it refuses a binding."""
+        return _SourcedServiceRegistry(self, source)
 
     def register_impl(
         self,
@@ -30,6 +41,13 @@ class ServiceRegistry(iserviceregistry.IServiceRegistry):
         raw_config: dict | None = None,
     ) -> None:
         """Bind ``interface`` to ``impl``."""
+        if interface in self._refused_interfaces:
+            logger.error(
+                f"refused binding of '{interface.__module__}."
+                f"{interface.__qualname__}' from source '{self._refusal_source}': "
+                "this interface is owned by the Extension Runner and cannot be rebound"
+            )
+            return
         # Resolve config here rather than inside the factory so that every
         # binding picks up declaration config and env overrides regardless of
         # who registered it -- an activator, a `[[tool.finecode.service]]`
@@ -78,3 +96,24 @@ class ServiceRegistry(iserviceregistry.IServiceRegistry):
                 return await registry.get_instance(interface)
 
             self._di_registry.register_factory(impl, through_factory)
+
+
+class _SourcedServiceRegistry(iserviceregistry.IServiceRegistry):
+    """Thin per-activator view that names its source when refused."""
+
+    def __init__(self, inner: ServiceRegistry, source: object) -> None:
+        self._inner = inner
+        self._source = source
+
+    def register_impl(
+        self,
+        interface: type[T],
+        impl: type[T],
+        raw_config: dict[typing.Any, typing.Any] | None = None,
+    ) -> None:
+        previous = self._inner._refusal_source
+        self._inner._refusal_source = self._source
+        try:
+            self._inner.register_impl(interface, impl, raw_config)
+        finally:
+            self._inner._refusal_source = previous

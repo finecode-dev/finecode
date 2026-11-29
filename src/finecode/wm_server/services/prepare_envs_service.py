@@ -23,6 +23,7 @@ from loguru import logger
 
 from finecode import user_messages
 from finecode.wm_server import context, domain
+from finecode.wm_server.runner import finecode_cmd
 from finecode.wm_server.services import action_meta_cache
 
 if TYPE_CHECKING:
@@ -200,9 +201,15 @@ def _wheelhouse_dir(workdir_path: pathlib.Path) -> pathlib.Path:
     It lives under the workspace root's ``dev_workspace`` venv cache (beside the
     WM's discovery file) rather than a separate workspace-root directory: the
     wheelhouse is derived build state, not committed configuration, and a
-    recreated ``dev_workspace`` correctly invalidates it.
+    recreated ``dev_workspace`` correctly invalidates it. The venv directory
+    is the resolved address, so in a
+    managed workspace it lives under the envs root, outside the source root.
     """
-    return workdir_path / ".venvs" / "dev_workspace" / "cache" / "wheelhouse"
+    return (
+        finecode_cmd.get_venv_dir_path(workdir_path, "dev_workspace")
+        / "cache"
+        / "wheelhouse"
+    )
 
 
 def _write_wheelhouse_manifest(
@@ -395,8 +402,8 @@ async def _prepare_envs_impl(
     4. Start all dev_workspace runners.
     4.5. Install each project's dev_workspace env (preset-resolved deps).
     4.6. Wheel mode only: build a wheel for every workspace package, each by
-         its own project's runner, into
-         ``<ws_root>/.venvs/dev_workspace/cache/wheelhouse``.
+         its own project's runner, into the resolved ``dev_workspace`` venv's
+         ``cache/wheelhouse`` (``<ws_root>/.venvs/...`` unmanaged).
     5. create_envs across all projects (the selected envs; every env when no selection is active).
     6. install_envs across all projects (installs the selected non-dev_workspace
        envs; in wheel mode they install from the wheelhouse).
@@ -579,7 +586,9 @@ async def _prepare_envs_impl(
     for p in other_projects:
         dw_env: dict[str, str] = {
             "name": "dev_workspace",
-            "venv_dir_path": (p.dir_path / ".venvs" / "dev_workspace").as_uri(),
+            "venv_dir_path": finecode_cmd.get_venv_dir_path(
+                p.dir_path, "dev_workspace"
+            ).as_uri(),
             "project_def_path": (p.dir_path / "pyproject.toml").as_uri(),
         }
         # Same lookup as the per-env prepare loop below: a project-pinned
@@ -838,7 +847,9 @@ async def install_env_for_project(
             # Cannot install the root project's dev_workspace via itself — circular.
             # Non-dev_workspace envs on the root project are safe because by then the
             # root dev_workspace runner is already running.
-            venv_path = project.dir_path / ".venvs" / "dev_workspace"
+            venv_path = finecode_cmd.get_venv_dir_path(
+                project.dir_path, "dev_workspace"
+            )
             if not venv_path.exists():
                 detail = f"venv directory does not exist ({venv_path})"
             else:
@@ -922,7 +933,9 @@ async def install_env_for_project(
 
     env_spec: dict[str, str] = {
         "name": env_name,
-        "venv_dir_path": (project.dir_path / ".venvs" / env_name).as_uri(),
+        "venv_dir_path": finecode_cmd.get_venv_dir_path(
+            project.dir_path, env_name
+        ).as_uri(),
         "project_def_path": (project.dir_path / "pyproject.toml").as_uri(),
     }
     interpreter = (
@@ -959,7 +972,7 @@ async def install_env_for_project(
             f"install_envs failed for env '{env_name}' in '{project.name}': {error}"
         )
     action_meta_cache.forget_failures(
-        ws_context, project.dir_path / ".venvs" / env_name
+        ws_context, finecode_cmd.get_venv_dir_path(project.dir_path, env_name)
     )
 
 

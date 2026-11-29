@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Managed-workspace interpreter launcher.
+
+In-source scripts reach environments through this one stdlib launcher
+instead of hardcoding ``.venvs`` paths. The ``<project-rel>`` path is
+relative to the source root containing this launcher, and resolution is
+the same from any cwd.
+
+Forms:
+  fc-env run <project-rel> <env> [args...]  exec <address>/bin/python
+  fc-env env-path <project-rel> <env>        print <address> if the env exists
+  fc-env address <project-rel> <env>          print <address> either way
+
+Errors go to stderr as ``fc-env: <case>: <message>``. Exit 2 on refusal
+or a missing env; ``env-path`` exits 1 silently when unmanaged and missing.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+
+def _load_resolver() -> object:
+    here = Path(__file__).resolve()
+    source_root = here.parent.parent
+    mod_path = (
+        source_root / "finecode_common" / "src" / "finecode_common" / "env_layout.py"
+    )
+    spec = importlib.util.spec_from_file_location("fc_env_layout", str(mod_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load env_layout from " + str(mod_path))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _fail(case: str, message: str) -> int:
+    sys.stderr.write("fc-env: " + case + ": " + message + "\n")
+    return 2
+
+
+def _resolve(
+    resolver: object, project_rel: str, env_name: str
+) -> tuple:
+    source_root = Path(__file__).resolve().parent.parent
+    project_dir = source_root / project_rel if project_rel != "." else source_root
+    try:
+        managed = resolver.find_layout(project_dir) is not None  # type: ignore[attr-defined]
+        address = resolver.env_address(project_dir, env_name)  # type: ignore[attr-defined]
+    except resolver.DeclarationRefused as exc:  # type: ignore[attr-defined]
+        return None, False, _fail(exc.case, exc.message)
+    return address, managed, 0
+
+
+def _python_in(address: Path) -> Path | None:
+    if sys.platform == "win32":
+        candidate = address / "Scripts" / "python.exe"
+    else:
+        candidate = address / "bin" / "python"
+    try:
+        exists = candidate.is_file()
+    except OSError:
+        exists = False
+    return candidate if exists else None
+
+
+def _cmd_run(resolver: object, argv: list) -> int:
+    if len(argv) < 2:
+        sys.stderr.write("fc-env: usage: fc-env run <project-rel> <env> [args...]\n")
+        return 2
+    project_rel, env_name, rest = argv[0], argv[1], argv[2:]
+    address, _managed, code = _resolve(resolver, project_rel, env_name)
+    if address is None:
+        return code
+    python = _python_in(address)
+    if python is None:
+        return _fail(
+            "environment-missing",
+            "environment '" + env_name + "' has no interpreter at " + str(address),
+        )
+    try:
+        os.execv(str(python), [str(python)] + rest)
+    except OSError as exc:
+        return _fail("environment-missing", "cannot exec " + str(python) + ": " + str(exc))
+    return 2  # pragma: no cover - execv only returns on failure
+
+
+def _cmd_env_path(resolver: object, argv: list, require_exists: bool) -> int:
+    if len(argv) != 2:
+        sys.stderr.write(
+            "fc-env: usage: fc-env env-path|address <project-rel> <env>\n"
+        )
+        return 2
+    project_rel, env_name = argv
+    address, managed, code = _resolve(resolver, project_rel, env_name)
+    if address is None:
+        return code
+    if _python_in(address) is not None:
+        sys.stdout.write(str(address) + "\n")
+        return 0
+    if not require_exists:
+        sys.stdout.write(str(address) + "\n")
+        return 0
+    if not managed:
+        return 1
+    return _fail(
+        "environment-missing",
+        "environment '" + env_name + "' has no interpreter at " + str(address),
+    )
+
+
+def main(argv: list) -> int:
+    if len(argv) < 2:
+        sys.stderr.write(
+            "fc-env: usage: fc-env {run|env-path|address} <project-rel> <env> [args...]\n"
+        )
+        return 2
+    resolver = _load_resolver()
+    command, rest = argv[0], argv[1:]
+    if command == "run":
+        return _cmd_run(resolver, rest)
+    if command == "env-path":
+        return _cmd_env_path(resolver, rest, require_exists=True)
+    if command == "address":
+        return _cmd_env_path(resolver, rest, require_exists=False)
+    sys.stderr.write("fc-env: unknown command '" + command + "'\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

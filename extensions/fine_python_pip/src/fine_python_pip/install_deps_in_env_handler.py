@@ -3,7 +3,11 @@ import pathlib
 
 from fine_envs import install_deps_in_env_action
 from finecode_extension_api import code_action
-from finecode_extension_api.interfaces import icommandrunner, ilogger
+from finecode_extension_api.interfaces import (
+    icommandrunner,
+    ilogger,
+    imanagedenvlayout,
+)
 from finecode_extension_api.resource_uri import resource_uri_to_path
 
 
@@ -24,10 +28,12 @@ class PipInstallDepsInEnvHandler(
         config: PipInstallDepsInEnvHandlerConfig,
         command_runner: icommandrunner.ICommandRunner,
         logger: ilogger.ILogger,
+        managed_env_layout: imanagedenvlayout.IManagedEnvLayout,
     ) -> None:
         self.config = config
         self.command_runner = command_runner
         self.logger = logger
+        self.managed_env_layout = managed_env_layout
 
     async def run(
         self,
@@ -38,6 +44,22 @@ class PipInstallDepsInEnvHandler(
         dependencies = payload.dependencies
         venv_dir_path = resource_uri_to_path(payload.venv_dir_path)
         project_dir_path = resource_uri_to_path(payload.project_dir_path)
+        try:
+            managed = self.managed_env_layout.is_managed(project_dir_path)
+        except imanagedenvlayout.LayoutDeclarationRefusedError as exc:
+            return install_deps_in_env_action.InstallDepsInEnvRunResult(
+                errors=[f"FineCode: {exc.case}: {exc.message}"]
+            )
+        if managed:
+            return install_deps_in_env_action.InstallDepsInEnvRunResult(
+                errors=[
+                    (
+                        "Managed workspace: pip cannot prove "
+                        "hardlink reuse of the shared uv cache for env "
+                        f"'{env_name}' ({venv_dir_path}); use the uv installer"
+                    )
+                ]
+            )
         python_executable = venv_dir_path / "bin" / "python"
 
         cmd = self._construct_pip_install_cmd(

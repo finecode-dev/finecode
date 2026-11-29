@@ -26,12 +26,11 @@ def env_label(env: EnvInfo) -> str:
 
     The env name alone is ambiguous when one dispatch call spans multiple
     projects (e.g. prepare-envs' dev_workspace bootstrap step creates one
-    same-named "dev_workspace" env per subproject). ``venv_dir_path`` is
-    always ``<project_dir>/.venvs/<env_name>`` (every caller must supply it
-    to locate the venv), so the project directory name is recoverable for
-    any caller without a caller-supplied label.
+    same-named "dev_workspace" env per subproject). The project directory is
+    the parent of ``project_def_path``, so the label needs no caller-supplied
+    extra and never depends on where the venv itself lives.
     """
-    project_dir = resource_uri_to_path(env.venv_dir_path).parent.parent
+    project_dir = resource_uri_to_path(env.project_def_path).parent
     return f"{project_dir.name}/{env.name}"
 
 

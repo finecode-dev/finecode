@@ -29,6 +29,18 @@ def main() -> None:
     if any("no-command" in s for s in sources):
         print("Error: No such command 'dump-action-meta'.", file=sys.stderr)
         sys.exit(2)
+    if any("usage-error" in s for s in sources):
+        print(
+            "usage: cli dump-action-meta [-h] --project-path PROJECT_PATH",
+            file=sys.stderr,
+        )
+        print(
+            "cli dump-action-meta: error: argument --project-path: "
+            "invalid --project-path value: 'missing' "
+            "(must be an existing directory)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     if any("skew-format" in s for s in sources):
         json.dump({"format": 2}, sys.stdout)
         return
@@ -91,6 +103,17 @@ async def test_skew_without_subcommand(fake_project: Path) -> None:
     )
 
     assert outcome.kind == "skew"
+
+
+async def test_usage_error_without_legacy_marker_is_env_unusable(
+    fake_project: Path,
+) -> None:
+    """A current-parser usage failure is not legacy skew, so the env is rebuilt."""
+    outcome = await action_meta_dump.run_dump(
+        sys.executable, fake_project, ["usage-error"], attempt_timeout=30.0
+    )
+
+    assert outcome.kind == "env_unusable"
 
 
 async def test_skew_on_other_format(fake_project: Path) -> None:

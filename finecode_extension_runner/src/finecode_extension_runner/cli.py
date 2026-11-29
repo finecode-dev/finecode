@@ -1,5 +1,4 @@
-"""FineCode Extension Runner command line.
-"""
+"""FineCode Extension Runner command line."""
 
 import argparse
 import json
@@ -19,6 +18,16 @@ def _existing_dir(value: str) -> Path:
     return path.resolve()
 
 
+def _absolute_dir(value: str) -> Path:
+    """Argparse type: an absolute directory path (need not exist yet)."""
+    path = Path(value)
+    if not value or not path.is_absolute():
+        raise argparse.ArgumentTypeError(
+            f"invalid --venv-dir value: {value!r} (must be an absolute directory path)"
+        )
+    return path
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -29,6 +38,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = start.add_argument("--wal", action="store_true", default=False)
     _ = start.add_argument("--project-path", type=_existing_dir, required=True)
     _ = start.add_argument("--env-name", default=None)
+    _ = start.add_argument("--venv-dir", type=_absolute_dir, default=None)
 
     dump = sub.add_parser(
         "dump-action-meta",
@@ -70,14 +80,17 @@ def _run_start(args: argparse.Namespace) -> None:
         print("Environment name(--env-name) is required", file=sys.stderr)
         sys.exit(1)
 
+    if args.venv_dir is None:
+        print("Venv directory(--venv-dir) is required", file=sys.stderr)
+        sys.exit(1)
+
     global_state.log_level = args.log_level
     global_state.project_dir_path = args.project_path
     global_state.env_name = args.env_name
+    global_state.venv_dir_path = args.venv_dir
     wal_writer = er_wal.ErWalWriter() if args.wal else None
 
-    log_file_path = (
-        args.project_path / ".venvs" / args.env_name / "logs" / "runner" / "runner.log"
-    )
+    log_file_path = args.venv_dir / "logs" / "runner" / "runner.log"
 
     global_state.log_file_path = logs.setup_logging(
         log_level=args.log_level,

@@ -88,7 +88,14 @@ def test_help_lists_commands_and_options() -> None:
 
     start_help = _run("start", "--help")
     assert start_help.returncode == 0, start_help.stderr
-    for option in ("--log-level", "--debug", "--wal", "--project-path", "--env-name"):
+    for option in (
+        "--log-level",
+        "--debug",
+        "--wal",
+        "--project-path",
+        "--env-name",
+        "--venv-dir",
+    ):
         assert option in start_help.stdout
 
     dump_help = _run("dump-action-meta", "--help")
@@ -131,7 +138,7 @@ _START_PROBE = (
     "er_wal.ErWalWriter = lambda *a, **k: calls.update(wal=True) or 'WAL_SENTINEL'\n"
     "rs.start_runner_sync = lambda wal_writer=None: calls.update(sync_wal=wal_writer)\n"
     "cli.main()\n"
-    "print(json.dumps({'log_level': global_state.log_level, 'project': str(global_state.project_dir_path), 'env': global_state.env_name, 'calls': {k: str(v) for k, v in calls.items()}}))\n"
+    "print(json.dumps({'log_level': global_state.log_level, 'project': str(global_state.project_dir_path), 'env': global_state.env_name, 'venv': str(global_state.venv_dir_path), 'calls': {k: str(v) for k, v in calls.items()}}))\n"
 )
 
 
@@ -154,13 +161,20 @@ def test_start_option_forms_and_defaults(tmp_path: Path) -> None:
     expected = str(project.resolve())
 
     equals = _probe_start(
-        ["start", "--log-level=INFO", f"--project-path={project}", "--env-name=env1"]
+        [
+            "start",
+            "--log-level=INFO",
+            f"--project-path={project}",
+            "--env-name=env1",
+            f"--venv-dir={tmp_path / 'venv1'}",
+        ]
     )
     assert equals.returncode == 0, equals.stderr
     payload = json.loads(equals.stdout)
     assert payload["log_level"] == "INFO"
     assert payload["project"] == expected
     assert payload["env"] == "env1"
+    assert payload["venv"] == str(tmp_path / "venv1")
     assert "wal" not in payload["calls"]
 
     space = _probe_start(
@@ -172,6 +186,8 @@ def test_start_option_forms_and_defaults(tmp_path: Path) -> None:
             str(project),
             "--env-name",
             "env2",
+            "--venv-dir",
+            str(tmp_path / "venv2"),
             "--wal",
         ]
     )
@@ -180,6 +196,7 @@ def test_start_option_forms_and_defaults(tmp_path: Path) -> None:
     assert payload["log_level"] == "DEBUG"
     assert payload["project"] == expected
     assert payload["env"] == "env2"
+    assert payload["venv"] == str(tmp_path / "venv2")
     assert payload["calls"].get("wal") == "True"
 
 
@@ -187,14 +204,19 @@ def test_start_accepts_paths_with_spaces_and_resolves_links(tmp_path: Path) -> N
     """Directories with spaces parse, and relative or symlinked paths arrive resolved."""
     spaced = tmp_path / "my proj"
     spaced.mkdir()
-    probe = _probe_start(["start", "--project-path", str(spaced), "--env-name", "e"])
+    venv = str(tmp_path / "venv")
+    probe = _probe_start(
+        ["start", "--project-path", str(spaced), "--env-name", "e", "--venv-dir", venv]
+    )
     assert probe.returncode == 0, probe.stderr
     assert json.loads(probe.stdout)["project"] == str(spaced.resolve())
+    assert json.loads(probe.stdout)["venv"] == venv
 
     sub = tmp_path / "sub"
     sub.mkdir()
     relative = _probe_start(
-        ["start", "--project-path", "sub", "--env-name", "e"], cwd=tmp_path
+        ["start", "--project-path", "sub", "--env-name", "e", "--venv-dir", venv],
+        cwd=tmp_path,
     )
     assert relative.returncode == 0, relative.stderr
     assert json.loads(relative.stdout)["project"] == str(sub.resolve())
@@ -204,17 +226,29 @@ def test_start_accepts_paths_with_spaces_and_resolves_links(tmp_path: Path) -> N
         link.symlink_to(sub, target_is_directory=True)
     except OSError:
         pytest.skip("symlink creation is unavailable on this platform")
-    linked = _probe_start(["start", "--project-path", str(link), "--env-name", "e"])
+    linked = _probe_start(
+        ["start", "--project-path", str(link), "--env-name", "e", "--venv-dir", venv]
+    )
     assert linked.returncode == 0, linked.stderr
     assert json.loads(linked.stdout)["project"] == str(sub.resolve())
 
-    missing = _run("start", "--project-path", str(tmp_path / "nope"), "--env-name", "e")
+    missing = _run(
+        "start",
+        "--project-path",
+        str(tmp_path / "nope"),
+        "--env-name",
+        "e",
+        "--venv-dir",
+        venv,
+    )
     assert missing.returncode != 0
     assert missing.stderr
 
     as_file = tmp_path / "file.txt"
     as_file.write_text("x", encoding="utf-8")
-    not_dir = _run("start", "--project-path", str(as_file), "--env-name", "e")
+    not_dir = _run(
+        "start", "--project-path", str(as_file), "--env-name", "e", "--venv-dir", venv
+    )
     assert not_dir.returncode != 0
     assert not_dir.stderr
 
@@ -233,12 +267,37 @@ def test_start_rejects_missing_args_and_unknown_options(tmp_path: Path) -> None:
     assert no_env.returncode != 0
     assert "env-name" in no_env.stderr
 
+    no_venv = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            CLI_MODULE,
+            "start",
+            "--project-path",
+            str(project),
+            "--env-name",
+            "e",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert no_venv.returncode != 0
+    assert "venv-dir" in no_venv.stderr
+
     no_project = _run("start", "--env-name", "e")
     assert no_project.returncode != 0
     assert no_project.stderr
 
     unknown_option = _run(
-        "start", "--project-path", str(project), "--env-name", "e", "--bogus"
+        "start",
+        "--project-path",
+        str(project),
+        "--env-name",
+        "e",
+        "--venv-dir",
+        str(tmp_path / "venv"),
+        "--bogus",
     )
     assert unknown_option.returncode != 0
     assert unknown_option.stderr
@@ -282,7 +341,7 @@ _DEBUG_PREAMBLE = (
     "logs.setup_logging = lambda log_level, log_file_path: 'dummy.log'\n"
     "er_wal.ErWalWriter = lambda *a, **k: 'WAL_SENTINEL'\n"
     "rs.start_runner_sync = lambda wal_writer=None: events.append(('sync', wal_writer))\n"
-    "sys.argv = ['cli', 'start', '--debug', '--project-path', sys.argv[2], '--env-name', 'e']\n"
+    "sys.argv = ['cli', 'start', '--debug', '--project-path', sys.argv[2], '--env-name', 'e', '--venv-dir', sys.argv[3]]\n"
 )
 
 
@@ -296,7 +355,7 @@ def test_debug_announcement_is_readable_while_wait_is_blocked(tmp_path: Path) ->
         "print('EVENTS:' + json.dumps(events), file=sys.stderr)\n"
     )
     proc = subprocess.Popen(
-        [sys.executable, "-c", script, "block", str(project)],
+        [sys.executable, "-c", script, "block", str(project), str(tmp_path / "venv")],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -327,7 +386,7 @@ def test_debug_attach_precedes_breakpoint_and_startup(tmp_path: Path) -> None:
         "print('EVENTS:' + json.dumps([[k, (v if not isinstance(v, str) else 'sentinel')] for k, v in events]), file=sys.stderr)\n"
     )
     completed = subprocess.run(
-        [sys.executable, "-c", script, "ok", str(project)],
+        [sys.executable, "-c", script, "ok", str(project), str(tmp_path / "venv")],
         capture_output=True,
         text=True,
         timeout=60,
@@ -353,7 +412,7 @@ def test_debug_setup_failure_keeps_startup_and_skips_debugpy_without_flag(
         "print('EVENTS:' + json.dumps([k for k, _ in events]), file=sys.stderr)\n"
     )
     failed = subprocess.run(
-        [sys.executable, "-c", script, "fail", str(project)],
+        [sys.executable, "-c", script, "fail", str(project), str(tmp_path / "venv")],
         capture_output=True,
         text=True,
         timeout=60,
@@ -363,7 +422,7 @@ def test_debug_setup_failure_keeps_startup_and_skips_debugpy_without_flag(
 
     plain_script = (
         "import sys\n"
-        "sys.argv = ['cli', 'start', '--project-path', sys.argv[1], '--env-name', 'e']\n"
+        "sys.argv = ['cli', 'start', '--project-path', sys.argv[1], '--env-name', 'e', '--venv-dir', sys.argv[2]]\n"
         "from finecode_extension_runner import cli\n"
         "import finecode_extension_runner.start as rs\n"
         "import finecode_extension_runner.logs as logs\n"
@@ -373,7 +432,7 @@ def test_debug_setup_failure_keeps_startup_and_skips_debugpy_without_flag(
         "print('DEBUGPY_ABSENT' if 'debugpy' not in sys.modules else 'DEBUGPY_PRESENT', file=sys.stderr)\n"
     )
     plain = subprocess.run(
-        [sys.executable, "-c", plain_script, str(project)],
+        [sys.executable, "-c", plain_script, str(project), str(tmp_path / "venv")],
         capture_output=True,
         text=True,
         timeout=60,

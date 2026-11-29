@@ -1,5 +1,11 @@
 # Changelog for `finecode_extension_api`
 
+## 0.6.1
+
+Additive: the new `IManagedEnvLayout` interface and its two exceptions
+(`LayoutDeclarationRefusedError`, `CacheReuseUnprovenError`); no existing
+interface changed.
+
 ## 0.6.0 — BREAKING
 
 Breaking changes (minor bump is breaking in `0.x`):

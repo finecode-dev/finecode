@@ -82,6 +82,26 @@ async def wm_with_er(workspace_dir_with_er, tmp_path):
         kill_group(wm.proc)
 
 
+@pytest.fixture(params=["unmanaged", "managed"])
+def recovery_workspace(request):
+    """Both address layouts for the env-gone recovery test (P3.6)."""
+    if request.param == "managed":
+        return request.getfixturevalue("managed_workspace_dir_with_er")
+    return request.getfixturevalue("workspace_dir_with_er")
+
+
+@pytest.fixture
+async def wm_with_recovery_workspace(recovery_workspace, tmp_path):
+    """A running WM with a real runner for the parametrized workspace."""
+    wm = await _start_wm(recovery_workspace, tmp_path / "wm_port")
+    client = await _connected(wm, recovery_workspace)
+    try:
+        yield client, recovery_workspace
+    finally:
+        await client.close()
+        kill_group(wm.proc)
+
+
 async def test_a_runner_that_comes_back_is_reported_running(wm_with_er) -> None:
     """PRD-0008-AC16 — a runner recovery reports the runner's post-recovery
     state, and a runner that does come back is reported as running.
@@ -137,7 +157,7 @@ async def test_configuration_edited_on_disk_takes_effect_without_reconnecting(
 
 
 async def test_recovery_names_the_environment_command_when_the_env_is_gone(
-    wm_with_er,
+    wm_with_recovery_workspace,
 ) -> None:
     """PRD-0008-AC14 — when a recovery cannot finish because the environment no
     longer satisfies the configuration, the report names the command to run.
@@ -146,12 +166,17 @@ async def test_recovery_names_the_environment_command_when_the_env_is_gone(
     as a dependency added to pyproject.toml without reinstalling: the runner
     cannot come back, and what the caller needs is the environment command, not
     the runner's import error.
+
+    Runs against both the unmanaged and the managed address layout; in the
+    managed case the env is moved away from its address outside the source.
     """
-    client, workspace_dir = wm_with_er
+    from finecode_common import env_layout
+
+    client, workspace_dir = wm_with_recovery_workspace
 
     # Take the environment away underneath the running runner.
-    venv_dir = workspace_dir / ".venvs" / "dev_workspace"
-    venv_dir.rename(workspace_dir / ".venvs" / "dev_workspace_moved")
+    venv_dir = env_layout.env_address(workspace_dir, "dev_workspace")
+    venv_dir.rename(venv_dir.parent / "dev_workspace_moved")
 
     result = await client.restart_runner(
         project=str(workspace_dir), env="dev_workspace"

@@ -532,10 +532,12 @@ async def _start_extension_runner_process(
     runner_config = env_config.runner_config
 
     log_level = runner_config.logging.default_level
+    venv_dir_path = finecode_cmd.get_venv_dir_path(runner.working_dir_path, runner.env_name)
     process_args: list[str] = [
         f"--log-level={log_level}",
         f"--project-path={runner.working_dir_path.as_posix()}",
         f"--env-name={runner.env_name}",
+        f"--venv-dir={venv_dir_path.as_posix()}",
     ]
     if ws_context.wal_writer is not None:
         process_args.append("--wal")

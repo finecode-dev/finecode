@@ -1895,14 +1895,15 @@ async def ensure_handler_instantiated(
     logger.trace(f"Load action handler {handler.name}")
     try:
         action_handler = run_utils.import_module_member_by_source_str(handler.source)
-    except ModuleNotFoundError as error:
+    except ImportError as error:
         logger.error(
             f"Source of action handler {handler.name} '{handler.source}'"
             " could not be imported"
         )
         logger.error(error)
         raise ActionFailedException(
-            f"Import of action handler '{handler.name}' failed: {handler.source}"
+            f"Import of action handler '{handler.name}' failed: "
+            f"{handler.source}: {error}"
         ) from error
 
     def get_handler_config(param_type):

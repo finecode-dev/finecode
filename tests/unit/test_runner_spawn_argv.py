@@ -68,4 +68,5 @@ async def test_runner_server_cmd_is_argv(
         "--log-level=INFO",
         f"--project-path={tmp_path.as_posix()}",
         "--env-name=test_env",
+        f"--venv-dir={(tmp_path / '.venvs' / 'test_env').as_posix()}",
     ]

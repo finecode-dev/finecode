@@ -212,15 +212,16 @@ def test_dump_subcommand_is_lean_and_print_safe(tmp_path) -> None:
     """Import-time prints cannot corrupt the document, and the dump stays out of the server stack."""
     script = (
         "import sys\n"
+        "sys.argv = ['cli', 'dump-action-meta', '--project-path', sys.argv[1]]\n"
         "from finecode_extension_runner import cli\n"
-        f"cli.main(['dump-action-meta', '--project-path={tmp_path}'], standalone_mode=False)\n"
+        "cli.main()\n"
         "print('DUMP_RETURNED')\n"
         "print('LOGURU_ABSENT' if 'loguru' not in sys.modules else 'LOGURU_PRESENT')\n"
         "print('ERSERVER_ABSENT' if 'finecode_extension_runner.er_server' not in sys.modules else 'ERSERVER_PRESENT')\n"
     )
     payload = json.dumps({"sources": ["action_meta_fixtures.noisy.NoisyAction"]})
     completed = subprocess.run(
-        [sys.executable, "-c", script],
+        [sys.executable, "-c", script, str(tmp_path)],
         input=payload,
         capture_output=True,
         text=True,
@@ -285,16 +286,21 @@ def test_separate_partial_type_key(tmp_path, fixtures_on_path) -> None:
 
 
 def test_cli_version_and_start_help_regression() -> None:
-    """The lean-import move keeps the existing commands working."""
-    from click.testing import CliRunner
-
-    from finecode_extension_runner import cli
-
-    runner = CliRunner()
-    version = runner.invoke(cli.main, ["version"])
-    assert version.exit_code == 0
-    assert "FineCode Extension Runner " in version.output
-    help_result = runner.invoke(cli.main, ["start", "--help"])
-    assert help_result.exit_code == 0
-    assert "--project-path" in help_result.output
-    assert "--env-name" in help_result.output
+    """The stdlib parser keeps the existing commands working."""
+    version = subprocess.run(
+        [sys.executable, "-m", "finecode_extension_runner.cli", "version"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert version.returncode == 0, version.stderr
+    assert "FineCode Extension Runner " in version.stdout
+    help_result = subprocess.run(
+        [sys.executable, "-m", "finecode_extension_runner.cli", "start", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert help_result.returncode == 0, help_result.stderr
+    assert "--project-path" in help_result.stdout
+    assert "--env-name" in help_result.stdout

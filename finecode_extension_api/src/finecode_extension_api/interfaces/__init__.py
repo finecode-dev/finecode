@@ -17,6 +17,7 @@ from finecode_extension_api.interfaces.ijsonrpcclient import IJsonRpcClient
 from finecode_extension_api.interfaces.iknowledgestore import IKnowledgeStore
 from finecode_extension_api.interfaces.ilogger import ILogger
 from finecode_extension_api.interfaces.ilspclient import ILspClient
+from finecode_extension_api.interfaces.imanagedenvlayout import IManagedEnvLayout
 from finecode_extension_api.interfaces.iprocessexecutor import IProcessExecutor
 from finecode_extension_api.interfaces.iprojectactionrunner import (
     IProjectActionRunner,
@@ -55,6 +56,7 @@ __all__ = [
     "IKnowledgeStore",
     "ILogger",
     "ILspClient",
+    "IManagedEnvLayout",
     "IProcessExecutor",
     "IProjectActionRunner",
     "IProjectInfoProvider",

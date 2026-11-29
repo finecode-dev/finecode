@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import pathlib
 
+from finecode_common import env_layout
 from loguru import logger
 
 from finecode.wm_server import context, domain
@@ -134,6 +135,12 @@ async def _handle_add_dir(
         params = params or {}
         dir_path = pathlib.Path(params["dirPath"])
         start_runners: bool = params.get("startRunners", True)
+        # a broken or foreign managed declaration refuses
+        # before the dir is tracked, so no runner ever starts from it.
+        try:
+            env_layout.find_layout(dir_path)
+        except env_layout.DeclarationRefused as exc:
+            raise ValueError(f"{exc.case}: {exc.message}") from None
         initialize_all_handlers: bool = params.get("initializeAllHandlers", True)
         projects_filter: set[str] | None = (
             set(params["projects"]) if params.get("projects") else None

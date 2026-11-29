@@ -5,8 +5,11 @@ The WM server is the shared backbone that holds the WorkspaceContext. Any client
 (LSP server, MCP server, CLI) can start it if not already running and connect to it.
 When the last client disconnects, the server shuts down automatically.
 
-Discovery: writes the listening port to .venvs/dev_workspace/cache/finecode/wm_port
-so clients can find it (same cache directory used for action results).
+Discovery: writes the listening port to the resolved dev_workspace venv's
+``cache/finecode/wm_port`` (``<project>/.venvs/dev_workspace/...`` unmanaged;
+a managed address outside the source root — see
+``finecode_common.env_layout``) so clients can find it (same cache
+directory used for action results).
 
 Protocol:  see _jsonrpc.py (framing) and _api_handlers.py (method implementations).
 """

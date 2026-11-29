@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import os
 import shutil
 import signal
@@ -14,6 +15,8 @@ import time
 from pathlib import Path
 
 import pytest
+
+from tests.managed_fixtures import make_managed_tree
 
 # ---------------------------------------------------------------------------
 # Process helpers
@@ -206,6 +209,63 @@ def workspace_dir_with_er(tmp_path: Path) -> Path:
     the WM can start a real ER immediately without running prepare-envs.
     """
     return _build_workspace_with_er_venv(tmp_path)
+
+
+@pytest.fixture
+def managed_workspace_dir_with_er(tmp_path: Path) -> Path:
+    """Managed (S1) workspace with a dev_workspace env at its managed address.
+
+    Same shape as ``workspace_dir_with_er`` but declared managed: the project
+    lives at ``<L>/finecode/ws/source`` and its env at
+    ``<L>/finecode/ws/envs/.venvs/dev_workspace``. Returns the source dir.
+    """
+    return _build_managed_workspace_with_er_venv(tmp_path)
+
+
+def _build_managed_workspace_with_er_venv(tmp_path: Path) -> Path:
+    """Managed variant of ``_build_workspace_with_er_venv`` (P3.6)."""
+    from finecode_common import env_layout
+
+    tree = make_managed_tree(tmp_path)
+    (tree.source / "pyproject.toml").write_text(
+        "[project]\n"
+        'name = "test-project"\n'
+        'version = "0.1.0"\n'
+        "\n"
+        "[dependency-groups]\n"
+        'dev_workspace = ["finecode"]\n'
+        "\n"
+        "[tool.finecode]\n\n"
+        "[[tool.finecode.actions]]\n"
+        'name = "test_action"\n\n'
+        "[[tool.finecode.actions.handlers]]\n"
+        'handler = "fine_envs.DumpConfigHandler"\n'
+        'env = "dev_workspace"\n'
+    )
+    venv_dir = env_layout.env_address(tree.source, "dev_workspace")
+    venv_dir.parent.mkdir(parents=True)
+    current_venv = Path(sys.executable).parent.parent
+    shutil.copytree(current_venv, venv_dir, symlinks=True)
+    _repair_copied_venv_path(venv_dir, current_venv)
+    return tree.source
+
+
+def resolve_finecode_closure() -> dict[str, Path]:
+    """Local monorepo packages `finecode` transitively depends on, by name.
+
+    Shared by the bootstrap e2e (which must point every first-party package
+    at local source via `file://` so the test is independent of PyPI's
+    publish state) and the managed prepare-envs e2e.
+    """
+    repo_root = Path(__file__).resolve().parents[2]
+    script_path = repo_root / "scripts" / "list_dev_workspace_editables.py"
+    spec = importlib.util.spec_from_file_location(
+        "list_dev_workspace_editables", script_path
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.resolve_workspace_packages(repo_root, roots=["finecode"])
 
 
 @pytest.fixture
