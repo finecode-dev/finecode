@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import pathlib
 import typing
 
@@ -28,6 +27,7 @@ from fine_agent.route_agent_task_handler import (
     RouteAgentTaskHandlerConfig,
 )
 from fine_agent.run_agent_task_action import (
+    AgentOutputDelta,
     AgentRunStatus,
     AgentRunUsage,
     AgentSessionRef,
@@ -73,11 +73,23 @@ class _StubProjectInfo:
         return self._project_dir
 
 
+class _RecordingSender:
+    def __init__(self) -> None:
+        self.sent: list[AgentOutputDelta] = []
+
+    async def send(
+        self, result: code_action.RunActionResult | code_action.RunActionPartialResult
+    ) -> None:
+        assert isinstance(result, AgentOutputDelta)
+        self.sent.append(result)
+
+
 class _StubContext:
     def __init__(self, meta: code_action.RunActionMeta) -> None:
         self.meta = meta
         self.titles: list[str] = []
         self._progress = _RecordingProgress("stub")
+        self.partial_result_sender = _RecordingSender()
 
     def progress(self, title: str, **kwargs: typing.Any) -> _RecordingProgress:
         _ = kwargs
@@ -108,25 +120,58 @@ def _config() -> RouteAgentTaskHandlerConfig:
     )
 
 
+class _FakeIterator:
+    def __init__(
+        self,
+        deltas: list[AgentOutputDelta],
+        final: RunAgentTaskRunResult | Exception | None,
+        error_after: Exception | None = None,
+    ) -> None:
+        self._deltas = list(deltas)
+        self._final = final
+        self._error_after = error_after
+        self._index = 0
+        self._exhausted = False
+
+    def __aiter__(self) -> _FakeIterator:
+        return self
+
+    async def __anext__(self) -> AgentOutputDelta:
+        if self._index < len(self._deltas):
+            item = self._deltas[self._index]
+            self._index += 1
+            return item
+        if self._error_after is not None:
+            self._exhausted = False
+            raise self._error_after
+        self._exhausted = True
+        raise StopAsyncIteration
+
+    async def aclose(self) -> None:
+        return None
+
+    def final_result(self) -> RunAgentTaskRunResult:
+        if not self._exhausted:
+            raise iprojectactionrunner.FinalResultUnavailable("not exhausted")
+        if isinstance(self._final, Exception):
+            raise self._final
+        assert self._final is not None
+        return self._final
+
+
 class _FakeRunner:
     def __init__(
         self,
-        results: list[RunAgentTaskRunResult] | None = None,
+        deltas: list[AgentOutputDelta] | None = None,
+        final: RunAgentTaskRunResult | Exception | None = None,
         error: Exception | None = None,
         error_after: Exception | None = None,
     ) -> None:
-        self.results = results or []
+        self.deltas = deltas or []
+        self.final = final
         self.error = error
         self.error_after = error_after
         self.calls: list[dict[str, typing.Any]] = []
-
-    async def _gen(
-        self, results: list[RunAgentTaskRunResult]
-    ) -> typing.AsyncIterator[RunAgentTaskRunResult]:
-        for item in results:
-            yield item
-        if self.error_after is not None:
-            raise self.error_after
 
     def run_action_iter(
         self,
@@ -136,7 +181,7 @@ class _FakeRunner:
         caller_kwargs: typing.Any = None,
         *,
         progress: typing.Any = None,
-    ) -> typing.AsyncIterator[RunAgentTaskRunResult]:
+    ) -> _FakeIterator:
         self.calls.append(
             {
                 "ref": action_type,
@@ -147,15 +192,15 @@ class _FakeRunner:
         )
         if self.error is not None:
             raise self.error
-        return self._gen(self.results)
+        return _FakeIterator(self.deltas, self.final, self.error_after)
 
 
-async def _collect_results(
+async def _run(
     handler: RouteAgentTaskHandler,
     payload: RunAgentTaskRunPayload,
     run_context: RunAgentTaskRunContext,
-) -> list[RunAgentTaskRunResult]:
-    return [result async for result in handler.run(payload, run_context)]
+) -> RunAgentTaskRunResult:
+    return await handler.run(payload, run_context)
 
 
 def _full_result(status: AgentRunStatus) -> RunAgentTaskRunResult:
@@ -210,7 +255,8 @@ def _session_ref(
 
 async def test_default_uses_default_backend_with_top_level() -> None:
     """Missing payload profile selects the default backend's top-level settings."""
-    runner = _FakeRunner(results=[_full_result(AgentRunStatus.SETTLED)])
+    expected = _full_result(AgentRunStatus.SETTLED)
+    runner = _FakeRunner(final=expected)
     handler = RouteAgentTaskHandler(
         _config(),
         typing.cast(typing.Any, runner),
@@ -220,16 +266,14 @@ async def test_default_uses_default_backend_with_top_level() -> None:
     payload = RunAgentTaskRunPayload(
         prompt="do", profile=None, output_schema={"type": "object"}
     )
-    results = await _collect_results(
-        handler, payload, typing.cast(RunAgentTaskRunContext, ctx)
-    )
-    result = results[-1]
-    assert results == [runner.results[0]]
+    result = await _run(handler, payload, typing.cast(RunAgentTaskRunContext, ctx))
+    assert result == expected
     assert len(runner.calls) == 1
     call = runner.calls[0]
     assert call["ref"].source == _CANONICAL[AgentBackend.PI]
     assert call["ref"].action_type is None
     assert call["ref"].result_type is RunAgentTaskRunResult
+    assert call["ref"].partial_result_type is AgentOutputDelta
     assert call["payload"].profile is None
     assert call["meta"] is ctx.meta
     assert call["progress"] is ctx._progress
@@ -240,19 +284,19 @@ async def test_default_uses_default_backend_with_top_level() -> None:
 
 async def test_two_roles_share_backend_with_different_bundles() -> None:
     """Two roles can name different bundles on one backend."""
-    runner = _FakeRunner(results=[_full_result(AgentRunStatus.SETTLED)])
+    runner = _FakeRunner(final=_full_result(AgentRunStatus.SETTLED))
     handler = RouteAgentTaskHandler(
         _config(),
         typing.cast(typing.Any, runner),
         typing.cast(typing.Any, _StubProjectInfo()),
     )
     ctx = _StubContext(_meta())
-    await _collect_results(
+    await _run(
         handler,
         RunAgentTaskRunPayload(prompt="a", profile="review"),
         typing.cast(RunAgentTaskRunContext, ctx),
     )
-    await _collect_results(
+    await _run(
         handler,
         RunAgentTaskRunPayload(prompt="b", profile="quick"),
         typing.cast(RunAgentTaskRunContext, ctx),
@@ -265,20 +309,18 @@ async def test_two_roles_share_backend_with_different_bundles() -> None:
 
 async def test_unknown_role_fails_without_delegation() -> None:
     """Unknown roles fail fast with the shared wording and no child call."""
-    runner = _FakeRunner(results=[_full_result(AgentRunStatus.SETTLED)])
+    runner = _FakeRunner(final=_full_result(AgentRunStatus.SETTLED))
     handler = RouteAgentTaskHandler(
         _config(),
         typing.cast(typing.Any, runner),
         typing.cast(typing.Any, _StubProjectInfo()),
     )
     ctx = _StubContext(_meta())
-    results = await _collect_results(
+    result = await _run(
         handler,
         RunAgentTaskRunPayload(prompt="x", profile="nope", capture_history=True),
         typing.cast(RunAgentTaskRunContext, ctx),
     )
-    result = results[-1]
-    assert len(results) == 1
     assert result.status is AgentRunStatus.FAILED
     assert result.duration_sec == 0.0
     assert result.error == backend_support.unknown_profile_error(
@@ -299,13 +341,11 @@ async def test_missing_target_names_backend_and_source() -> None:
         typing.cast(typing.Any, _StubProjectInfo()),
     )
     ctx = _StubContext(_meta())
-    results = await _collect_results(
+    result = await _run(
         handler,
         RunAgentTaskRunPayload(prompt="x"),
         typing.cast(RunAgentTaskRunContext, ctx),
     )
-    result = results[-1]
-    assert len(results) == 1
     assert result.status is AgentRunStatus.FAILED
     assert "codex" in (result.error or "")
     assert _CANONICAL[AgentBackend.CODEX] in (result.error or "")
@@ -316,7 +356,8 @@ async def test_missing_target_names_backend_and_source() -> None:
 
 async def test_continuation_delegates_with_its_reference_intact() -> None:
     """A valid reference reaches the leaf with its fields and role mapping."""
-    runner = _FakeRunner(results=[_full_result(AgentRunStatus.SETTLED)])
+    expected = _full_result(AgentRunStatus.SETTLED)
+    runner = _FakeRunner(final=expected)
     handler = RouteAgentTaskHandler(
         _config(),
         typing.cast(typing.Any, runner),
@@ -324,12 +365,11 @@ async def test_continuation_delegates_with_its_reference_intact() -> None:
     )
     ctx = _StubContext(_meta())
     ref = _session_ref()
-    results = await _collect_results(
+    result = await _run(
         handler,
         RunAgentTaskRunPayload(prompt="again", profile="review", continue_session=ref),
         typing.cast(RunAgentTaskRunContext, ctx),
     )
-    result = results[-1]
     assert result.status is AgentRunStatus.SETTLED
     assert len(runner.calls) == 1
     assert runner.calls[0]["payload"].continue_session == ref
@@ -340,14 +380,14 @@ async def test_continuation_delegates_with_its_reference_intact() -> None:
 async def test_continuation_rejects_a_partial_id_without_delegation() -> None:
     """A name or truncated ID fails before any backend or project check."""
     for bad_id in ("", "thread-1", "11111111-2222-3333-8444-555555555555"[:8]):
-        runner = _FakeRunner(results=[_full_result(AgentRunStatus.SETTLED)])
+        runner = _FakeRunner(final=_full_result(AgentRunStatus.SETTLED))
         handler = RouteAgentTaskHandler(
             _config(),
             typing.cast(typing.Any, runner),
             typing.cast(typing.Any, _StubProjectInfo()),
         )
         ctx = _StubContext(_meta())
-        results = await _collect_results(
+        result = await _run(
             handler,
             RunAgentTaskRunPayload(
                 prompt="x",
@@ -356,8 +396,6 @@ async def test_continuation_rejects_a_partial_id_without_delegation() -> None:
             ),
             typing.cast(RunAgentTaskRunContext, ctx),
         )
-        result = results[-1]
-        assert len(results) == 1
         assert result.status is AgentRunStatus.FAILED
         assert "session ID" in (result.error or "")
         assert runner.calls == []
@@ -365,7 +403,7 @@ async def test_continuation_rejects_a_partial_id_without_delegation() -> None:
 
 async def test_continuation_backend_mismatch_beats_project_mismatch() -> None:
     """The backend check runs before the project check."""
-    runner = _FakeRunner(results=[_full_result(AgentRunStatus.SETTLED)])
+    runner = _FakeRunner(final=_full_result(AgentRunStatus.SETTLED))
     handler = RouteAgentTaskHandler(
         _config(),
         typing.cast(typing.Any, runner),
@@ -375,12 +413,11 @@ async def test_continuation_backend_mismatch_beats_project_mismatch() -> None:
     ref = _session_ref(
         backend=AgentBackend.CODEX, project_dir=ResourceUri("file:///elsewhere")
     )
-    results = await _collect_results(
+    result = await _run(
         handler,
         RunAgentTaskRunPayload(prompt="x", continue_session=ref),
         typing.cast(RunAgentTaskRunContext, ctx),
     )
-    result = results[-1]
     assert result.status is AgentRunStatus.FAILED
     assert "codex" in (result.error or "")
     assert runner.calls == []
@@ -388,7 +425,7 @@ async def test_continuation_backend_mismatch_beats_project_mismatch() -> None:
 
 async def test_continuation_project_mismatch_beats_unknown_role() -> None:
     """An unknown role is reported only after project agreement."""
-    runner = _FakeRunner(results=[_full_result(AgentRunStatus.SETTLED)])
+    runner = _FakeRunner(final=_full_result(AgentRunStatus.SETTLED))
     handler = RouteAgentTaskHandler(
         _config(),
         typing.cast(typing.Any, runner),
@@ -396,12 +433,11 @@ async def test_continuation_project_mismatch_beats_unknown_role() -> None:
     )
     ctx = _StubContext(_meta())
     ref = _session_ref(project_dir=ResourceUri("file:///elsewhere"))
-    results = await _collect_results(
+    result = await _run(
         handler,
         RunAgentTaskRunPayload(prompt="x", profile="nope", continue_session=ref),
         typing.cast(RunAgentTaskRunContext, ctx),
     )
-    result = results[-1]
     assert result.status is AgentRunStatus.FAILED
     assert "elsewhere" in (result.error or "")
     assert runner.calls == []
@@ -409,21 +445,20 @@ async def test_continuation_project_mismatch_beats_unknown_role() -> None:
 
 async def test_continuation_unknown_role_fails_without_delegation() -> None:
     """An unresolved role selects no backend, so nothing is delegated."""
-    runner = _FakeRunner(results=[_full_result(AgentRunStatus.SETTLED)])
+    runner = _FakeRunner(final=_full_result(AgentRunStatus.SETTLED))
     handler = RouteAgentTaskHandler(
         _config(),
         typing.cast(typing.Any, runner),
         typing.cast(typing.Any, _StubProjectInfo()),
     )
     ctx = _StubContext(_meta())
-    results = await _collect_results(
+    result = await _run(
         handler,
         RunAgentTaskRunPayload(
             prompt="x", profile="nope", continue_session=_session_ref()
         ),
         typing.cast(RunAgentTaskRunContext, ctx),
     )
-    result = results[-1]
     assert result.status is AgentRunStatus.FAILED
     assert result.error == backend_support.unknown_profile_error(
         "nope", _config().profiles
@@ -433,7 +468,7 @@ async def test_continuation_unknown_role_fails_without_delegation() -> None:
 
 async def test_continuation_yields_to_pending_cancellation() -> None:
     """A caller that already went away stops the run before any check."""
-    runner = _FakeRunner(results=[_full_result(AgentRunStatus.SETTLED)])
+    runner = _FakeRunner(final=_full_result(AgentRunStatus.SETTLED))
     handler = RouteAgentTaskHandler(
         _config(),
         typing.cast(typing.Any, runner),
@@ -441,7 +476,7 @@ async def test_continuation_yields_to_pending_cancellation() -> None:
     )
     ctx = _StubContext(_meta())
     task = asyncio.create_task(
-        _collect_results(
+        _run(
             handler,
             RunAgentTaskRunPayload(prompt="x", continue_session=_session_ref()),
             typing.cast(RunAgentTaskRunContext, ctx),
@@ -453,79 +488,50 @@ async def test_continuation_yields_to_pending_cancellation() -> None:
     assert runner.calls == []
 
 
-async def test_later_missing_session_clears_an_earlier_reference() -> None:
-    """Merging is last-writer-wins: a missing reference clears the old one."""
-    first = _full_result(AgentRunStatus.SETTLED)
-    second = dataclasses.replace(
-        _full_result(AgentRunStatus.SETTLED), output="second", session=None
-    )
-    runner = _FakeRunner(results=[first, second])
+async def test_deltas_forward_in_order_then_final_result() -> None:
+    """Live text reaches the caller unchanged and the settled result follows."""
+    deltas = [AgentOutputDelta("hello "), AgentOutputDelta("world")]
+    expected = _full_result(AgentRunStatus.SETTLED)
+    runner = _FakeRunner(deltas=deltas, final=expected)
     handler = RouteAgentTaskHandler(
         _config(),
         typing.cast(typing.Any, runner),
         typing.cast(typing.Any, _StubProjectInfo()),
     )
     ctx = _StubContext(_meta())
-    results = await _collect_results(
+    result = await _run(
         handler,
         RunAgentTaskRunPayload(prompt="x"),
         typing.cast(RunAgentTaskRunContext, ctx),
     )
-    result = results[-1]
-    assert result.output == "second"
-    assert result.session is None
+    assert result == expected
+    assert [d.text for d in ctx.partial_result_sender.sent] == ["hello ", "world"]
 
 
-async def test_empty_stream_is_an_explained_failure() -> None:
-    """No yielded result is a router failure, not a silent success."""
-    runner = _FakeRunner(results=[])
+async def test_non_streaming_backend_returns_final_unchanged() -> None:
+    """A backend that sends no deltas still conforms; its result passes through."""
+    expected = _full_result(AgentRunStatus.SETTLED)
+    runner = _FakeRunner(deltas=[], final=expected)
     handler = RouteAgentTaskHandler(
         _config(),
         typing.cast(typing.Any, runner),
         typing.cast(typing.Any, _StubProjectInfo()),
     )
     ctx = _StubContext(_meta())
-    results = await _collect_results(
+    result = await _run(
         handler,
         RunAgentTaskRunPayload(prompt="x"),
         typing.cast(RunAgentTaskRunContext, ctx),
     )
-    result = results[-1]
-    assert result.status is AgentRunStatus.FAILED
-    assert "no result" in (result.error or "").lower()
-    assert (result.duration_sec or 0) >= 0
+    assert result == expected
+    assert ctx.partial_result_sender.sent == []
 
 
-async def test_running_partial_ends_with_a_failed_result_with_its_snapshot() -> None:
-    """An unfinished backend snapshot stays visible and cannot read as success."""
-    running = RunAgentTaskRunResult(
-        status=AgentRunStatus.RUNNING,
-        output="snapshot",
-    )
-    runner = _FakeRunner(results=[running])
-    handler = RouteAgentTaskHandler(
-        _config(),
-        typing.cast(typing.Any, runner),
-        typing.cast(typing.Any, _StubProjectInfo()),
-    )
-
-    results = await _collect_results(
-        handler,
-        RunAgentTaskRunPayload(prompt="x"),
-        typing.cast(RunAgentTaskRunContext, _StubContext(_meta())),
-    )
-
-    assert results[0] is running
-    assert results[0].status is AgentRunStatus.RUNNING
-    assert results[-1].status is AgentRunStatus.FAILED
-    assert results[-1].output == "snapshot"
-    assert "ended without a final result" in (results[-1].error or "")
-
-
-async def test_backend_failure_after_partials_yields_a_fresh_failure() -> None:
-    """A backend failure after live text ends with a clear failed result."""
+async def test_backend_failure_after_deltas_is_failed_without_output() -> None:
+    """Text already forwarded stays sent, but the run reports a clean failure."""
     runner = _FakeRunner(
-        results=[_full_result(AgentRunStatus.RUNNING)],
+        deltas=[AgentOutputDelta("part")],
+        final=None,
         error_after=iprojectactionrunner.ActionRunFailed("backend stopped"),
     )
     handler = RouteAgentTaskHandler(
@@ -533,81 +539,110 @@ async def test_backend_failure_after_partials_yields_a_fresh_failure() -> None:
         typing.cast(typing.Any, runner),
         typing.cast(typing.Any, _StubProjectInfo()),
     )
-
-    results = await _collect_results(
+    ctx = _StubContext(_meta())
+    result = await _run(
         handler,
         RunAgentTaskRunPayload(prompt="x"),
-        typing.cast(RunAgentTaskRunContext, _StubContext(_meta())),
+        typing.cast(RunAgentTaskRunContext, ctx),
     )
-
-    assert len(results) == 2
-    assert results[0].status is AgentRunStatus.RUNNING
-    assert results[-1].status is AgentRunStatus.FAILED
-    assert results[-1].output == ""
-    assert "backend stopped" in (results[-1].error or "")
+    assert result.status is AgentRunStatus.FAILED
+    assert result.output == ""
+    assert "backend stopped" in (result.error or "")
+    assert [d.text for d in ctx.partial_result_sender.sent] == ["part"]
 
 
-async def test_first_partial_is_not_mutated_while_later_partials_are_reemitted() -> (
-    None
-):
-    """A parent can retain a yielded snapshot while the router forwards the next."""
-    first = _full_result(AgentRunStatus.RUNNING)
-    first.output = "first snapshot"
-    second = _full_result(AgentRunStatus.SETTLED)
-    second.output = "final"
-    runner = _FakeRunner(results=[first, second])
-    handler = RouteAgentTaskHandler(
-        _config(),
-        typing.cast(typing.Any, runner),
-        typing.cast(typing.Any, _StubProjectInfo()),
+async def test_lost_backend_delivery_is_failed_without_output() -> None:
+    """A delivery failure while the backend settles fails the run cleanly.
+
+    per-run isolation of a stored flush failure is not claimed; see #1041.
+    """
+    runner = _FakeRunner(
+        deltas=[AgentOutputDelta("part")],
+        final=None,
+        error_after=iprojectactionrunner.ActionRunFailed(
+            "Action 'run_pi_agent_task' failed to send partial result of type "
+            "AgentOutputDelta"
+        ),
     )
-    stream: typing.AsyncGenerator[RunAgentTaskRunResult, None] = handler.run(
-        RunAgentTaskRunPayload(prompt="x"),
-        typing.cast(RunAgentTaskRunContext, _StubContext(_meta())),
-    )
-
-    first_yielded = await anext(stream)
-    assert first_yielded is first
-    second_yielded = await anext(stream)
-
-    assert second_yielded is second
-    assert first_yielded.status is AgentRunStatus.RUNNING
-    assert first_yielded.output == "first snapshot"
-    await stream.aclose()
-
-
-async def test_result_replacement_across_partials() -> None:
-    """Later partials replace earlier ones; usage is never summed."""
-    first = _full_result(AgentRunStatus.SETTLED)
-    first = dataclasses.replace(
-        first,
-        output="first",
-        usage=AgentRunUsage(input_tokens=1, output_tokens=1),
-    )
-    second = _full_result(AgentRunStatus.SETTLED)
-    second = dataclasses.replace(
-        second,
-        output="second",
-        usage=AgentRunUsage(input_tokens=100, output_tokens=200),
-    )
-    runner = _FakeRunner(results=[first, second])
     handler = RouteAgentTaskHandler(
         _config(),
         typing.cast(typing.Any, runner),
         typing.cast(typing.Any, _StubProjectInfo()),
     )
     ctx = _StubContext(_meta())
-    results = await _collect_results(
+    result = await _run(
         handler,
         RunAgentTaskRunPayload(prompt="x"),
         typing.cast(RunAgentTaskRunContext, ctx),
     )
-    result = results[-1]
-    assert results == [first, second]
-    assert result.output == "second"
-    assert result.usage is not None
-    assert result.usage.input_tokens == 100
-    assert result.usage.output_tokens == 200
+    assert result.status is AgentRunStatus.FAILED
+    assert result.output == ""
+    assert "backend pi (" in (result.error or "")
+
+
+async def test_cancelled_backend_propagates_without_more_sends() -> None:
+    """Cancellation is not a result; nothing further is sent or built."""
+    runner = _FakeRunner(
+        deltas=[AgentOutputDelta("part")],
+        final=None,
+        error_after=iprojectactionrunner.ActionRunCancelled("cancelled"),
+    )
+    handler = RouteAgentTaskHandler(
+        _config(),
+        typing.cast(typing.Any, runner),
+        typing.cast(typing.Any, _StubProjectInfo()),
+    )
+    ctx = _StubContext(_meta())
+    with pytest.raises(iprojectactionrunner.ActionRunCancelled):
+        await _run(
+            handler,
+            RunAgentTaskRunPayload(prompt="x"),
+            typing.cast(RunAgentTaskRunContext, ctx),
+        )
+    assert [d.text for d in ctx.partial_result_sender.sent] == ["part"]
+
+
+async def test_asyncio_cancellation_propagates_without_more_sends() -> None:
+    """An ambient cancellation stops the run before any result is built."""
+    runner = _FakeRunner(
+        deltas=[AgentOutputDelta("part")],
+        final=None,
+        error_after=asyncio.CancelledError(),
+    )
+    handler = RouteAgentTaskHandler(
+        _config(),
+        typing.cast(typing.Any, runner),
+        typing.cast(typing.Any, _StubProjectInfo()),
+    )
+    ctx = _StubContext(_meta())
+    with pytest.raises(asyncio.CancelledError):
+        await _run(
+            handler,
+            RunAgentTaskRunPayload(prompt="x"),
+            typing.cast(RunAgentTaskRunContext, ctx),
+        )
+
+
+async def test_empty_stream_is_an_explained_failure() -> None:
+    """No yielded result is a router failure, not a silent success."""
+    runner = _FakeRunner(
+        deltas=[],
+        final=iprojectactionrunner.FinalResultUnavailable("not exhausted"),
+    )
+    handler = RouteAgentTaskHandler(
+        _config(),
+        typing.cast(typing.Any, runner),
+        typing.cast(typing.Any, _StubProjectInfo()),
+    )
+    ctx = _StubContext(_meta())
+    result = await _run(
+        handler,
+        RunAgentTaskRunPayload(prompt="x"),
+        typing.cast(RunAgentTaskRunContext, ctx),
+    )
+    assert result.status is AgentRunStatus.FAILED
+    assert "no result" in (result.error or "").lower()
+    assert (result.duration_sec or 0) >= 0
 
 
 async def test_all_statuses_and_fields_survive() -> None:
@@ -619,7 +654,7 @@ async def test_all_statuses_and_fields_survive() -> None:
         AgentRunStatus.REFUSED_INTERACTION,
     ):
         expected = _full_result(status)
-        runner = _FakeRunner(results=[expected])
+        runner = _FakeRunner(deltas=[], final=expected)
         handler = RouteAgentTaskHandler(
             _config(),
             typing.cast(typing.Any, runner),
@@ -632,11 +667,10 @@ async def test_all_statuses_and_fields_survive() -> None:
             output_schema={"type": "object"},
             capture_history=True,
         )
-        results = await _collect_results(
+        result = await _run(
             handler, payload, typing.cast(RunAgentTaskRunContext, ctx)
         )
-        result = results[-1]
-        assert results == [expected]
+        assert result == expected
         assert result.status is status
         assert result.output == "text"
         assert result.structured_output == {"answer": 42, "extra": "kept"}

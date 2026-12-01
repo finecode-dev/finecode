@@ -29,13 +29,14 @@ from fine_agent.history_types import (
     UsageSource,
 )
 from fine_agent.run_agent_task_action import (
+    AgentOutputDelta,
     AgentRunStatus,
     AgentSessionRef,
     RunAgentTaskAction,
     RunAgentTaskRunPayload,
     RunAgentTaskRunResult,
 )
-from fine_agent.snapshot_stream import SnapshotStream
+from fine_agent.text_delta_stream import TextDeltaStream
 from finecode_extension_api import code_action
 from finecode_extension_api.interfaces import icommandrunner, iuser_messenger
 from finecode_extension_api.resource_uri import (
@@ -648,10 +649,7 @@ async def test_snapshots_use_current_agent_message_and_terminal_uses_answer_file
                 RunAgentTaskRunPayload(prompt="test"),
                 partial_result_token="token",
             )
-            token_events = [
-                typing.cast(RunAgentTaskRunResult, item)
-                for item in session.partial_results.events
-            ]
+            token_events = list(session.partial_results.events)
             plain_result = await session.run_action(
                 RunAgentTaskAction.__name__, RunAgentTaskRunPayload(prompt="test")
             )
@@ -664,10 +662,114 @@ async def test_snapshots_use_current_agent_message_and_terminal_uses_answer_file
         dataclasses.replace(plain_result, duration_sec=None, session=None)
     )
     assert token_result.output == "canonical final"
-    assert token_events[-1] == token_result
-    assert token_events[0].status is AgentRunStatus.RUNNING
-    assert token_events[0].output == "streamed interim"
-    assert token_events[0].usage is None and token_events[0].session is None
+    deltas = [typing.cast(AgentOutputDelta, item) for item in token_events]
+    assert "".join(item.text for item in deltas) == "streamed interim\n"
+    assert all(item.text for item in deltas)
+    assert all(not hasattr(item, "status") for item in deltas)
+
+
+
+class _DeltaSender:
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+
+    async def send(self, result) -> None:
+        from fine_agent.run_agent_task_action import AgentOutputDelta as _D
+        assert isinstance(result, _D)
+        self.texts.append(result.text)
+
+
+def test_identical_completed_messages_both_arrive() -> None:
+    """A backend repeating itself is streamed text, not a duplicate to drop."""
+    import json as _json
+    from fine_agent_codex import codex_agent_handler as _h
+    from fine_agent_codex.codex_agent_handler import CodexAgentHandler, CodexAgentHandlerConfig
+    lines = [
+        _json.dumps({"type": "item.completed", "item": {"id": "1", "type": "agent_message", "text": "same"}}),
+        _json.dumps({"type": "item.completed", "item": {"id": "2", "type": "agent_message", "text": "same"}}),
+        _json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1}}),
+    ]
+    sender = _DeltaSender()
+    import unittest.mock as _mock
+    handler = CodexAgentHandler(CodexAgentHandlerConfig(), _mock.MagicMock(), _mock.MagicMock(), _mock.MagicMock(), _mock.MagicMock())
+    state = _h._CodexRunState()
+    stub = _StubProcess(lines)
+    from fine_agent.text_delta_stream import TextDeltaStream as _S
+    from finecode_extension_runner.testing import run_on_virtual_time as _vt
+
+    async def _run_drive() -> None:
+        import typing as _tt
+        from finecode_extension_api import code_action as _ca
+
+        sender2 = _DeltaSender()
+        stream = _S(_tt.cast(_ca.PartialResultSender, sender2), min_interval_sec=None)
+        # minimal progress stub
+        class _P:
+            async def report(self, *a, **k): return None
+        await handler._drive(_tt.cast(object, stub), "prompt", _tt.cast(_ca.ProgressContext, _P()), state, stream)
+        await stream.flush()
+        assert "".join(sender2.texts) == "same\n" "same\n"
+    _vt(_run_drive())
+
+
+def test_interim_updates_are_not_streamed() -> None:
+    """Only completed messages reach the reader; in-progress text stays local."""
+    import json as _json
+    from fine_agent_codex import codex_agent_handler as _h
+    from fine_agent_codex.codex_agent_handler import CodexAgentHandler, CodexAgentHandlerConfig
+    import unittest.mock as _mock
+    lines = [
+        _json.dumps({"type": "item.started", "item": {"id": "1", "type": "agent_message", "text": "draft"}}),
+        _json.dumps({"type": "item.updated", "item": {"id": "1", "type": "agent_message", "text": "draft2"}}),
+        _json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1}}),
+    ]
+    handler = CodexAgentHandler(CodexAgentHandlerConfig(), _mock.MagicMock(), _mock.MagicMock(), _mock.MagicMock(), _mock.MagicMock())
+    state = _h._CodexRunState()
+    stub = _StubProcess(lines)
+    import typing as _tt
+    from finecode_extension_api import code_action as _ca
+    from fine_agent.text_delta_stream import TextDeltaStream as _S
+    from finecode_extension_runner.testing import run_on_virtual_time as _vt
+    async def _run_drive() -> None:
+        sender2 = _DeltaSender()
+        stream = _S(_tt.cast(_ca.PartialResultSender, sender2), min_interval_sec=None)
+        class _P:
+            async def report(self, *a, **k): return None
+        await handler._drive(_tt.cast(object, stub), "prompt", _tt.cast(_ca.ProgressContext, _P()), state, stream)
+        await stream.flush()
+        assert sender2.texts == []
+        assert state.last_assistant_text == ""
+    _vt(_run_drive())
+
+
+def test_mib_message_arrives_whole_in_one_delta() -> None:
+    """A very large completed message is not truncated or split."""
+    import json as _json
+    from fine_agent_codex import codex_agent_handler as _h
+    from fine_agent_codex.codex_agent_handler import CodexAgentHandler, CodexAgentHandlerConfig
+    import unittest.mock as _mock
+    big = "x" * (1 << 20)
+    lines = [
+        _json.dumps({"type": "item.completed", "item": {"id": "1", "type": "agent_message", "text": big}}),
+        _json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1}}),
+    ]
+    handler = CodexAgentHandler(CodexAgentHandlerConfig(), _mock.MagicMock(), _mock.MagicMock(), _mock.MagicMock(), _mock.MagicMock())
+    state = _h._CodexRunState()
+    stub = _StubProcess(lines)
+    import typing as _tt
+    from finecode_extension_api import code_action as _ca
+    from fine_agent.text_delta_stream import TextDeltaStream as _S
+    from finecode_extension_runner.testing import run_on_virtual_time as _vt
+    async def _run_drive() -> None:
+        sender2 = _DeltaSender()
+        stream = _S(_tt.cast(_ca.PartialResultSender, sender2), min_interval_sec=None)
+        class _P:
+            async def report(self, *a, **k): return None
+        await handler._drive(_tt.cast(object, stub), "prompt", _tt.cast(_ca.ProgressContext, _P()), state, stream)
+        await stream.flush()
+        assert "".join(sender2.texts) == big + "\n"
+        assert sender2.texts[0] == big
+    _vt(_run_drive())
 
 
 class _RecordingSender:
@@ -793,10 +895,9 @@ async def test_progress_names_work_not_text_and_thread_is_logged() -> None:
         "prompt",
         code_action.ProgressContext(sender, "t"),
         state,
-        SnapshotStream(
+        TextDeltaStream(
             typing.cast(code_action.PartialResultSender, unittest.mock.AsyncMock()),
             min_interval_sec=None,
-            logger=handler.logger,
         ),
     )
 

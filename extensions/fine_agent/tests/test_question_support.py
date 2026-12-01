@@ -190,12 +190,17 @@ async def test_the_router_forwards_the_override_unchanged() -> None:
             caller_kwargs: object = None,
             *,
             progress: object = None,
-        ) -> typing.AsyncIterator[RunAgentTaskRunResult]:
-            async def _gen() -> typing.AsyncIterator[RunAgentTaskRunResult]:
-                yield RunAgentTaskRunResult(status=AgentRunStatus.SETTLED)
-
+        ) -> typing.Any:
+            from finecode_extension_api.interfaces import iprojectactionrunner as _r
+            class _It:
+                def __aiter__(self): return self
+                async def __anext__(self):
+                    raise StopAsyncIteration
+                async def aclose(self): return None
+                def final_result(self):
+                    return RunAgentTaskRunResult(status=AgentRunStatus.SETTLED)
             received.append({"payload": payload, "meta": meta})
-            return _gen()
+            return _It()
 
     handler = RouteAgentTaskHandler(
         RouteAgentTaskHandlerConfig(default_backend=AgentBackend.PI, profiles={}),
@@ -224,12 +229,11 @@ async def test_the_router_forwards_the_override_unchanged() -> None:
             return False
 
     handler_ctx = typing.cast(typing.Any, _Ctx())
-    await _drain(
-        handler.run(
-            RunAgentTaskRunPayload(prompt="x", start_without_questions=True),
-            handler_ctx,
-        )
+    result = await handler.run(
+        RunAgentTaskRunPayload(prompt="x", start_without_questions=True),
+        handler_ctx,
     )
+    assert isinstance(result, RunAgentTaskRunResult)
 
     assert len(received) == 1
     assert received[0]["payload"].start_without_questions is True

@@ -34,6 +34,7 @@ from fine_agent.history_types import (
     UsageSource,
 )
 from fine_agent.run_agent_task_action import (
+    AgentOutputDelta,
     AgentRunStatus,
     AgentSessionRef,
     RunAgentTaskAction,
@@ -223,10 +224,7 @@ async def test_snapshot_terminal_matches_final_result_and_preserves_rewritten_ou
                 RunAgentTaskRunPayload(prompt="test"),
                 partial_result_token="token",
             )
-            token_events = [
-                typing.cast(RunAgentTaskRunResult, item)
-                for item in session.partial_results.events
-            ]
+            token_events = list(session.partial_results.events)
 
             _ACTIVE_SCENARIO.clear()
             _ACTIVE_SCENARIO.update(scenario)
@@ -242,11 +240,12 @@ async def test_snapshot_terminal_matches_final_result_and_preserves_rewritten_ou
         dataclasses.replace(plain_result, duration_sec=None, session=None)
     )
     assert token_result.output == "canonical answer"
-    assert token_events[-1] == token_result
-    assert token_events[-1].output == "canonical answer"
-    assert token_events[0].status is AgentRunStatus.RUNNING
-    assert token_events[0].output == "partial answer"
-    assert token_events[0].usage is None and token_events[0].session is None
+    deltas = [typing.cast(AgentOutputDelta, item) for item in token_events]
+    assert deltas
+    assert all(isinstance(item, AgentOutputDelta) for item in deltas)
+    assert "".join(item.text for item in deltas) == "partial answer\n"
+    assert all(item.text for item in deltas)
+    assert all(not hasattr(item, "status") for item in deltas)
 
 
 def _model_usage(**models: dict[str, Any]) -> dict[str, Any]:

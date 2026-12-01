@@ -19,6 +19,7 @@ from fine_agent.locate_agent_history_action import (
 from fine_agent.route_agent_history_handler import RouteAgentHistoryHandler
 from fine_agent.route_agent_task_handler import RouteAgentTaskHandler
 from fine_agent.run_agent_task_action import (
+    AgentOutputDelta,
     AgentRunStatus,
     AgentRunUsage,
     AgentSessionRef,
@@ -30,6 +31,7 @@ from fine_agent.run_agent_task_action import (
 
 __all__ = [
     "AgentBackend",
+    "AgentOutputDelta",
     "AgentRunObservation",
     "AgentRunStatus",
     "AgentRunUsage",

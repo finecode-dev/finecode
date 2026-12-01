@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "Vladyslav Hnatiuk", email = "aders1234@gmail.com" }]
 dependencies = [
-  "fine_agent~=0.1.0",
+  "fine_agent~=0.2.0",
   "fine_dep_graph~=0.1.0",
   "fine_git_hooks~=0.1.0",
   "fine_logs~=0.1.0",

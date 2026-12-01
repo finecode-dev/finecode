@@ -16,6 +16,7 @@ from finecode_extension_api.interfaces import (
 from fine_agent import backend_support
 from fine_agent.history_types import AgentBackend
 from fine_agent.run_agent_task_action import (
+    AgentOutputDelta,
     AgentRunStatus,
     RunAgentTaskAction,
     RunAgentTaskRunContext,
@@ -79,27 +80,25 @@ class RouteAgentTaskHandler(
         self,
         payload: RunAgentTaskRunPayload,
         run_context: RunAgentTaskRunContext,
-    ) -> typing.AsyncGenerator[RunAgentTaskRunResult, None]:
+    ) -> RunAgentTaskRunResult:
         started = time.monotonic()
         if payload.continue_session is not None:
             failure = self._continuation_precheck(payload)
             if failure is not None:
-                yield failure
-                return
+                return failure
         if payload.profile is None:
             backend = self._config.default_backend
             backend_profile: str | None = None
         else:
             route = self._config.profiles.get(payload.profile)
             if route is None:
-                yield RunAgentTaskRunResult(
+                return RunAgentTaskRunResult(
                     status=AgentRunStatus.FAILED,
                     error=backend_support.unknown_profile_error(
                         payload.profile, self._config.profiles
                     ),
                     duration_sec=0.0,
                 )
-                return
             backend = route.backend
             backend_profile = route.profile
         source = _BACKEND_SOURCES[backend]
@@ -108,15 +107,16 @@ class RouteAgentTaskHandler(
             source=source,
             result_type=RunAgentTaskRunResult,
             action_type=None,
+            partial_result_type=AgentOutputDelta,
         )
-        received = False
-        last_partial: RunAgentTaskRunResult | None = None
         try:
             async with (
                 run_context.progress(f"Agent task ({backend.value})") as progress,
                 contextlib.aclosing(
                     typing.cast(
-                        typing.AsyncGenerator[RunAgentTaskRunResult, None],
+                        iprojectactionrunner.ActionRunIterator[
+                            AgentOutputDelta, RunAgentTaskRunResult
+                        ],
                         self._runner.run_action_iter(
                             ref, translated, run_context.meta, progress=progress
                         ),
@@ -124,34 +124,24 @@ class RouteAgentTaskHandler(
                 ) as backend_results,
             ):
                 async for partial in backend_results:
-                    result = partial
-                    received = True
-                    last_partial = result
-                    yield result
+                    await run_context.partial_result_sender.send(partial)
+                final = backend_results.final_result()
         except (
             iprojectactionrunner.ActionRunFailed,
             iprojectactionrunner.ActionNotFound,
         ) as exc:
-            yield RunAgentTaskRunResult(
+            return RunAgentTaskRunResult(
                 status=AgentRunStatus.FAILED,
                 error=f"backend {backend.value} ({source}): {exc.message}",
                 duration_sec=time.monotonic() - started,
             )
-            return
-        if not received:
-            yield RunAgentTaskRunResult(
+        except iprojectactionrunner.FinalResultUnavailable:
+            return RunAgentTaskRunResult(
                 status=AgentRunStatus.FAILED,
                 error=(f"backend {backend.value} ({source}) returned no result"),
                 duration_sec=time.monotonic() - started,
             )
-            return
-        if last_partial is not None and last_partial.status is AgentRunStatus.RUNNING:
-            yield RunAgentTaskRunResult(
-                status=AgentRunStatus.FAILED,
-                output=last_partial.output,
-                error=f"backend {backend.value} ({source}) ended without a final result",
-                duration_sec=time.monotonic() - started,
-            )
+        return final
 
     def _continuation_precheck(
         self, payload: RunAgentTaskRunPayload

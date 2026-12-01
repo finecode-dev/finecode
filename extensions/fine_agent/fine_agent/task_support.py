@@ -23,6 +23,7 @@ from finecode_extension_api.interfaces import (
 from finecode_extension_api.resource_uri import ResourceUri, resource_uri_to_path
 
 from fine_agent.run_agent_task_action import (
+    AgentOutputDelta,
     AgentRunStatus,
     RunAgentTaskAction,
     RunAgentTaskRunPayload,
@@ -32,7 +33,7 @@ from fine_agent.run_agent_task_action import (
 __all__ = [
     "StructuredTaskOutcome",
     "TemplateError",
-    "SnapshotCallback",
+    "AgentOutputDeltaCallback",
     "render_template",
     "run_agent_task_streaming",
     "run_structured_task",
@@ -43,10 +44,10 @@ __all__ = [
 
 T = typing.TypeVar("T")
 
-SnapshotCallback = collections.abc.Callable[
-    [RunAgentTaskRunResult], collections.abc.Awaitable[None]
+AgentOutputDeltaCallback = collections.abc.Callable[
+    [AgentOutputDelta], collections.abc.Awaitable[None]
 ]
-"""Receives each `RUNNING` snapshot (the agent's text so far) of a streamed run."""
+"""Receives each text delta of a streamed run, in order."""
 
 _SLOT_RE = re.compile(r"\{\{([a-z_][a-z0-9_]*)\}\}")
 
@@ -177,16 +178,15 @@ async def run_agent_task_streaming(
     action_runner: iprojectactionrunner.IProjectActionRunner,
     payload: RunAgentTaskRunPayload,
     meta: code_action.RunActionMeta,
-    on_snapshot: SnapshotCallback,
+    on_delta: AgentOutputDeltaCallback,
 ) -> RunAgentTaskRunResult:
-    """Run `run_agent_task`, passing each `RUNNING` snapshot to *on_snapshot*.
+    """Run `run_agent_task`, passing each text delta to *on_delta* in order.
 
-    Returns the final result, which is the last item the stream yields.
+    Returns `final_result()` unchanged.
 
     Raises:
         iprojectactionrunner.ActionRunFailed: the run ended without any result.
     """
-    last: RunAgentTaskRunResult | None = None
     async with contextlib.aclosing(
         action_runner.run_action_iter(
             iprojectactionrunner.ActionRef.from_type(RunAgentTaskAction),
@@ -194,15 +194,14 @@ async def run_agent_task_streaming(
             meta,
         )
     ) as stream:
-        async for snapshot in stream:
-            last = snapshot
-            if snapshot.status is AgentRunStatus.RUNNING:
-                await on_snapshot(snapshot)
-    if last is None:
-        raise iprojectactionrunner.ActionRunFailed(
-            "run_agent_task ended without a result"
-        )
-    return last
+        async for partial in stream:
+            await on_delta(partial)
+        try:
+            return stream.final_result()
+        except iprojectactionrunner.FinalResultUnavailable:
+            raise iprojectactionrunner.ActionRunFailed(
+                "run_agent_task ended without a result"
+            ) from None
 
 
 async def run_structured_task(
@@ -214,12 +213,12 @@ async def run_structured_task(
     profile: str | None,
     report_type: type[T],
     capture_history: bool = False,
-    on_snapshot: SnapshotCallback | None = None,
+    on_delta: AgentOutputDeltaCallback | None = None,
 ) -> StructuredTaskOutcome[T]:
     """Run `run_agent_task` for *prompt* and structure its answer into *report_type*.
 
-    With *on_snapshot*, the agent's text-so-far snapshots are passed to it while
-    the run works; the returned outcome is the same either way.
+    With *on_delta*, each text delta is passed to it while the run works; the
+    returned outcome is the same either way.
 
     Exceptions from `run_action` propagate -- an action that could not be
     dispatched at all is not a report whose type did not match.
@@ -231,7 +230,7 @@ async def run_structured_task(
         report_type=report_type,
         capture_history=capture_history,
     )
-    if on_snapshot is None:
+    if on_delta is None:
         agent = await action_runner.run_action(
             action_type=iprojectactionrunner.ActionRef.from_type(RunAgentTaskAction),
             payload=payload,
@@ -242,6 +241,6 @@ async def run_structured_task(
             action_runner=action_runner,
             payload=payload,
             meta=meta,
-            on_snapshot=on_snapshot,
+            on_delta=on_delta,
         )
     return structure_task_outcome(agent, codec=codec, report_type=report_type)

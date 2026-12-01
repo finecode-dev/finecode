@@ -1,6 +1,6 @@
 [project]
 name = "fine_agent"
-version = "0.1.0"
+version = "0.2.0"
 description = "FineCode preset providing a generic agent-task action with no backend handlers"
 readme = "README.md"
 requires-python = ">=3.11"

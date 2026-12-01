@@ -19,7 +19,7 @@ presets = [{ source = "fine_agent" }]
 [tool.finecode.action.run_agent_task]
 handlers = [
   { name = "pi_agent", source = "fine_agent_pi.PiAgentHandler", env = "dev_no_runtime", dependencies = [
-    "fine_agent_pi~=0.1.0",
+    "fine_agent_pi~=0.2.0",
   ] },
 ]
 ```
@@ -33,7 +33,7 @@ included preset:
 handlers_mode = "replace"
 handlers = [
   { name = "claude_code_agent", source = "fine_agent_claude_code.ClaudeCodeAgentHandler", env = "dev_no_runtime", dependencies = [
-    "fine_agent_claude_code~=0.1.0",
+    "fine_agent_claude_code~=0.2.0",
   ] },
 ]
 
@@ -48,7 +48,7 @@ To run the task with Codex instead, **replace** that entry the same way:
 handlers_mode = "replace"
 handlers = [
   { name = "codex_agent", source = "fine_agent_codex.CodexAgentHandler", env = "dev_no_runtime", dependencies = [
-    "fine_agent_codex~=0.1.0",
+    "fine_agent_codex~=0.2.0",
   ] },
 ]
 
@@ -134,7 +134,7 @@ backend:
 ```toml
 [tool.finecode.action.run_agent_task]
 handlers_mode = "replace"
-handlers = [{ name = "agent_router", source = "fine_agent.RouteAgentTaskHandler", env = "dev_no_runtime", dependencies = ["fine_agent~=0.1.0"] }]
+handlers = [{ name = "agent_router", source = "fine_agent.RouteAgentTaskHandler", env = "dev_no_runtime", dependencies = ["fine_agent~=0.2.0"] }]
 
 [tool.finecode.action.run_agent_task.handlers.agent_router]
 config.default_backend = "pi"
@@ -143,7 +143,7 @@ config.profiles.run_fine_design_critic = { backend = "pi", profile = "review" }
 
 [tool.finecode.action.run_claude_code_agent_task]
 source = "fine_agent_claude_code.RunClaudeCodeAgentTaskAction"
-handlers = [{ name = "claude_code_agent", source = "fine_agent_claude_code.ClaudeCodeAgentHandler", env = "dev_no_runtime", dependencies = ["fine_agent_claude_code~=0.1.0"] }]
+handlers = [{ name = "claude_code_agent", source = "fine_agent_claude_code.ClaudeCodeAgentHandler", env = "dev_no_runtime", dependencies = ["fine_agent_claude_code~=0.2.0"] }]
 
 [tool.finecode.action.run_claude_code_agent_task.handlers.claude_code_agent]
 config.permission_mode = "acceptEdits"
@@ -151,7 +151,7 @@ config.profiles.implementation = { settle_timeout_sec = 3600 }
 
 [tool.finecode.action.run_pi_agent_task]
 source = "fine_agent_pi.RunPiAgentTaskAction"
-handlers = [{ name = "pi_agent", source = "fine_agent_pi.PiAgentHandler", env = "dev_no_runtime", dependencies = ["fine_agent_pi~=0.1.0"] }]
+handlers = [{ name = "pi_agent", source = "fine_agent_pi.PiAgentHandler", env = "dev_no_runtime", dependencies = ["fine_agent_pi~=0.2.0"] }]
 
 [tool.finecode.action.run_pi_agent_task.handlers.pi_agent]
 config.profiles.review = { settle_timeout_sec = 3600 }
@@ -162,7 +162,7 @@ Add a Codex leaf the same way without changing its sandbox defaults:
 ```toml
 [tool.finecode.action.run_codex_agent_task]
 source = "fine_agent_codex.RunCodexAgentTaskAction"
-handlers = [{ name = "codex_agent", source = "fine_agent_codex.CodexAgentHandler", env = "dev_no_runtime", dependencies = ["fine_agent_codex~=0.1.0"] }]
+handlers = [{ name = "codex_agent", source = "fine_agent_codex.CodexAgentHandler", env = "dev_no_runtime", dependencies = ["fine_agent_codex~=0.2.0"] }]
 ```
 
 A caller role selects a backend and an optional bundle in that backend.

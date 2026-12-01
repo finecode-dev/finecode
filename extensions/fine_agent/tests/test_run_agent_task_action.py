@@ -7,11 +7,14 @@ the unreported fields.
 
 from __future__ import annotations
 
+import dataclasses
+import typing
 from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
 from finecode_extension_api import code_action
+from finecode_extension_api.interfaces import iprojectactionrunner
 from finecode_extension_api.resource_uri import ResourceUri
 from finecode_extension_runner import partial_result_sender
 from finecode_extension_runner._converter import converter
@@ -31,6 +34,7 @@ from fine_agent.history_types import (
     UsageSource,
 )
 from fine_agent.run_agent_task_action import (
+    AgentOutputDelta,
     AgentRunStatus,
     AgentRunUsage,
     AgentSessionRef,
@@ -38,6 +42,11 @@ from fine_agent.run_agent_task_action import (
     RunAgentTaskRunPayload,
     RunAgentTaskRunResult,
 )
+
+
+def test_agent_run_status_has_no_running_member() -> None:
+    """Partial results carry text deltas; no status value means `running`."""
+    assert "running" not in {s.value for s in AgentRunStatus}
 
 
 def test_combining_leaves_a_figure_neither_side_reported_unreported() -> None:
@@ -125,24 +134,6 @@ def test_result_text_has_no_footer_when_nothing_is_known() -> None:
     assert result.to_text() == "the answer"
 
 
-def test_running_result_text_is_only_its_output() -> None:
-    result = RunAgentTaskRunResult(
-        status=AgentRunStatus.RUNNING,
-        output="current answer",
-        usage=AgentRunUsage(total_tokens=10),
-        duration_sec=3.0,
-    )
-
-    assert result.to_text() == "current answer"
-
-
-def test_running_result_has_error_return_code() -> None:
-    assert (
-        RunAgentTaskRunResult(status=AgentRunStatus.RUNNING).return_code
-        is code_action.RunReturnCode.ERROR
-    )
-
-
 def test_merging_carries_the_accounting_fields() -> None:
     """`update` copies field by field, so a field added to the result and not
     to it is dropped on merge -- silently, and only in the merged path."""
@@ -187,6 +178,33 @@ def _session_ref(backend: AgentBackend) -> AgentSessionRef:
         session_id="11111111-2222-3333-8444-555555555555",
         project_dir=ResourceUri("file:///ws/proj"),
     )
+
+
+def test_output_delta_shape_is_single_text_field() -> None:
+    """Readers append `text` from each partial, so the wire shape stays one
+    string field that survives the structured clone."""
+    assert dataclasses.asdict(AgentOutputDelta("a")) == {"text": "a"}
+    assert [field.name for field in dataclasses.fields(AgentOutputDelta)] == ["text"]
+
+
+def test_output_delta_fold_concatenates_text() -> None:
+    """Coalescing joins the answer in order, including across a message
+    boundary, so a batched view still reads as one answer."""
+    first = AgentOutputDelta("Read")
+    first.update(AgentOutputDelta("ing…"))
+    assert first.text == "Reading…"
+    assert first.to_text() == "Reading…"
+
+    across = AgentOutputDelta("a\n")
+    across.update(AgentOutputDelta("b"))
+    assert across.text == "a\nb"
+
+
+def test_output_delta_update_rejects_foreign_result() -> None:
+    """A wrong-typed send must fail the run, never be silently dropped."""
+    delta = AgentOutputDelta("a")
+    with pytest.raises(TypeError):
+        delta.update(RunAgentTaskRunResult(status=AgentRunStatus.SETTLED))
 
 
 def test_payload_defaults_to_no_capture() -> None:
@@ -257,37 +275,13 @@ def test_merging_carries_the_observation() -> None:
     assert target.observation == observation
 
 
-def test_terminal_partial_replaces_every_running_snapshot_field() -> None:
-    running = RunAgentTaskRunResult(
-        status=AgentRunStatus.RUNNING,
-        output="working",
-    )
-    terminal = RunAgentTaskRunResult(
-        status=AgentRunStatus.FAILED,
-        output="final error output",
-        structured_output={"answer": "no"},
-        turns=4,
-        usage=AgentRunUsage(total_tokens=24),
-        duration_sec=7.5,
-        error="backend failed",
-        observation=_sample_observation(),
-        session=_session_ref(AgentBackend.PI),
-    )
-
-    running.update(terminal)
-
-    assert running == terminal
-
-
-async def _running_only_handler(
+async def _refused_generator_handler(
     payload: RunAgentTaskRunPayload,
     run_context: code_action.RunActionContext[RunAgentTaskRunPayload],
-) -> AsyncIterator[RunAgentTaskRunResult]:
+) -> typing.AsyncIterator[AgentOutputDelta]:
     _ = payload, run_context
-    yield RunAgentTaskRunResult(
-        status=AgentRunStatus.RUNNING,
-        output="snapshot",
-    )
+    yield AgentOutputDelta(text="x")
+    raise AssertionError("unreachable")
 
 
 def _discard_partial(
@@ -298,10 +292,11 @@ def _discard_partial(
     return None
 
 
-async def test_running_only_run_ends_with_error_without_a_terminal_partial(
+async def test_async_generator_handler_is_refused_for_separate_partial_type(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Coroutine handlers only: an async generator is refused, not run."""
     monkeypatch.setattr(
         run_action_service,
         "partial_result_sender",
@@ -311,9 +306,7 @@ async def test_running_only_run_ends_with_error_without_a_terminal_partial(
         ),
     )
     action_source = f"{RunAgentTaskAction.__module__}.{RunAgentTaskAction.__qualname__}"
-    handler_source = (
-        f"{_running_only_handler.__module__}.{_running_only_handler.__qualname__}"
-    )
+    handler_source = f"{_refused_generator_handler.__module__}.{_refused_generator_handler.__qualname__}"
     actions = {
         RunAgentTaskAction.__name__: {
             "source": action_source,
@@ -321,19 +314,12 @@ async def test_running_only_run_ends_with_error_without_a_terminal_partial(
         }
     }
     async with handler_test_session(project_dir=tmp_path, actions=actions) as session:
-        token_result = await session.run_action(
-            RunAgentTaskAction.__name__,
-            RunAgentTaskRunPayload(prompt="test"),
-            partial_result_token="tok",
-        )
-        plain_result = await session.run_action(
-            RunAgentTaskAction.__name__, RunAgentTaskRunPayload(prompt="test")
-        )
-
-    assert token_result == plain_result
-    assert isinstance(token_result, RunAgentTaskRunResult)
-    assert token_result.status is AgentRunStatus.RUNNING
-    assert token_result.return_code is code_action.RunReturnCode.ERROR
+        with pytest.raises(iprojectactionrunner.ActionRunFailed):
+            await session.run_action(
+                RunAgentTaskAction.__name__,
+                RunAgentTaskRunPayload(prompt="test"),
+                partial_result_token="tok",
+            )
 
 
 def test_result_converter_round_trip_preserves_observation_types() -> None:

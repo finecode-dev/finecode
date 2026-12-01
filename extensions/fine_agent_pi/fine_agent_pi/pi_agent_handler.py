@@ -33,7 +33,7 @@ from fine_agent.session_support import (
     session_project_error,
     with_session,
 )
-from fine_agent.snapshot_stream import SnapshotStream
+from fine_agent.text_delta_stream import TextDeltaStream
 from finecode_extension_api import code_action
 from finecode_extension_api.interfaces import (
     icommandrunner,
@@ -334,11 +334,10 @@ class PiAgentHandler(
     -- until then the handling is deliberately coarse rather than pretending to
     a precision it does not have (R-501).
 
-    Text snapshots flush at each assistant ``message_end`` and at most once per
+    Text deltas flush at each assistant ``message_end`` and at most once per
     2 seconds while deltas arrive. For M assistant messages over T seconds, at
-    most M + ceil(T / 2) + 1 partials are sent. Snapshot text across those hops
-    is bounded by that count times the longest snapshot; terminal fields are
-    not part of this bound.
+    most M + ceil(T / 2) + 1 partials are sent. Each partial carries only new
+    text; the final result stays the return value.
     """
 
     def __init__(
@@ -360,22 +359,22 @@ class PiAgentHandler(
         payload: RunAgentTaskRunPayload,
         run_context: RunAgentTaskRunContext,
     ) -> RunAgentTaskRunResult:
-        snapshots = SnapshotStream(
+        stream = TextDeltaStream(
             run_context.partial_result_sender,
             min_interval_sec=2.0,
-            logger=self.logger,
         )
-        result = await self._run_with_snapshots(payload, run_context, snapshots)
-        return await snapshots.finish(result)
+        result = await self._run_with_snapshots(payload, run_context, stream)
+        await stream.flush()
+        return result
 
     async def _run_with_snapshots(
         self,
         payload: RunAgentTaskRunPayload,
         run_context: RunAgentTaskRunContext,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
     ) -> RunAgentTaskRunResult:
         if payload.continue_session is not None:
-            return await self._run_continuation(payload, run_context, snapshots)
+            return await self._run_continuation(payload, run_context, stream)
         settings = self._resolve(payload.profile)
         if isinstance(settings, str):
             # Fail before spawning anything: an unknown profile is a
@@ -447,7 +446,7 @@ class PiAgentHandler(
             project_dir,
             started,
             requested_session_id,
-            snapshots,
+            stream,
         )
 
     def _continuation_failure(
@@ -477,7 +476,7 @@ class PiAgentHandler(
         self,
         payload: RunAgentTaskRunPayload,
         run_context: RunAgentTaskRunContext,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
     ) -> RunAgentTaskRunResult:
         ref = payload.continue_session
         assert ref is not None
@@ -570,7 +569,7 @@ class PiAgentHandler(
             project_dir,
             started,
             None,
-            snapshots,
+            stream,
             expected_session=ref,
             expected_session_file=found_path,
         )
@@ -585,7 +584,7 @@ class PiAgentHandler(
         project_dir: pathlib.Path,
         started: float,
         requested_session_id: str | None,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
         *,
         expected_session: AgentSessionRef | None = None,
         expected_session_file: pathlib.Path | None = None,
@@ -597,7 +596,7 @@ class PiAgentHandler(
                 process,
                 command,
                 settings,
-                snapshots,
+                stream,
                 expected_session=expected_session,
                 expected_session_file=expected_session_file,
             )
@@ -657,7 +656,7 @@ class PiAgentHandler(
         process: icommandrunner.IAsyncProcess,
         command: list[str],
         settings: _PiRunSettings,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
         *,
         expected_session: AgentSessionRef | None = None,
         expected_session_file: pathlib.Path | None = None,
@@ -677,7 +676,7 @@ class PiAgentHandler(
                         prompt,
                         progress,
                         metadata,
-                        snapshots,
+                        stream,
                         expected_session=expected_session,
                         expected_session_file=expected_session_file,
                     ),
@@ -738,7 +737,7 @@ class PiAgentHandler(
         prompt: str,
         progress: code_action.ProgressContext,
         metadata: _PiRunMetadata,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
         *,
         expected_session: AgentSessionRef | None = None,
         expected_session_file: pathlib.Path | None = None,
@@ -787,7 +786,7 @@ class PiAgentHandler(
                 ), state
             # The prompt is already sent for new runs; skip the shared send.
             return await self._drive_events(
-                process, lines, progress, metadata, snapshots
+                process, lines, progress, metadata, stream
             )
         try:
             process.write_to_stdin(pi_rpc.prompt_command(prompt))
@@ -803,7 +802,7 @@ class PiAgentHandler(
                 output="",
                 error=f"pi closed its prompt pipe before reading it: {error}",
             ), state
-        return await self._drive_events(process, lines, progress, metadata, snapshots)
+        return await self._drive_events(process, lines, progress, metadata, stream)
 
     async def _confirm_session(
         self,
@@ -909,7 +908,7 @@ class PiAgentHandler(
         lines: AsyncIterator[str],
         progress: code_action.ProgressContext,
         metadata: _PiRunMetadata,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
     ) -> tuple[RunAgentTaskRunResult, PiObservationState]:
 
         output: list[str] = []
@@ -962,7 +961,7 @@ class PiAgentHandler(
                 delta = pi_rpc.text_delta(frame)
                 if delta is not None:
                     output.append(delta)
-                    await snapshots.update("".join(output))
+                    await stream.append(delta)
                 continue
 
             if event in (pi_rpc.PiEvent.MESSAGE_END, pi_rpc.PiEvent.TURN_END):
@@ -982,7 +981,7 @@ class PiAgentHandler(
                         usage = reported if usage is None else usage.combine(reported)
                     message = frame.get("message")
                     if isinstance(message, dict) and message.get("role") == "assistant":
-                        await snapshots.update("".join(output), message_end=True)
+                        await stream.end_message()
                 continue
 
             if event == pi_rpc.PiEvent.TURN_START:

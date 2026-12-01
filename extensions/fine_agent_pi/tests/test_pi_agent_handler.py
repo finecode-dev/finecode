@@ -34,6 +34,7 @@ from fine_agent.history_types import (
     UsageSource,
 )
 from fine_agent.run_agent_task_action import (
+    AgentOutputDelta,
     AgentRunStatus,
     AgentSessionRef,
     RunAgentTaskAction,
@@ -718,10 +719,7 @@ async def test_snapshot_sends_finish_with_full_result_and_token_run_keeps_output
                 RunAgentTaskRunPayload(prompt="test"),
                 partial_result_token="token",
             )
-            token_events = [
-                typing.cast(RunAgentTaskRunResult, item)
-                for item in session.partial_results.events
-            ]
+            token_events = list(session.partial_results.events)
 
             _ACTIVE_SCENARIO.clear()
             _ACTIVE_SCENARIO.update(scenario)
@@ -737,13 +735,12 @@ async def test_snapshot_sends_finish_with_full_result_and_token_run_keeps_output
         dataclasses.replace(plain_result, duration_sec=None, session=None)
     )
     assert token_result.output == "hello"
-    assert token_events[-1] == token_result
-    assert token_events[-1].usage is not None
-    snapshots = token_events[:-1]
-    assert snapshots
-    assert all(item.status is AgentRunStatus.RUNNING for item in snapshots)
-    assert all(item.usage is None and item.session is None for item in snapshots)
-    assert [item.output for item in snapshots] == ["hello"]
+    deltas = [typing.cast(AgentOutputDelta, item) for item in token_events]
+    assert deltas
+    assert all(isinstance(item, AgentOutputDelta) for item in deltas)
+    assert all(item.text for item in deltas)
+    assert "".join(item.text for item in deltas) == "hello\n"
+    assert all(not hasattr(item, "status") for item in deltas)
 
 
 async def test_usage_is_reported_on_a_failed_run() -> None:
@@ -2261,3 +2258,63 @@ async def test_observation_failure_keeps_reported_session(
     assert second.observation is not None
     assert second.observation.history_status is HistoryDiscoveryStatus.FAILED
     assert second.observation.session_id == first.session.session_id
+
+async def test_deltas_join_to_message_text_with_newline(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every delta piece arrives once; joined texts equal the answer plus newline."""
+    monkeypatch.setattr(
+        run_action_service,
+        "partial_result_sender",
+        partial_result_sender.PartialResultSender(sender=_discard_partial, wait_time_ms=300),
+    )
+    deltas_text = "".join(f"t{i};" for i in range(50))
+    steps = [{"do": "await_prompt"}]
+    steps += [{"do": "emit", "frame": _text(f"t{i};")} for i in range(50)]
+    steps += [
+        {"do": "emit", "frame": _assistant_message(_usage(1, 2))},
+        {"do": "emit", "frame": {"type": "agent_settled"}},
+    ]
+    scenario = {"steps": steps}
+    action_source = f"{RunAgentTaskAction.__module__}.{RunAgentTaskAction.__qualname__}"
+    handler_source = f"{_FakePiHandler.__module__}.{_FakePiHandler.__qualname__}"
+    actions = {RunAgentTaskAction.__name__: {"source": action_source, "handlers": [{"name": "pi", "source": handler_source}]}}
+    _ACTIVE_SCENARIO.clear(); _ACTIVE_SCENARIO.update(scenario)
+    try:
+        async with handler_test_session(project_dir=tmp_path, actions=actions) as session:
+            result = await session.run_action(RunAgentTaskAction.__name__, RunAgentTaskRunPayload(prompt="test"), partial_result_token="tok")
+            events = list(session.partial_results.events)
+    finally:
+        _ACTIVE_SCENARIO.clear()
+    assert isinstance(result, RunAgentTaskRunResult)
+    assert result.output == deltas_text
+    assert all(isinstance(e, AgentOutputDelta) for e in events)
+    assert "".join(typing.cast(AgentOutputDelta, e).text for e in events) == deltas_text + "\n"
+
+
+async def test_two_messages_differ_by_newline_from_output() -> None:
+    """Streamed text carries message separators that the final output keeps."""
+    result = await _run({"steps": [{"do": "await_prompt"}, {"do": "emit", "frame": _text("a")}, {"do": "emit", "frame": _assistant_message(_usage(1, 1))}, {"do": "emit", "frame": _text("b")}, {"do": "emit", "frame": _assistant_message(_usage(1, 1))}, {"do": "emit", "frame": {"type": "agent_settled"}}]})
+    assert result.status is AgentRunStatus.SETTLED
+    assert result.output == "ab"
+
+
+async def test_tool_only_message_sends_no_text() -> None:
+    """A run with no assistant text settles without previews."""
+    result = await _run({"steps": [{"do": "await_prompt"}, {"do": "emit", "frame": {"type": "message_end", "message": {"role": "user"}}}, {"do": "emit", "frame": {"type": "agent_settled"}}]})
+    assert result.status is AgentRunStatus.SETTLED
+    assert result.output == ""
+
+
+async def test_retry_resends_text_after_will_retry() -> None:
+    """A retry after a transient error re-streams its text; repeats are kept."""
+    result = await _run({"steps": [{"do": "await_prompt"}, {"do": "emit", "frame": _text("same")}, {"do": "emit", "frame": {"type": "agent_end", "willRetry": True}}, {"do": "emit", "frame": _text("same")}, {"do": "emit", "frame": _assistant_message(_usage(1, 1))}, {"do": "emit", "frame": {"type": "agent_settled"}}]})
+    assert result.status is AgentRunStatus.SETTLED
+    assert result.output == "samesame"
+
+
+async def test_failure_after_text_keeps_output() -> None:
+    """Text that arrived before a failure is still the run's account."""
+    result = await _run({"steps": [{"do": "await_prompt"}, {"do": "emit", "frame": _text("partial")}, {"do": "emit", "frame": _failed_turn("boom", event="message_end")}, {"do": "emit", "frame": _failed_turn("boom")}, {"do": "emit", "frame": {"type": "agent_settled"}}]})
+    assert result.status is AgentRunStatus.FAILED
+    assert result.output == "partial"

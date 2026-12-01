@@ -1,11 +1,11 @@
 [project]
 name = "fine_agent_codex"
-version = "0.1.0"
+version = "0.2.0"
 description = "FineCode handlers that install the OpenAI Codex CLI and run agent tasks with it"
 requires-python = ">=3.11"
 authors = [{ name = "Vladyslav Hnatiuk", email = "aders1234@gmail.com" }]
 dependencies = [
-  "fine_agent~=0.1.0",
+  "fine_agent~=0.2.0",
   "fine_system_setup~=0.1.0",
   "finecode_extension_api~=0.6.0"
 ]
