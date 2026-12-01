@@ -174,6 +174,11 @@ def _payload_paths(record_text: str) -> list[str]:
         first = rel.split("/", 1)[0].split("\\", 1)[0]
         if first in _BIN_DIRS:
             continue
+        # Paths escaping site-packages (``../../../bin/tool``) are console
+        # scripts and other installer-written files: uv generates them, so
+        # they never share an inode with the cache and have no archive twin.
+        if first == "..":
+            continue
         if rel.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] in _EXCLUDED_NAMES:
             continue
         if rel.endswith("/"):
@@ -202,25 +207,50 @@ def _is_editable(dist_info: Path) -> bool:
     return isinstance(dir_info, dict) and dir_info.get("editable", False) is True
 
 
-def _archive_dir_for(cache_dir: Path, dist_info_name: str) -> Path | None:
-    """Find the uv archive entry holding this distribution, if recognizable.
+def _index_archive_entries(
+    cache_dir: Path, dist_info_names: set[str]
+) -> dict[str, list[Path]]:
+    """Map each wanted dist-info name to every uv archive entry holding it.
 
     uv unpacks each wheel under ``<cache>/archive-v0/<id>/``, mirroring
-    site-packages, so the entry holding ``dist_info_name`` is found by
-    scanning one level. Anything else fails closed at the call site.
+    site-packages, so the entries are found by scanning one level. The same
+    distribution can be unpacked more than once (re-downloads, other
+    indexes, a cache shared across envs), and an env is linked to exactly
+    one of them, so callers must accept a match against any. A long-lived
+    cache holds hundreds of thousands of entries, so this is one pass for
+    all distributions rather than one per distribution. A name with no
+    entry fails closed at the call site.
     """
-    archive = cache_dir / "archive-v0"
+    index: dict[str, list[Path]] = {}
+    if not dist_info_names:
+        return index
     try:
-        entries = list(archive.iterdir())
+        entries = os.scandir(cache_dir / "archive-v0")
     except OSError:
-        return None
-    for entry in entries:
+        return index
+    with entries:
+        for entry in entries:
+            try:
+                children = os.scandir(entry.path)
+            except OSError:
+                continue
+            with children:
+                for child in children:
+                    if child.name in dist_info_names:
+                        index.setdefault(child.name, []).append(Path(entry.path))
+    for found in index.values():
+        found.sort()
+    return index
+
+
+def _shares_inode(candidates: list[Path], identity: tuple[int, int]) -> bool:
+    for candidate in candidates:
         try:
-            if (entry / dist_info_name).is_dir():
-                return entry
+            if _identity(candidate) == identity:
+                return True
         except OSError:
             continue
-    return None
+    return False
 
 
 def verify_installed_payloads(cache_dir: Path, env_dir: Path) -> PayloadReuseReport:
@@ -228,13 +258,14 @@ def verify_installed_payloads(cache_dir: Path, env_dir: Path) -> PayloadReuseRep
 
     For every non-editable distribution in the env's site-packages, at least
     one RECORD-listed payload file must share ``(st_dev, st_ino)`` with a file
-    under the cache's archive entry for that distribution. A file with a
-    single link was copied; a missing entry fails closed.
+    under one of the cache's archive entries for that distribution. A file
+    with a single link was copied; a missing entry fails closed.
     """
     _require_cache_dir(cache_dir, env_dir)
     env_path = Path(env_dir)
     checked_distributions = 0
     checked_files = 0
+    to_check: list[tuple[Path, Path]] = []
     for site_packages in _site_packages_dirs(env_path):
         try:
             dist_infos = sorted(
@@ -244,60 +275,57 @@ def verify_installed_payloads(cache_dir: Path, env_dir: Path) -> PayloadReuseRep
             )
         except OSError:
             continue
-        for dist_info in dist_infos:
-            if _is_editable(dist_info):
-                continue
-            checked_distributions += 1
+        to_check.extend((site_packages, d) for d in dist_infos if not _is_editable(d))
+    index = _index_archive_entries(cache_dir, {d.name for _, d in to_check})
+    for site_packages, dist_info in to_check:
+        checked_distributions += 1
+        try:
+            record_text = (dist_info / "RECORD").read_text(encoding="utf-8")
+        except OSError:
+            raise CacheReuseFailed(
+                "cache-entry-not-found",
+                env_path,
+                f"distribution {dist_info.name} in env {env_path} has no "
+                f"RECORD; cannot prove cache reuse (condition "
+                f"cache-entry-not-found)",
+            ) from None
+        archives = index.get(dist_info.name, [])
+        if not archives:
+            raise CacheReuseFailed(
+                "cache-entry-not-found",
+                env_path,
+                f"distribution {dist_info.name} in env {env_path} has no "
+                f"entry in uv cache {cache_dir} (condition "
+                f"cache-entry-not-found)",
+            )
+        for rel in _payload_paths(record_text):
+            installed = site_packages / rel
             try:
-                record_text = (dist_info / "RECORD").read_text(encoding="utf-8")
+                installed_stat = installed.stat()
             except OSError:
+                continue
+            if installed_stat.st_nlink == 1:
                 raise CacheReuseFailed(
-                    "cache-entry-not-found",
+                    "payload-copied",
                     env_path,
-                    f"distribution {dist_info.name} in env {env_path} has no "
-                    f"RECORD; cannot prove cache reuse (condition "
-                    f"cache-entry-not-found)",
-                ) from None
-            archive = _archive_dir_for(cache_dir, dist_info.name)
-            if archive is None:
-                raise CacheReuseFailed(
-                    "cache-entry-not-found",
-                    env_path,
-                    f"distribution {dist_info.name} in env {env_path} has no "
-                    f"entry in uv cache {cache_dir} (condition "
-                    f"cache-entry-not-found)",
+                    f"payload {installed} in env {env_path} has a single "
+                    f"link; it was copied, not hardlinked from cache "
+                    f"{cache_dir} (condition payload-copied)",
                 )
-            for rel in _payload_paths(record_text):
-                installed = site_packages / rel
-                try:
-                    installed_stat = installed.stat()
-                except OSError:
-                    continue
-                if installed_stat.st_nlink == 1:
-                    raise CacheReuseFailed(
-                        "payload-copied",
-                        env_path,
-                        f"payload {installed} in env {env_path} has a single "
-                        f"link; it was copied, not hardlinked from cache "
-                        f"{cache_dir} (condition payload-copied)",
-                    )
-                candidate = archive / rel
-                try:
-                    same = _identity(candidate) == (
-                        installed_stat.st_dev,
-                        installed_stat.st_ino,
-                    )
-                except OSError:
-                    same = False
-                if not same:
-                    raise CacheReuseFailed(
-                        "cache-entry-not-found",
-                        env_path,
-                        f"payload {installed} in env {env_path} shares no "
-                        f"inode with cache entry {candidate} "
-                        f"(condition cache-entry-not-found)",
-                    )
-                checked_files += 1
+            candidates = [archive / rel for archive in archives]
+            same = _shares_inode(
+                candidates, (installed_stat.st_dev, installed_stat.st_ino)
+            )
+            if not same:
+                raise CacheReuseFailed(
+                    "cache-entry-not-found",
+                    env_path,
+                    f"payload {installed} in env {env_path} shares no "
+                    f"inode with any cache entry "
+                    f"{', '.join(str(c) for c in candidates)} "
+                    f"(condition cache-entry-not-found)",
+                )
+            checked_files += 1
     return PayloadReuseReport(
         checked_distributions=checked_distributions,
         checked_files=checked_files,

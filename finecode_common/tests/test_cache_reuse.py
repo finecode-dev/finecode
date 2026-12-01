@@ -123,6 +123,33 @@ def test_verify_missing_cache_entry_fails_closed(tmp_path: Path) -> None:
     assert exc_info.value.condition == "cache-entry-not-found"
 
 
+def test_verify_passes_when_dist_has_several_cache_entries(tmp_path: Path) -> None:
+    """uv may unpack one distribution into several archive entries; the env
+    is linked to one of them, which must pass even if another sorts first."""
+    cache, env = _make_fake_install(tmp_path, link=True)
+    decoy = cache / "archive-v0" / "0000"
+    _write(decoy / "pkg" / "__init__.py", b"payload")
+    (decoy / "pkg-1.0.dist-info").mkdir(parents=True)
+
+    report = verify_installed_payloads(cache, env)
+
+    assert report.checked_files == 1
+
+
+def test_verify_skips_files_outside_site_packages(tmp_path: Path) -> None:
+    """Console scripts recorded as ``../../../bin/x`` are installer-written
+    copies, not cache payloads, and are not checked."""
+    cache, env = _make_fake_install(tmp_path, link=True)
+    _write(env / "bin" / "tool", b"#!python")
+    site = env / "lib" / "python3.11" / "site-packages"
+    record = site / "pkg-1.0.dist-info" / "RECORD"
+    record.write_text("pkg/__init__.py,,\n../../../bin/tool,,\n", encoding="utf-8")
+
+    report = verify_installed_payloads(cache, env)
+
+    assert report.checked_files == 1
+
+
 def test_probe_missing_cache_dir_fails(tmp_path: Path) -> None:
     """A missing cache directory refuses before anything is installed."""
     with pytest.raises(CacheReuseFailed) as exc_info:

@@ -33,6 +33,7 @@ extra_css:
 
 exclude_docs: |
   adr/template.md
+  agents-index.md
   plans/
 
 plugins:
@@ -45,6 +46,7 @@ plugins:
             - finecode_extension_api/src
             - finecode_extension_runner/src
             - finecode_jsonrpc/src
+            - finecode_common/src
             - finecode_httpclient/src
             - finecode_builtin_handlers/src
           options:
@@ -87,6 +89,7 @@ nav:
       - Creating an Extension: guides/creating-extension.md
       - Creating a Preset: guides/creating-preset.md
       - Designing Actions: guides/designing-actions.md
+      - Package Exports: guides/package-exports.md
       - Preparing Environments: guides/preparing-environments.md
       - Using Git Hooks: guides/using-git-hooks.md
       - Multi-Project Workspace: guides/workspace.md

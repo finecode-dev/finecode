@@ -228,6 +228,15 @@ def test_in_source_interpreter(tmp_path: Path) -> None:
     assert str(source) in exc_info.value.message
 
 
+def test_interpreter_at_managed_env_address_passes(tmp_path: Path) -> None:
+    """The managed address sits under the layout dir but outside the source
+    root, where no flag covers it: that is the intended place, not a refusal."""
+    parts = _make_managed(tmp_path)
+    refuse_in_source_interpreter(
+        parts["wrapper"].resolve() / "envs" / ".venvs" / "dev_workspace"
+    )
+
+
 def test_refuse_in_source_interpreter_unmanaged_passes(tmp_path: Path) -> None:
     refuse_in_source_interpreter(tmp_path / "elsewhere")
 

@@ -36,10 +36,21 @@ is_valid_venv() {
     "$VENV_PYTHON" -m finecode version >/dev/null 2>&1
 }
 
+is_managed() {
+    ! python -c "import sys; sys.path.insert(0, 'finecode_common/src'); from finecode_common import env_layout; sys.exit(0 if env_layout.find_layout('.') is None else 1)" 2>/dev/null
+}
+
 recreate_venv() {
     rm -rf "$VENV_DIR"
     mkdir -p "$(dirname "$VENV_DIR")"
-    python -m venv "$VENV_DIR"
+    if is_managed; then
+        # ensurepip copies pip into the venv instead of hardlinking it from the
+        # uv cache, which the cache_reuse verify below rejects. Nothing uses
+        # this venv's pip: every install goes through uv.
+        python -m venv --without-pip "$VENV_DIR"
+    else
+        python -m venv "$VENV_DIR"
+    fi
 
     # Ensure expected uv version is present in pipx-managed tools.
     pipx install --force "uv==0.11.*"
@@ -48,7 +59,7 @@ recreate_venv() {
     # The editable package list is generated (not hand-maintained) so it can't go stale —
     # see list_dev_workspace_editables.py and docs/guides/developing-finecode.md#continuous-integration.
     EDITABLE_ARGS=$(python scripts/list_dev_workspace_editables.py)
-    if python -c "import sys; sys.path.insert(0, 'finecode_common/src'); from finecode_common import env_layout; sys.exit(0 if env_layout.find_layout('.') is None else 1)" 2>/dev/null; then
+    if ! is_managed; then
         uv pip install --python "$VENV_PYTHON" --group dev_workspace $EDITABLE_ARGS -e .
     else
         # Managed: prove hardlink reuse of the shared uv cache around the install.

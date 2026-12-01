@@ -394,7 +394,15 @@ def env_address(project_dir: Path, env_name: str) -> Path:
 
 def refuse_in_source_interpreter(prefix: Path) -> None:
     """Refuse when ``sys.prefix`` sits inside a managed source root."""
-    layout = find_layout(Path(prefix))
+    try:
+        layout = find_layout(Path(prefix))
+    except DeclarationRefused as exc:
+        # No managed flag above the prefix, so it is in no managed source
+        # root. This is where the managed env address itself lives: under the
+        # layout dir, beside the source root.
+        if exc.case == "layout-without-flag":
+            return
+        raise
     if layout is not None:
         raise DeclarationRefused(
             "in-source-interpreter",
