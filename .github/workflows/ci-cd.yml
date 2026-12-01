@@ -181,9 +181,7 @@ jobs:
 
       - name: Publish to TestPyPI and verify
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.publish_testpypi
-        # Repositories and credentials are IRepositoryCredentialsProvider service
-        # config (ADR-0068; docs/reference/services.md). A list override replaces
-        # the preset's list, so this step targets testpypi only.
+        # A list override replaces the preset's list, so this step targets testpypi only.
         env:
           FINECODE_SERVICE_CONFIG_REPOSITORY_CREDENTIALS_PROVIDER__REPOSITORIES: '[{"name": "testpypi", "index_url": "https://test.pypi.org/simple/", "upload_url": "https://test.pypi.org/legacy/"}]'
           FINECODE_SERVICE_CONFIG_REPOSITORY_CREDENTIALS_PROVIDER__CREDENTIALS_BY_REPOSITORY__TESTPYPI__USERNAME: ${{ secrets.TESTPYPI_USERNAME }}
@@ -200,7 +198,7 @@ jobs:
 
       - name: Publish to PyPI and verify
         if: runner.os == 'Linux' && startsWith(github.ref, 'refs/tags/')
-        # See the TestPyPI step: this override limits the step to pypi.
+        # Override limits the step to pypi.
         env:
           FINECODE_SERVICE_CONFIG_REPOSITORY_CREDENTIALS_PROVIDER__REPOSITORIES: '[{"name": "pypi", "index_url": "https://pypi.org/simple/", "upload_url": "https://upload.pypi.org/legacy/"}]'
           FINECODE_SERVICE_CONFIG_REPOSITORY_CREDENTIALS_PROVIDER__CREDENTIALS_BY_REPOSITORY__PYPI__USERNAME: ${{ secrets.PYPI_USERNAME }}
