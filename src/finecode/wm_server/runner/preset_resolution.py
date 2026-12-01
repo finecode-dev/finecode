@@ -135,6 +135,10 @@ async def collect_config_from_py_presets(
     }
     while len(presets_to_process) > 0:
         preset = presets_to_process.pop()
+        # Entries differ by parent and gating fields, so a preset declared by
+        # several parents can be queued more than once; merge it only once.
+        if preset.source in processed_presets:
+            continue
         processed_presets.add(preset.source)
 
         preset_project_path = await get_preset_project_path(
