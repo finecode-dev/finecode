@@ -499,7 +499,7 @@ async def test_batch_without_marked_bytes_identical(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A batch with no marked notification renders exactly as before."""
+    """An unmarked batch prints each preview whole under its own label."""
     client = _FakeApiClient([_action("lint", LINT)], tmp_path)
     project = str(tmp_path)
     client.events_to_send = [
@@ -517,7 +517,14 @@ async def test_batch_without_marked_bytes_identical(
     err = capsys.readouterr().err
     label = _label("lint", project)
     assert (
-        err == "\r\033[K" + label + "hello world\n" + "\r\033[K" + "!!!\n" + "\r\033[K"
+        err
+        == "\r\033[K"
+        + label
+        + "hello world\n"
+        + "\r\033[K"
+        + label
+        + "hello world!!!\n"
+        + "\r\033[K"
     )
 
 
@@ -600,6 +607,7 @@ async def test_stdout_block_from_response_final(
     assert out.out.count("FINAL") == 1
     assert "p1p2" not in out.out
 
+
 RUN_AGENT = "fine_agent.run_agent_task_action.RunAgentTaskAction"
 
 
@@ -639,4 +647,3 @@ async def test_run_agent_task_deltas_append_without_repeats(
     assert out.err == label + "Hello\nnext\n" + "\r\033[K"
     assert out.err.count(label) == 1
     assert "Hello" in out.out
-

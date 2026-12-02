@@ -404,23 +404,16 @@ async def run_actions(
                 preview_queue: asyncio.Queue[dict[str, typing.Any]] = asyncio.Queue()
                 accepting_previews = True
                 stderr_is_tty = sys.stderr.isatty()
-                # Text of the last printed unmarked preview. Consecutive
-                # unmarked previews of one project, action and interpreter share
-                # a label, and a snapshot that extends the previous one prints
-                # only the new part (snapshots are cumulative until #927).
-                # The label itself lives on the shared stderr line, marked or
-                # unmarked alike. Whether the last preview was marked decides
-                # the unmarked prefix-extension below: a marked write is not
-                # a snapshot the next unmarked preview extends.
-                last_preview_text: str = ""
-                last_preview_was_marked = False
+                # Every unmarked preview prints its label and whole text as
+                # one block. Marked previews append their
+                # text to the open line instead. The label itself
+                # lives on the shared stderr line, marked or unmarked alike.
 
                 def clear_progress_line() -> None:
                     if stderr_is_tty:
                         click.echo("\r\033[K", nl=False, err=True)
 
                 def _print_preview(params: dict[str, typing.Any]) -> None:
-                    nonlocal last_preview_text, last_preview_was_marked
                     value = typing.cast(
                         dict[str, typing.Any], params.get("value", {}) if params else {}
                     )
@@ -452,26 +445,14 @@ async def run_actions(
                             # A marked partial appends its text to the open
                             # line; the label prints only when it changes.
                             stderr_line.write_marked(label, text)
-                            last_preview_was_marked = True
                             continue
                         if stderr_line.is_open:
                             # An unmarked preview after an open marked line
-                            # starts on exactly one fresh line, then prints as
-                            # today.
+                            # starts on exactly one fresh line, then prints its
+                            # label and whole text as one block.
                             stderr_line.end_line()
-                        if (
-                            label == stderr_line.last_label
-                            and not last_preview_was_marked
-                            and text.startswith(last_preview_text)
-                        ):
-                            block = text[len(last_preview_text) :]
-                            if not block:
-                                continue
-                        else:
-                            block = label + text
+                        block = label + text
                         stderr_line.last_label = label
-                        last_preview_text = text
-                        last_preview_was_marked = False
                         if not block.endswith("\n"):
                             block += "\n"
                         clear_progress_line()
