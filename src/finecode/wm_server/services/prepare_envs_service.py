@@ -28,6 +28,7 @@ from finecode.wm_server.services import action_meta_cache
 
 if TYPE_CHECKING:
     from finecode.wm_server.config.env_selection import EnvSelection
+    from finecode.wm_server.runner import runner_manager
 
 
 class PrepareEnvsFailed(Exception):
@@ -815,6 +816,8 @@ async def install_env_for_project(
     project: domain.Project,
     env_name: str,
     ws_context: context.WorkspaceContext,
+    *,
+    batch: runner_manager.BatchHold | None = None,
 ) -> None:
     """Install a specific environment for a project.
 
@@ -889,7 +892,7 @@ async def install_env_for_project(
             root_project = ws_context.ws_projects.get(root_dir)
             try:
                 await runner_start_service.start_runners_with_auto_prepare(
-                    [root_project], ws_context
+                    [root_project], ws_context, batch=batch
                 )
                 root_project = ws_context.ws_projects.get(root_dir)
             except Exception as exc:
@@ -916,7 +919,7 @@ async def install_env_for_project(
         async with project_init_lock:
             try:
                 await runner_start_service.start_runners_with_auto_prepare(
-                    [project], ws_context
+                    [project], ws_context, batch=batch
                 )
             except Exception as exc:
                 raise PrepareEnvsFailed(

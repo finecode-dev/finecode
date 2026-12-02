@@ -263,6 +263,125 @@ def _exception_message(exc: Exception) -> str:
     return getattr(exc, "message", None) or str(exc) or repr(exc)
 
 
+@dataclasses.dataclass(frozen=True)
+class BatchHold:
+    """Identity of one batch start covering a set of projects."""
+
+    batch_id: int
+
+
+@dataclasses.dataclass(frozen=True)
+class RestartAbandoned:
+    """Marks a call that may restart an abandoned start.
+
+    ``None`` (as a ``batch`` value) is the lazy wrapper or a file-routed
+    check, held back by every batch covering the project. A hold is that
+    batch's own dev_workspace start.
+    """
+
+    batch: BatchHold | None
+
+
+class AbandonedRestartFailed(RunnerFailedToStart):
+    """A restart of an abandoned start failed.
+
+    ``message`` equals the failed start's ``message``; ``__cause__`` is that
+    failure. The lazy wrapper re-raises it without repair.
+    """
+
+
+def abandoned_start_restartable(
+    runner: runner_client.ExtensionRunnerInfo,
+    ws_context: context.WorkspaceContext,
+    *,
+    batch: BatchHold | None,
+) -> bool:
+    """Whether *runner* may be restarted as an abandoned start.
+
+    True exactly when the runner is ``FAILED`` with
+    ``restartable_after_abandon``, no process of its start can still be
+    alive (``client is None`` or ``client.server_process_gone``), and — for
+    a ``dev_workspace`` runner — every batch hold covering the project
+    belongs to *batch* (no hold at all when *batch* is ``None``). Holds
+    never apply to other envs. The unexpected-exit budget is not part of
+    this predicate: it is refused in ``get_or_start_runner`` with the budget
+    message.
+    """
+    if runner.status is not runner_client.RunnerStatus.FAILED:
+        return False
+    if not runner.restartable_after_abandon:
+        return False
+    if runner.client is not None and not runner.client.server_process_gone:
+        return False
+    if runner.env_name == "dev_workspace":
+        holds = ws_context.batch_holds.get(runner.working_dir_path, {})
+        if batch is None:
+            return len(holds) == 0
+        return all(bid == batch.batch_id for bid in holds)
+    return True
+
+
+@contextlib.contextmanager
+def hold_batch(
+    projects: collections.abc.Sequence[domain.Project],
+    ws_context: context.WorkspaceContext,
+    batch: BatchHold | None,
+) -> collections.abc.Generator[BatchHold, None, None]:
+    """Hold *projects* for a batch start, joining *batch* when given.
+
+    With ``batch=None`` opens a new hold and yields it; with a hold joins
+    that hold and yields it. The hold lasts until the batch has returned,
+    raised or been cancelled. Identity travels only through the explicit
+    ``batch`` argument — never a contextvar, whose copied contexts would
+    leak the id into unrelated tasks spawned mid-batch.
+    """
+    if batch is None:
+        hold = BatchHold(batch_id=ws_context.next_batch_id)
+        ws_context.next_batch_id += 1
+    else:
+        hold = batch
+    project_list = list(projects)
+    logger.trace(
+        f"Batch hold {hold.batch_id} opened for {len(project_list)} project(s)"
+    )
+    for project in project_list:
+        counts = ws_context.batch_holds.setdefault(project.dir_path, {})
+        counts[hold.batch_id] = counts.get(hold.batch_id, 0) + 1
+    try:
+        yield hold
+    finally:
+        for project in project_list:
+            counts = ws_context.batch_holds.get(project.dir_path)
+            if counts is None:
+                continue
+            remaining = counts.get(hold.batch_id, 0) - 1
+            if remaining <= 0:
+                counts.pop(hold.batch_id, None)
+            else:
+                counts[hold.batch_id] = remaining
+            if not counts:
+                ws_context.batch_holds.pop(project.dir_path, None)
+        logger.trace(f"Batch hold {hold.batch_id} released")
+
+
+def crashed_before_port(exc: BaseException) -> bool:
+    """True when the ``__cause__`` chain contains a ``ServerExitedBeforePort``.
+
+    Follows ``__cause__`` only, not ``__context__``: the ``raise ... from`` at
+    the spawn site sets ``__cause__``, and following implicit context could
+    match an unrelated earlier ``ServerExitedBeforePort``. Bounded by a
+    seen-set against a cyclic chain.
+    """
+    seen: set[int] = set()
+    cause = exc.__cause__
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, jsonrpc_client.ServerExitedBeforePort):
+            return True
+        cause = cause.__cause__
+    return False
+
+
 async def notify_project_changed(project: domain.Project) -> None:
     if project_changed_callback is not None:
         await project_changed_callback(project)
@@ -532,7 +651,9 @@ async def _start_extension_runner_process(
     runner_config = env_config.runner_config
 
     log_level = runner_config.logging.default_level
-    venv_dir_path = finecode_cmd.get_venv_dir_path(runner.working_dir_path, runner.env_name)
+    venv_dir_path = finecode_cmd.get_venv_dir_path(
+        runner.working_dir_path, runner.env_name
+    )
     process_args: list[str] = [
         f"--log-level={log_level}",
         f"--project-path={runner.working_dir_path.as_posix()}",
@@ -1106,6 +1227,22 @@ def _unexpected_exits_within_budget(
     return exits
 
 
+def _refuse_if_over_budget(
+    ws_context: context.WorkspaceContext, project_dir: Path, env_name: str
+) -> None:
+    """Raise the budget refusal when *env_name* exhausted its restart budget."""
+    exits = _unexpected_exits_within_budget(ws_context, project_dir, env_name)
+    if len(exits) >= _UNEXPECTED_EXIT_BUDGET_COUNT:
+        raise RunnerFailedToStart(
+            f"Runner {env_name} in project {project_dir} exited"
+            f" unexpectedly {len(exits)} times in"
+            f" {_UNEXPECTED_EXIT_BUDGET_WINDOW_SEC // 60} minutes and will not"
+            " be restarted automatically. Fix the cause and recover the"
+            " project's configuration (finecode reload-config), or restart"
+            " the workspace manager."
+        )
+
+
 async def stop_extension_runner(
     runner: runner_client.ExtensionRunnerInfo,
     ws_context: context.WorkspaceContext,
@@ -1220,6 +1357,28 @@ async def start_runners_with_presets(
     initialize_all_handlers: bool = False,
     python_overrides: dict[str, str] | None = None,
     resolve_presets: bool = True,
+    batch: BatchHold | None = None,
+) -> None:
+    """Start runners for *projects*, holding them for this batch start."""
+    with hold_batch(projects, ws_context, batch) as batch_hold:
+        await _start_runners_with_presets_impl(
+            projects=projects,
+            ws_context=ws_context,
+            initialize_all_handlers=initialize_all_handlers,
+            python_overrides=python_overrides,
+            resolve_presets=resolve_presets,
+            batch=batch_hold,
+        )
+
+
+async def _start_runners_with_presets_impl(
+    projects: list[domain.Project],
+    ws_context: context.WorkspaceContext,
+    initialize_all_handlers: bool = False,
+    python_overrides: dict[str, str] | None = None,
+    resolve_presets: bool = True,
+    *,
+    batch: BatchHold,
 ) -> None:
     # start runners with presets in projects, resolve presets and read project actions
     # first start runner in 'dev_workspace' env to be able to resolve presets for
@@ -1271,6 +1430,7 @@ async def start_runners_with_presets(
                         project_def=project,
                         ws_context=ws_context,
                         cmd_override=cmd_override,
+                        batch=batch,
                     )
                 )
                 projects_to_start.append(project)
@@ -1452,6 +1612,7 @@ def _release_er_telemetry_setup(
 async def _abandon_start(
     runner: runner_client.ExtensionRunnerInfo,
     ws_context: context.WorkspaceContext,
+    exc: BaseException,
 ) -> None:
     """A start attempt that ended before RUNNING: leave no process and no waiter behind (ADR-0097)."""
     _release_er_telemetry_setup(runner)
@@ -1468,7 +1629,28 @@ async def _abandon_start(
     if runner.status == runner_client.RunnerStatus.INITIALIZING:
         runner.status = runner_client.RunnerStatus.FAILED
     runner.initialized_event.set()
-    await ws_context.process_budget.reclaim_for_runner(runner.readable_id)
+    # The reclaim runs as its own task under a shield, so a second cancel
+    # landing on this await interrupts only the wait: the reclaim still runs
+    # to completion and the marker below is still set. Force-kill and the
+    # event above stay before any await.
+    reclaim_task = asyncio.ensure_future(
+        ws_context.process_budget.reclaim_for_runner(runner.readable_id)
+    )
+    try:
+        await asyncio.shield(reclaim_task)
+    except asyncio.CancelledError:
+        await reclaim_task
+        raise
+    finally:
+        if (
+            reclaim_task.done()
+            and not reclaim_task.cancelled()
+            and reclaim_task.exception() is None
+            and runner.status == runner_client.RunnerStatus.FAILED
+            and (runner.client is None or runner.client.server_exit_callback is None)
+            and not crashed_before_port(exc)
+        ):
+            runner.restartable_after_abandon = True
 
 
 async def start_runner(
@@ -1615,8 +1797,8 @@ async def _start_runner(
                 )
             finally:
                 runner.startup_slot_release = None
-    except BaseException:
-        await _abandon_start(runner, ws_context)
+    except BaseException as exc:
+        await _abandon_start(runner, ws_context, exc)
         raise
 
     if runner.client is not None:
@@ -1698,25 +1880,32 @@ async def get_or_start_runner(
     initialize_all_handlers: bool = False,
     action_names_to_initialize: list[str] | None = None,
     cmd_override: str | None = None,
+    *,
+    restart_abandoned: RestartAbandoned | None = None,
 ) -> runner_client.ExtensionRunnerInfo:
     runners_by_env = ws_context.ws_projects_extension_runners.get(project_def.dir_path)
     runner = runners_by_env.get(env_name) if runners_by_env is not None else None
+    is_abandoned_restart = False
 
     if runner is not None and runner.status == runner_client.RunnerStatus.EXITED:
-        exits = _unexpected_exits_within_budget(
-            ws_context, project_def.dir_path, env_name
-        )
-        if len(exits) >= _UNEXPECTED_EXIT_BUDGET_COUNT:
-            raise RunnerFailedToStart(
-                f"Runner {env_name} in project {project_def.dir_path} exited"
-                f" unexpectedly {len(exits)} times in"
-                f" {_UNEXPECTED_EXIT_BUDGET_WINDOW_SEC // 60} minutes and will not"
-                " be restarted automatically. Fix the cause and recover the"
-                " project's configuration (finecode reload-config), or restart"
-                " the workspace manager."
-            )
+        _refuse_if_over_budget(ws_context, project_def.dir_path, env_name)
         logger.trace(f"Runner {runner.readable_id} exited; starting a replacement")
         runner = None
+    elif (
+        runner is not None
+        and runner.status == runner_client.RunnerStatus.FAILED
+        and restart_abandoned is not None
+        and abandoned_start_restartable(
+            runner, ws_context, batch=restart_abandoned.batch
+        )
+    ):
+        _refuse_if_over_budget(ws_context, project_def.dir_path, env_name)
+        logger.trace(
+            f"Runner {runner.readable_id} abandoned before its exit watcher;"
+            " starting a replacement"
+        )
+        runner = None
+        is_abandoned_restart = True
     elif runner is not None:
         logger.trace(f"Runner {runner.readable_id} found")
 
@@ -1736,13 +1925,18 @@ async def get_or_start_runner(
             )
         else:
             handlers_to_initialize = None
-        runner = await start_runner(
-            project_def=project_def,
-            env_name=env_name,
-            handlers_to_initialize=handlers_to_initialize,
-            ws_context=ws_context,
-            cmd_override=cmd_override,
-        )
+        try:
+            runner = await start_runner(
+                project_def=project_def,
+                env_name=env_name,
+                handlers_to_initialize=handlers_to_initialize,
+                ws_context=ws_context,
+                cmd_override=cmd_override,
+            )
+        except RunnerFailedToStart as exc:
+            if is_abandoned_restart:
+                raise AbandonedRestartFailed(_exception_message(exc)) from exc
+            raise
 
     return await _wait_for_runner_ready(
         runner=runner, env_name=env_name, project_def=project_def, ws_context=ws_context
@@ -1753,12 +1947,19 @@ async def _start_dev_workspace_runner(
     project_def: domain.CollectedProject,
     ws_context: context.WorkspaceContext,
     cmd_override: str | None = None,
+    *,
+    batch: BatchHold,
 ) -> runner_client.ExtensionRunnerInfo:
+    logger.trace(
+        f"Batch {batch.batch_id} starting dev_workspace runner for"
+        f" {project_def.dir_path}"
+    )
     return await get_or_start_runner(
         project_def=project_def,
         env_name="dev_workspace",
         ws_context=ws_context,
         cmd_override=cmd_override,
+        restart_abandoned=RestartAbandoned(batch=batch),
     )
 
 

@@ -98,6 +98,11 @@ class ExtensionRunnerInfo(domain.ExtensionRunner):
     # not asked for is an unexpected one and counts against the restart budget
     # (ADR-0109 rule 4); a WM stop never does.
     stopped_by_wm: bool = False
+    # Set by `_abandon_start` once the abandon's lease reclaim has completed,
+    # when the abandoned start is restartable: status FAILED, no exit watcher
+    # attached, and the abandon's exception was not a crash before port.
+    # Never cleared: it lives and dies with its runner object.
+    restartable_after_abandon: bool = False
     # Per-signal telemetry setup reported by the ER's `initialize` result.
     # None until `initialize` answers.
     telemetry_setup: TelemetrySetupResultRecord | None = None
