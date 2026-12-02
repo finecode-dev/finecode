@@ -15,7 +15,6 @@ import contextlib
 import json
 import socket
 import subprocess
-import sys
 import time
 import typing
 from pathlib import Path
@@ -26,6 +25,7 @@ from opentelemetry.util._once import Once
 
 from tests.e2e.conftest import kill_group, sigint_group, start_server, wait_for_port
 from tests.e2e.otlp_sink import OtlpSink
+from tests.venv_copies import copy_venv_for_test, source_env
 
 
 def _send_request(sock: socket.socket, method: str, params: dict, req_id: int) -> None:
@@ -126,10 +126,6 @@ def sink() -> typing.Iterator[OtlpSink]:
 @pytest.fixture()
 def otlp_workspace(tmp_path: Path) -> Path:
     """A workspace with one runnable render action, on a copied venv."""
-    import shutil
-
-    from tests.e2e.conftest import _repair_copied_venv_path
-
     (tmp_path / "pyproject.toml").write_text(
         "[project]\n"
         'name = "test-project"\n'
@@ -143,10 +139,8 @@ def otlp_workspace(tmp_path: Path) -> Path:
     )
     venvs_dir = tmp_path / ".venvs"
     venvs_dir.mkdir()
-    current_venv = Path(sys.executable).parent.parent
     new_venv_dir = venvs_dir / "dev_workspace"
-    shutil.copytree(current_venv, new_venv_dir, symlinks=True)
-    _repair_copied_venv_path(new_venv_dir, current_venv)
+    copy_venv_for_test(source_env(), new_venv_dir)
     return tmp_path
 
 

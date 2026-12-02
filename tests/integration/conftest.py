@@ -7,6 +7,7 @@ TCP loopback connection — no subprocess, no ``tests/e2e/``.
 from __future__ import annotations
 
 import asyncio
+import collections.abc
 import contextlib
 import dataclasses
 import os
@@ -22,6 +23,14 @@ from loguru import logger
 
 from finecode.wm_server import context, wm_server
 from finecode.wm_server._jsonrpc import _read_message, _write_message
+from tests.venv_copies import (
+    copy_venv,
+    exit_on_shortfall,
+    measure_free_space,
+    per_test_venv_copies,
+    remove_venv_copy,
+    source_env,
+)
 
 
 class InProcClient:
@@ -216,8 +225,23 @@ def _purelib(python: Path) -> Path:
     return Path(completed.stdout.strip())
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _require_free_space_for_venv_copies(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    exit_on_shortfall(measure_free_space(tmp_path_factory.getbasetemp(), source_env()))
+
+
+@pytest.fixture(autouse=True)
+def _release_venv_copies() -> collections.abc.Iterator[None]:
+    with per_test_venv_copies():
+        yield
+
+
 @pytest.fixture(scope="session")
-def click_free_env(tmp_path_factory: pytest.TempPathFactory) -> ClickFreeEnv:
+def click_free_env(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> collections.abc.Iterator[ClickFreeEnv]:
     """Fresh Click-free leaf env plus a space-containing project that uses it.
 
     Wheels are built from disposable copies of the four workspace packages
@@ -302,27 +326,8 @@ def click_free_env(tmp_path_factory: pytest.TempPathFactory) -> ClickFreeEnv:
     )
     assert installed.returncode == 0, installed.stderr[-4000:]
 
-    source_env = Path(sys.executable).parent.parent
     dev_dir = venvs_dir / "dev_workspace"
-    _ = shutil.copytree(
-        source_env,
-        dev_dir,
-        symlinks=True,
-        ignore=lambda _d, names: [
-            n for n in names if n == "__pycache__" or n.endswith(".pyc")
-        ],
-    )
-    for candidate in (
-        dev_dir / "Scripts" / "activate.bat",
-        dev_dir / "bin" / "activate",
-    ):
-        if candidate.exists():
-            _ = candidate.write_text(
-                candidate.read_text(encoding="utf-8").replace(
-                    str(source_env), str(dev_dir)
-                ),
-                encoding="utf-8",
-            )
+    _ = copy_venv(source_env(), dev_dir)
     for env_python in (leaf_python, _venv_python(dev_dir)):
         purelib = _purelib(env_python)
         purelib.mkdir(parents=True, exist_ok=True)
@@ -345,6 +350,9 @@ handlers = [{{ name = "probe", source = "click_free_probe.ClickFreeProbeHandler"
 """,
         encoding="utf-8",
     )
-    return ClickFreeEnv(
-        python_path=leaf_python, project_dir=project_dir, wheel_dir=wheel_dir
-    )
+    try:
+        yield ClickFreeEnv(
+            python_path=leaf_python, project_dir=project_dir, wheel_dir=wheel_dir
+        )
+    finally:
+        remove_venv_copy(dev_dir)

@@ -16,32 +16,13 @@ import pytest
 from finecode.wm_server import domain
 from finecode.wm_server.services import shutdown_service
 from finecode.wm_server.services.run_service import er_dispatch, proxy_utils
+from tests.venv_copies import copy_venv_for_test
 
 FIXTURE_MODULE = "delegated_partial_result_probe"
 
 
 def _repo_fixture_module() -> pathlib.Path:
     return pathlib.Path(__file__).parent / "fixtures" / f"{FIXTURE_MODULE}.py"
-
-
-def _repair_copied_venv_path(
-    venv_dir: pathlib.Path, old_venv_dir: pathlib.Path
-) -> None:
-    if sys.platform == "win32":
-        activate_path = venv_dir / "Scripts" / "activate.bat"
-    else:
-        activate_path = venv_dir / "bin" / "activate"
-    content = activate_path.read_text(encoding="utf-8")
-    activate_path.write_text(
-        content.replace(str(old_venv_dir), str(venv_dir)), encoding="utf-8"
-    )
-
-
-def _copy_env(src: pathlib.Path, dst: pathlib.Path) -> None:
-    def _ignore(_dir: str, names: list[str]) -> list[str]:
-        return [n for n in names if n == "__pycache__" or n.endswith(".pyc")]
-
-    shutil.copytree(src, dst, symlinks=True, ignore=_ignore)
 
 
 def _prepare_project(tmp_path: pathlib.Path) -> pathlib.Path:
@@ -61,8 +42,7 @@ def _prepare_project(tmp_path: pathlib.Path) -> pathlib.Path:
     venvs_dir = project_dir / ".venvs"
     venvs_dir.mkdir(exist_ok=True)
     for env_name in ("dev_workspace", "parent_a", "parent_b", "leaf"):
-        _copy_env(source_env, venvs_dir / env_name)
-        _repair_copied_venv_path(venvs_dir / env_name, source_env)
+        copy_venv_for_test(source_env, venvs_dir / env_name)
     purelib_relative = pathlib.Path(sysconfig.get_paths()["purelib"]).relative_to(
         source_env
     )

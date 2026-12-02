@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import collections.abc
 import contextlib
 import importlib.util
 import os
-import shutil
 import signal
 import socket
 import subprocess
@@ -17,6 +17,13 @@ from pathlib import Path
 import pytest
 
 from tests.managed_fixtures import make_managed_tree
+from tests.venv_copies import (
+    copy_venv_for_test,
+    exit_on_shortfall,
+    measure_free_space,
+    per_test_venv_copies,
+    source_env,
+)
 
 # ---------------------------------------------------------------------------
 # Process helpers
@@ -151,26 +158,17 @@ def workspace_dir(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _repair_copied_venv_path(venv_dir: Path, old_venv_dir: Path) -> None:
-    """Rewrite the recorded self-path in a copied venv's activate script.
+@pytest.fixture(scope="session", autouse=True)
+def _require_free_space_for_venv_copies(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    exit_on_shortfall(measure_free_space(tmp_path_factory.getbasetemp(), source_env()))
 
-    `shutil.copytree` preserves the source venv's absolute path baked into
-    `bin/activate` (or `Scripts/activate.bat` on Windows) at creation time.
-    ``finecode.wm_server.runner.finecode_cmd`` reads that recorded path to
-    detect venvs that were moved/renamed on disk; on a mismatch it wipes and
-    reinstalls the env from the project's raw ``dependency-groups`` (see
-    ``VenvRelocatedError``), which would strip the pre-seeded
-    ``finecode_extension_runner`` install this fixture relies on. The ER is
-    started via ``<venv>/bin/python -m finecode_extension_runner...`` — never
-    through a console script — so only this recorded path, not any script's
-    shebang, needs to match the copy's new location.
-    """
-    if sys.platform == "win32":
-        activate_path = venv_dir / "Scripts" / "activate.bat"
-    else:
-        activate_path = venv_dir / "bin" / "activate"
-    content = activate_path.read_text()
-    activate_path.write_text(content.replace(str(old_venv_dir), str(venv_dir)))
+
+@pytest.fixture(autouse=True)
+def _release_venv_copies() -> collections.abc.Iterator[None]:
+    with per_test_venv_copies():
+        yield
 
 
 def _build_workspace_with_er_venv(tmp_path: Path) -> Path:
@@ -192,10 +190,8 @@ def _build_workspace_with_er_venv(tmp_path: Path) -> Path:
     )
     venvs_dir = tmp_path / ".venvs"
     venvs_dir.mkdir()
-    current_venv = Path(sys.executable).parent.parent
     new_venv_dir = venvs_dir / "dev_workspace"
-    shutil.copytree(current_venv, new_venv_dir, symlinks=True)
-    _repair_copied_venv_path(new_venv_dir, current_venv)
+    copy_venv_for_test(Path(sys.executable).parent.parent, new_venv_dir)
     return tmp_path
 
 
@@ -244,9 +240,7 @@ def _build_managed_workspace_with_er_venv(tmp_path: Path) -> Path:
     )
     venv_dir = env_layout.env_address(tree.source, "dev_workspace")
     venv_dir.parent.mkdir(parents=True)
-    current_venv = Path(sys.executable).parent.parent
-    shutil.copytree(current_venv, venv_dir, symlinks=True)
-    _repair_copied_venv_path(venv_dir, current_venv)
+    copy_venv_for_test(Path(sys.executable).parent.parent, venv_dir)
     return tree.source
 
 

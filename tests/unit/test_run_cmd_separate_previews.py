@@ -599,3 +599,44 @@ async def test_stdout_block_from_response_final(
     out = capsys.readouterr()
     assert out.out.count("FINAL") == 1
     assert "p1p2" not in out.out
+
+RUN_AGENT = "fine_agent.run_agent_task_action.RunAgentTaskAction"
+
+
+async def test_run_agent_task_deltas_append_without_repeats(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Agent answer text grows in place; the final block comes from stdout."""
+    client = _FakeApiClient([_action("agent", RUN_AGENT)], tmp_path)
+    project = str(tmp_path)
+    client.events_to_send = [
+        ("partial", _marked(project, RUN_AGENT, text=text))
+        for text in ("Hel", "lo\n", "next")
+    ]
+    client.run_batch_result = {
+        "results": {
+            project: {
+                RUN_AGENT: {
+                    "resultByFormat": {"string": "Hello\nnext"},
+                    "returnCode": 0,
+                }
+            }
+        },
+        "returnCode": 0,
+    }
+    monkeypatch.setattr(run_cmd.sys.stderr, "isatty", lambda: True)
+    await _run(
+        [_action("agent", RUN_AGENT)],
+        names=["agent"],
+        monkeypatch=monkeypatch,
+        client=client,
+        workdir_path=tmp_path,
+    )
+    out = capsys.readouterr()
+    label = _label("agent", project)
+    assert out.err == label + "Hello\nnext\n" + "\r\033[K"
+    assert out.err.count(label) == 1
+    assert "Hello" in out.out
+

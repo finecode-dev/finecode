@@ -223,7 +223,10 @@ async def test_auto_prepare_merges_its_failure_into_per_project(
     }
 
     async def _failing_install(
-        project: domain.Project, env_name: str, ws_context: context.WorkspaceContext
+        project: domain.Project,
+        env_name: str,
+        ws_context: context.WorkspaceContext,
+        **kwargs: object,
     ) -> None:
         raise prepare_envs_service.PrepareEnvsFailed(
             f"install failed for {project.dir_path}"
@@ -233,13 +236,16 @@ async def test_auto_prepare_merges_its_failure_into_per_project(
         prepare_envs_service, "install_env_for_project", _failing_install
     )
 
-    with pytest.raises(runner_manager.ProjectsFailedToResolve) as excinfo:
-        await runner_start_service._auto_prepare_and_retry(
-            exc=original,
-            projects=[ws_context.ws_projects[a], ws_context.ws_projects[b]],
-            ws_context=ws_context,
-            initialize_all_handlers=False,
-        )
+    projects = [ws_context.ws_projects[a], ws_context.ws_projects[b]]
+    with runner_manager.hold_batch(projects, ws_context, None) as hold:
+        with pytest.raises(runner_manager.ProjectsFailedToResolve) as excinfo:
+            await runner_start_service._auto_prepare_and_retry(
+                exc=original,
+                projects=projects,
+                ws_context=ws_context,
+                initialize_all_handlers=False,
+                batch=hold,
+            )
 
     assert set(excinfo.value.per_project) == {a, b}
     assert "install failed for" in excinfo.value.per_project[a].message

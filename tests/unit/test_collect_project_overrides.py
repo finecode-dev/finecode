@@ -124,6 +124,7 @@ async def _record_rebuild(
         ws_context: context.WorkspaceContext,
         *,
         cmd_override: str | None = None,
+        **kwargs: object,
     ) -> object:
         runner = make_running_runner(
             working_dir_path=project_def.dir_path, env_name="dev_workspace"

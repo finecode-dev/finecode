@@ -27,10 +27,7 @@ from finecode.wm_server import context, domain, wm_server
 from finecode.wm_server._jsonrpc import _read_message, _write_message
 from finecode.wm_server.services import shutdown_service
 from tests.integration.conftest import InProcClient
-from tests.integration.test_streaming_delegation import (
-    _copy_env,
-    _repair_copied_venv_path,
-)
+from tests.venv_copies import copy_venv_for_test
 
 FIXTURE_MODULE = "question_withdrawal_fixture"
 ELICIT = "client/elicit"
@@ -168,8 +165,7 @@ def _prepare_project(tmp_path: pathlib.Path) -> pathlib.Path:
         source_env
     )
     for env_name in ("dev_workspace", LEAF_ENV):
-        _copy_env(source_env, venvs_dir / env_name)
-        _repair_copied_venv_path(venvs_dir / env_name, source_env)
+        copy_venv_for_test(source_env, venvs_dir / env_name)
         purelib = venvs_dir / env_name / purelib_relative
         (purelib / f"{FIXTURE_MODULE}.pth").write_text(
             f"{fixture_modules}\n", encoding="utf-8"
