@@ -18,13 +18,14 @@ import dataclasses
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import time
 import typing
+import unittest.mock
 from typing import Any
 
 import pytest
-from fine_agent.question_support import AGENT_QUESTION_OPT_IN_KEY
 from fine_agent.history_types import (
     AgentBackend,
     HistoryDiscoveryStatus,
@@ -33,6 +34,7 @@ from fine_agent.history_types import (
     UsageScope,
     UsageSource,
 )
+from fine_agent.question_support import AGENT_QUESTION_OPT_IN_KEY
 from fine_agent.run_agent_task_action import (
     AgentOutputDelta,
     AgentRunStatus,
@@ -42,7 +44,11 @@ from fine_agent.run_agent_task_action import (
     RunAgentTaskRunResult,
 )
 from finecode_extension_api import code_action
-from finecode_extension_api.interfaces import icommandrunner
+from finecode_extension_api.interfaces import (
+    icommandrunner,
+    ilogger,
+    isetupinstallations,
+)
 from finecode_extension_api.interfaces.iuserprompt import (
     ElicitationOutcome,
     ElicitationResult,
@@ -94,7 +100,8 @@ class _FakeClaudeHandler(ClaudeCodeAgentHandler):
     is not something configuration should be able to do.
     """
 
-    def _executable(self) -> list[str]:
+    def _executable(self, executable: pathlib.Path | None = None) -> list[str]:
+        _ = executable  # the record pins the resolved path; the fake stands in
         return [sys.executable, str(_FAKE_CLAUDE), json.dumps(_ACTIVE_SCENARIO)]
 
 
@@ -941,12 +948,16 @@ def test_build_command_always_asks_for_the_machine_readable_stream() -> None:
     `--verbose` is load-bearing rather than decorative: the CLI rejects
     `stream-json` output in print mode without it.
     """
+    # D9: every FineCode-made claude launch refuses the worktree tool,
+    # even with no configured disallowed tools.
     assert _cmd() == [
         "claude",
         "--print",
         "--output-format",
         "stream-json",
         "--verbose",
+        "--disallowed-tools",
+        "EnterWorktree",
     ]
 
 
@@ -967,6 +978,7 @@ def test_build_command_carries_configured_options() -> None:
         "Bash(git *)",
         "--disallowed-tools",
         "WebFetch",
+        "EnterWorktree",
         "--max-budget-usd",
         "1.5",
     ]
@@ -978,7 +990,6 @@ def test_build_command_carries_configured_options() -> None:
         ("model", "opus", "--model"),
         ("permission_mode", "acceptEdits", "--permission-mode"),
         ("allowed_tools", ["Read"], "--allowed-tools"),
-        ("disallowed_tools", ["Read"], "--disallowed-tools"),
         ("append_system_prompt", "be terse", "--append-system-prompt"),
         ("max_budget_usd", 1.0, "--max-budget-usd"),
     ],
@@ -1338,7 +1349,7 @@ async def test_continuation_argv_resumes_with_current_settings(
     allowed = driver[driver.index("--allowed-tools") + 1]
     assert allowed == "Read"
     disallowed = driver[driver.index("--disallowed-tools") + 1]
-    assert disallowed == ""
+    assert disallowed == "EnterWorktree"
     assert "--fork-session" not in driver
 
 
@@ -1388,7 +1399,7 @@ def test_continuation_build_command_form() -> None:
     assert argv[argv.index("--model") + 1] == "opus"
     assert argv[argv.index("--permission-mode") + 1] == "acceptEdits"
     assert argv[argv.index("--allowed-tools") + 1] == ""
-    assert argv[argv.index("--disallowed-tools") + 1] == ""
+    assert argv[argv.index("--disallowed-tools") + 1] == "EnterWorktree"
     assert "--fork-session" not in argv
 
 
@@ -3290,3 +3301,470 @@ async def test_request_without_tool_use_id_counts_for_budget(
     assert result.status is AgentRunStatus.REFUSED_INTERACTION
     assert result.error is not None
     assert "settle budget" in result.error
+
+
+def _recorded_env(record: pathlib.Path) -> dict[str, str]:
+    return next(entry["env"] for entry in _records(record) if "env" in entry)
+
+
+def _env_scenario(record: pathlib.Path) -> dict[str, Any]:
+    scenario = _settled_scenario(record)
+    scenario["record_env"] = True
+    return scenario
+
+
+async def test_claude_spawn_passes_launch_env_and_disallows_EnterWorktree(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A managed launch passes the runner env plus the fixed set, never a config dir."""
+
+    home, install_bin = _managed_claude_tree(tmp_path, monkeypatch)
+    fake = _FakeInstallations((install_bin,), install_bin.parent.parent)
+    record = tmp_path / "record.jsonl"
+    result = await _run(
+        _env_scenario(record),
+        service_overrides={isetupinstallations.ISetupInstallations: fake},
+        project_dir=tmp_path,
+    )
+    assert result.status is AgentRunStatus.SETTLED
+    argv = _recorded_argv(record)
+    assert "--disallowed-tools" in argv
+    flag_at = argv.index("--disallowed-tools")
+    rest = argv[flag_at + 1 :]
+    assert "EnterWorktree" in rest
+    assert rest.count("EnterWorktree") == 1
+    env = _recorded_env(record)
+    assert env["HOME"] == str(home)
+    assert "CLAUDE_CONFIG_DIR" not in env
+    assert env["DISABLE_AUTOUPDATER"] == "1"
+
+
+async def test_claude_continuation_keeps_disallowed_tools_and_adds_worktree_once(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resumed run keeps the configured tools and adds the worktree refusal once."""
+
+    home, install_bin = _managed_claude_tree(tmp_path, monkeypatch)
+    fake = _FakeInstallations((install_bin,), install_bin.parent.parent)
+    project_dir = _project_dir(tmp_path)
+    first = await _run(
+        _captured_scenario(str(home / ".claude")),
+        project_dir=project_dir,
+        handler_config={
+            "model": "M1",
+            "permission_mode": "acceptEdits",
+            "disallowed_tools": ["Bash", "EnterWorktree"],
+        },
+        service_overrides={isetupinstallations.ISetupInstallations: fake},
+    )
+    assert first.session is not None
+    record = tmp_path / "resume-record.jsonl"
+    continuation = dict(_resume_scenario(record, CAPTURED_SESSION_ID, text="again"))
+    continuation["record_env"] = True
+    continuation["config_dir"] = str(home / ".claude")
+    second = await _run(
+        continuation,
+        prompt="again",
+        project_dir=project_dir,
+        continue_session=first.session,
+        handler_config={
+            "model": "M1",
+            "permission_mode": "acceptEdits",
+            "disallowed_tools": ["Bash", "EnterWorktree"],
+        },
+        service_overrides={isetupinstallations.ISetupInstallations: fake},
+    )
+    assert second.status is AgentRunStatus.SETTLED
+    argv = _recorded_argv(record)
+    assert "--disallowed-tools" in argv
+    flag_at = argv.index("--disallowed-tools")
+    rest = argv[flag_at + 1 :]
+    assert "Bash" in rest and rest.count("EnterWorktree") == 1
+    env = _recorded_env(record)
+    assert env["HOME"] == str(home)
+
+
+async def test_unmanaged_spawn_has_no_env_override_but_still_refuses_worktrees(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Without a launch environment the spawn inherits the process env untouched."""
+    record = tmp_path / "record.jsonl"
+    result = await _run(_env_scenario(record), project_dir=tmp_path)
+    assert result.status is AgentRunStatus.SETTLED
+    argv = _recorded_argv(record)
+    assert "--disallowed-tools" in argv
+    assert "EnterWorktree" in argv
+    env = _recorded_env(record)
+    assert "CLAUDE_CONFIG_DIR" not in env
+
+
+class _WarningRecordingLogger:
+    """Captures warnings without touching the shared log sink."""
+
+    def __init__(self) -> None:
+        self.warnings: list[str] = []
+
+    def exception(self, error: Exception) -> None:
+        pass
+
+    def trace(self, message: str) -> None:
+        pass
+
+    def info(self, message: str) -> None:
+        pass
+
+    def debug(self, message: str) -> None:
+        pass
+
+    def warning(self, message: str) -> None:
+        self.warnings.append(message)
+
+    def error(self, message: str) -> None:
+        pass
+
+    def disable(self, package: str) -> None:
+        pass
+
+    def enable(self, package: str) -> None:
+        pass
+
+
+def _git_repo_with_linked_worktree(root: pathlib.Path) -> pathlib.Path:
+    """A git repo with a linked worktree (built off the event loop)."""
+    repo = root / "repo"
+    repo.mkdir()
+    assert (
+        subprocess.run(
+            ["git", "init", "-q", str(repo)], capture_output=True, check=False
+        ).returncode
+        == 0
+    )
+    assert (
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "base",
+            ],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    assert (
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "add", str(root / "linked")],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    return repo
+
+
+async def test_linked_worktree_present_logs_warning_and_still_spawns(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A linked worktree warns at launch but the run still spawns."""
+
+    repo = await asyncio.to_thread(_git_repo_with_linked_worktree, tmp_path)
+    record = tmp_path / "record.jsonl"
+    logs = _WarningRecordingLogger()
+    result = await _run(
+        _env_scenario(record),
+        project_dir=repo,
+        service_overrides={ilogger.ILogger: logs},
+    )
+    assert result.status is AgentRunStatus.SETTLED
+    assert _recorded_argv(record)
+    assert any("worktree" in warning.lower() for warning in logs.warnings)
+
+
+async def test_fake_cli_records_home_variables_for_two_workspaces_distinct(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two workspaces' runs record distinct homes and never share files."""
+
+    homes = []
+    for name in ("ws1", "ws2"):
+        home, install_bin = _managed_claude_tree(tmp_path, monkeypatch, workspace=name)
+        homes.append(home)
+        fake = _FakeInstallations((install_bin,), install_bin.parent.parent)
+        project = tmp_path / name
+        project.mkdir()
+        record = tmp_path / f"record-{name}.jsonl"
+        result = await _run(
+            _env_scenario(record),
+            service_overrides={isetupinstallations.ISetupInstallations: fake},
+            project_dir=project,
+        )
+        assert result.status is AgentRunStatus.SETTLED
+    envs = [_recorded_env(tmp_path / f"record-{name}.jsonl") for name in ("ws1", "ws2")]
+    assert envs[0]["HOME"] == str(homes[0])
+    assert envs[1]["HOME"] == str(homes[1])
+    assert envs[0]["HOME"] != envs[1]["HOME"]
+    assert "CLAUDE_CONFIG_DIR" not in envs[0]
+    assert "CLAUDE_CONFIG_DIR" not in envs[1]
+
+
+async def test_two_instances_do_not_share_conversations_memory_settings_plugins(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two Claude runs never see each other's conversations, memory, settings or plugins.
+
+    A run that picked up another workspace's memory or settings would follow
+    instructions and credentials that are not its own, so the second run's
+    recorded spawn must name only its own home.
+    """
+    secrets = ("MEMORY-WS1-SECRET", "SETTINGS-WS1-SECRET", "PLUGIN-WS1-SECRET")
+    first_home = tmp_path / "L" / "finecode" / "ws1" / "home"
+    claude_home = first_home / ".claude"
+    _ = (claude_home / "projects" / "proj").mkdir(parents=True)
+    _ = (claude_home / "projects" / "proj" / "sess-ws1.jsonl").write_text(
+        json.dumps({"type": "user", "sessionId": "sess-ws1"}) + "\n", encoding="utf-8"
+    )
+    _ = (claude_home / "memory").mkdir()
+    _ = (claude_home / "memory" / "MEMORY.md").write_text(
+        secrets[0] + "\n", encoding="utf-8"
+    )
+    _ = (claude_home / "settings.json").write_text(
+        json.dumps({"apiKey": secrets[1]}), encoding="utf-8"
+    )
+    _ = (claude_home / "plugins" / "mine").mkdir(parents=True)
+    _ = (claude_home / "plugins" / "mine" / "plugin.json").write_text(
+        json.dumps({"token": secrets[2]}), encoding="utf-8"
+    )
+    envs = []
+    argvs = []
+    for name, home in (
+        ("ws1", first_home),
+        ("ws2", tmp_path / "L" / "finecode" / "ws2" / "home"),
+    ):
+        _ = home.mkdir(parents=True, exist_ok=True)
+        install_bin = tmp_path / f"{name}-inst" / "bin"
+        _ = install_bin.mkdir(parents=True, exist_ok=True)
+        exe = install_bin / "claude"
+        _ = exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(exe, 0o755)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+        scratch_tmp = tmp_path / f"{name}-tmp"
+        _ = scratch_tmp.mkdir(exist_ok=True)
+        monkeypatch.setenv("TMPDIR", str(scratch_tmp))
+        monkeypatch.setenv(
+            "PATH", str(install_bin) + os.pathsep + os.environ.get("PATH", "")
+        )
+        fake = _FakeInstallations((install_bin,), install_bin.parent.parent)
+        project = tmp_path / name
+        _ = project.mkdir(exist_ok=True)
+        record = tmp_path / f"share-record-{name}.jsonl"
+        result = await _run(
+            _env_scenario(record),
+            service_overrides={isetupinstallations.ISetupInstallations: fake},
+            project_dir=project,
+        )
+        assert result.status is AgentRunStatus.SETTLED
+        envs.append(_recorded_env(record))
+        argvs.append(_recorded_argv(record))
+    assert envs[0]["HOME"] != envs[1]["HOME"]
+    assert "CLAUDE_CONFIG_DIR" not in envs[0]
+    assert "CLAUDE_CONFIG_DIR" not in envs[1]
+    blob = json.dumps({"env": envs[1], "argv": argvs[1]})
+    assert str(first_home) not in blob
+    assert "sess-ws1" not in blob
+    for secret in secrets:
+        assert secret not in blob
+
+
+async def test_existing_config_disallowed_tools_preserved(tmp_path: Path) -> None:
+    """Configured disallowed tools still reach the command unchanged."""
+    record = tmp_path / "record.jsonl"
+    await _run(_settled_scenario(record), handler_config={"disallowed_tools": ["Bash"]})
+    argv = _recorded_argv(record)
+    assert "--disallowed-tools" in argv
+    assert "Bash" in argv[argv.index("--disallowed-tools") + 1 :]
+
+
+class _FakeInstallations:
+    """An installations service rooted at scratch directories.
+
+    `directories=None` serves the unmanaged answer (`None`); `error` makes
+    `paths()` raise, standing in for a missing or unreadable record.
+    """
+
+    def __init__(
+        self,
+        directories: tuple[pathlib.Path, ...] | None,
+        home: pathlib.Path,
+        *,
+        error: Exception | None = None,
+    ) -> None:
+        self._directories = directories
+        self._home = home
+        self._error = error
+
+    def paths(self) -> Any:
+        if self._error is not None:
+            raise self._error
+        if self._directories is None:
+            return None
+        return isetupinstallations.InstallationPaths(
+            directories=self._directories,
+            installation_home=self._home,
+        )
+
+
+def _managed_claude_tree(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    workspace: str = "ws",
+    claude_present: bool = True,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """A managed workspace home plus one recorded directory on `PATH`.
+
+    The home sits at `<L>/finecode/<ws>/home` so the assistant-launch checks
+    accept it; the ambient `CLAUDE_CONFIG_DIR` is removed so nothing but the
+    fixed variables reaches the spawn. Returns `(home, install_bin)`.
+    """
+    home = tmp_path / "L" / "finecode" / workspace / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    install_bin = tmp_path / f"{workspace}-inst" / "bin"
+    install_bin.mkdir(parents=True, exist_ok=True)
+    if claude_present:
+        exe = install_bin / "claude"
+        _ = exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(exe, 0o755)
+    scratch_tmp = tmp_path / "tmp"
+    scratch_tmp.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("TMPDIR", str(scratch_tmp))
+    monkeypatch.setenv("GH_TOKEN", "hostile-token")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/elsewhere/agent.sock")
+    monkeypatch.setenv(
+        "PATH", str(install_bin) + os.pathsep + os.environ.get("PATH", "")
+    )
+    return home, install_bin
+
+
+def _construct_with_installations(
+    installations: Any,
+    handler_cls: Any = None,
+) -> ClaudeCodeAgentHandler:
+    """Build the handler the way dependency injection will: with `installations`."""
+    cls = handler_cls if handler_cls is not None else _FakeClaudeHandler
+    return cls(
+        ClaudeCodeAgentHandlerConfig(),
+        unittest.mock.MagicMock(),
+        unittest.mock.MagicMock(),
+        unittest.mock.MagicMock(),
+        unittest.mock.MagicMock(),
+        unittest.mock.MagicMock(),
+        installations=installations,
+    )
+
+
+async def test_managed_spawn_has_no_claude_config_dir(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A managed spawn carries the runner env plus the fixed set, nothing else.
+
+    `CLAUDE_CONFIG_DIR` is never set: the config root is the default under
+    the workspace home, so a stale override cannot redirect the run's state
+    elsewhere. Credentials that reached the runner stay visible exactly as
+    the runner saw them; keeping them out is the WM start's job.
+    """
+    home, install_bin = _managed_claude_tree(tmp_path, monkeypatch)
+    expected = dict(os.environ)
+    fake = _FakeInstallations((install_bin,), install_bin.parent.parent)
+    _ = _construct_with_installations(fake)
+
+    record = tmp_path / "record.jsonl"
+    project = tmp_path / "proj"
+    project.mkdir()
+    result = await _run(
+        _env_scenario(record),
+        service_overrides={isetupinstallations.ISetupInstallations: fake},
+        project_dir=project,
+    )
+
+    assert result.status is AgentRunStatus.SETTLED
+    recorded_env = _recorded_env(record)
+    assert recorded_env == {
+        **expected,
+        "DISABLE_AUTOUPDATER": "1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    }
+    assert "CLAUDE_CONFIG_DIR" not in recorded_env
+    assert recorded_env["HOME"] == str(home)
+
+
+async def test_claude_config_dir_in_er_env_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `CLAUDE_CONFIG_DIR` in the runner environment refuses the run.
+
+    An override would move the run's config, sessions and plugins outside
+    the workspace home; the refusal names the variable so the runner, not
+    the assistant, is fixed.
+    """
+    home, install_bin = _managed_claude_tree(tmp_path, monkeypatch)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude"))
+    fake = _FakeInstallations((install_bin,), install_bin.parent.parent)
+    _ = _construct_with_installations(fake)
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    result = await _run(
+        _env_scenario(tmp_path / "record.jsonl"),
+        service_overrides={isetupinstallations.ISetupInstallations: fake},
+        project_dir=project,
+    )
+
+    assert result.status is AgentRunStatus.FAILED
+    assert "CLAUDE_CONFIG_DIR" in (result.error or "")
+
+
+async def test_claude_not_in_record_fails_naming_claude(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No `claude` in any recorded directory fails the run naming the assistant."""
+    _home, install_bin = _managed_claude_tree(
+        tmp_path, monkeypatch, claude_present=False
+    )
+    fake = _FakeInstallations((install_bin,), install_bin.parent.parent)
+    _ = _construct_with_installations(fake)
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    result = await _run(
+        _env_scenario(tmp_path / "record.jsonl"),
+        service_overrides={isetupinstallations.ISetupInstallations: fake},
+        project_dir=project,
+    )
+
+    assert result.status is AgentRunStatus.FAILED
+    assert "claude" in (result.error or "")
+
+
+async def test_unmanaged_spawn_unchanged(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a record the spawn inherits the process environment untouched."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    record = tmp_path / "record.jsonl"
+    result = await _run(_env_scenario(record), project_dir=tmp_path)
+
+    assert result.status is AgentRunStatus.SETTLED
+    env = _recorded_env(record)
+    assert "CLAUDE_CONFIG_DIR" not in env
+    assert env["HOME"] == os.environ["HOME"]

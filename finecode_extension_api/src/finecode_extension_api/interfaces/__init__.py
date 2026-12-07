@@ -28,6 +28,9 @@ from finecode_extension_api.interfaces.iprojectinfoprovider import (
 from finecode_extension_api.interfaces.irepositorycredentialsprovider import (
     IRepositoryCredentialsProvider,
 )
+from finecode_extension_api.interfaces.isetupinstallations import (
+    ISetupInstallations,
+)
 from finecode_extension_api.interfaces.isrcartifactfileclassifier import (
     ISrcArtifactFileClassifier,
 )
@@ -61,6 +64,7 @@ __all__ = [
     "IProjectActionRunner",
     "IProjectInfoProvider",
     "IRepositoryCredentialsProvider",
+    "ISetupInstallations",
     "ISrcArtifactFileClassifier",
     "IUserMessenger",
     "IUserPrompt",

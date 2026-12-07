@@ -2398,3 +2398,81 @@ async def test_check_with_one_retry_propagates_a_restart_failure_without_a_secon
         await check_file_with_one_retry(check, ensure_started)
 
     assert calls == ["check", "restart"]
+
+
+async def test_a_request_queued_behind_a_killed_server_reports_why_it_failed(
+    tmp_path: Path,
+) -> None:
+    """A request that reaches a dead session must fail with the recorded cause.
+
+    A capped service queues requests on the slot. When the watchdog kills the
+    server while one request is in flight, the queued ones then reach a session
+    that is gone. They must say the server was hang-killed — not fail with a
+    bare "LspService not started", which hides the kill that caused it.
+    """
+    file_path = tmp_path / "subject.toml"
+    async with _running_service(file_path, "a = 1\n", max_concurrent_requests=1) as (
+        service,
+        session,
+        _,
+    ):
+        session.release_request = asyncio.Event()
+        in_flight = asyncio.create_task(
+            service.format_file(file_path, "a = 1\n", timeout=5)
+        )
+        await asyncio.sleep(0.05)
+        queued = asyncio.create_task(
+            service.format_file(file_path, "a = 1\n", timeout=5)
+        )
+        await asyncio.sleep(0.05)
+
+        service._hang_detected = True
+        assert session.exit_callback is not None
+        await session.exit_callback()
+        session.release_request.set()
+
+        await in_flight
+        with pytest.raises(LspDiagnosticsUnavailable) as exc_info:
+            await asyncio.wait_for(queued, timeout=5)
+        assert exc_info.value.cause is LspDiagnosticsUnavailableCause.PROBE_FAILED
+
+
+async def test_a_request_after_the_server_exited_reports_why_it_failed(
+    tmp_path: Path,
+) -> None:
+    file_path = tmp_path / "subject.toml"
+    async with _running_service(file_path, "a = 1\n") as (service, session, _):
+        assert session.exit_callback is not None
+        await session.exit_callback()
+
+        with pytest.raises(LspDiagnosticsUnavailable) as exc_info:
+            await service.format_file(file_path, "a = 1\n", timeout=5)
+        assert exc_info.value.cause is LspDiagnosticsUnavailableCause.SERVER_EXITED
+
+
+async def test_a_request_with_the_breaker_open_reports_the_breaker(
+    tmp_path: Path,
+) -> None:
+    file_path = tmp_path / "subject.toml"
+    async with _running_service(file_path, "a = 1\n") as (service, session, _):
+        for _ in range(3):
+            service._record_server_restart(LspDiagnosticsUnavailableCause.PROBE_FAILED)
+        assert session.exit_callback is not None
+        await session.exit_callback()
+
+        with pytest.raises(LspDiagnosticsUnavailable) as exc_info:
+            await service.format_file(file_path, "a = 1\n", timeout=5)
+        assert exc_info.value.cause is LspDiagnosticsUnavailableCause.BREAKER_OPEN
+
+
+async def test_a_service_that_was_never_started_still_says_so(tmp_path: Path) -> None:
+    service = LspService(
+        lsp_client=_FakeLspClient(_FakeLspSession()),
+        file_editor=_FakeFileEditor(tmp_path / "x.toml", ""),  # type: ignore[arg-type]
+        logger=_NullLogger(),  # type: ignore[arg-type]
+        cmd=["fake-lsp-server"],
+        language_id="toml",
+        work_slots=None,
+    )
+    with pytest.raises(RuntimeError, match="LspService not started"):
+        await service.format_file(tmp_path / "x.toml", "", timeout=5)

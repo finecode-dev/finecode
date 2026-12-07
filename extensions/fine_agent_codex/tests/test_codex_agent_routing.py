@@ -36,7 +36,7 @@ _RECORD_NAME = "driver-codex.json"
 
 
 class _FakeCodexHandler(CodexAgentHandler):
-    def _executable(self) -> list[str]:
+    def _executable(self, executable: pathlib.Path | None = None) -> list[str]:
         project_dir = self.project_info_provider.get_current_project_dir_path()
         return [
             sys.executable,
@@ -66,7 +66,12 @@ class HarnessDispatchCall:
 
 
 class _HarnessIterator:
-    def __init__(self, runner: _HarnessActionRunner, target: HarnessTarget, payload: RunAgentTaskRunPayload) -> None:
+    def __init__(
+        self,
+        runner: _HarnessActionRunner,
+        target: HarnessTarget,
+        payload: RunAgentTaskRunPayload,
+    ) -> None:
         self._runner_target = target
         self._payload = payload
         self._deltas: list[AgentOutputDelta] = []

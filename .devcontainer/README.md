@@ -33,6 +33,15 @@ WAL events are recorded on disk regardless of whether the stack is running, so y
 bring it up later and ingest the history retroactively. See
 [ADR-0052](../finecode_internal_docs/adr/0052-observability-stack-opt-in-via-compose-profile.md).
 
+## Multiple workspaces
+
+The container can hold several workspaces (one per agent) as siblings under
+the layout root; each runs its own WM from its own source. When more than one
+exists, open each workspace folder with the interpreter the
+`finecode.devWorkspacePythonPaths` map assigns it (see [Developing
+FineCode](../docs/guides/developing-finecode.md#multiple-workspaces)), so every
+folder reaches its own server.
+
 ## Persistent WM server
 
 `FINECODE_WM_AUTOSTART=1` is set in `.env.example`, so `postStartCommand` runs
@@ -52,6 +61,34 @@ What comes with a keep-alive server — resident extension runners, a fixed log 
 and why a server started lazily after a crash is not one — is described under
 [`start-wm-server`](../docs/cli.md#start-wm-server). Re-run
 `sh .devcontainer/start-wm-server.sh` to get the persistent one back.
+
+The server and its extension runners run with the defined workspace
+environment (see [Developing
+FineCode](../docs/guides/developing-finecode.md#defined-workspace-environment)),
+not with the environment `postStartCommand` gives the script: the serving WM
+re-executes itself with exactly the builder's mapping, whatever client
+started it. Anything a terminal's rc files add beyond the mapping is
+missing from tools by design. A running server keeps the environment it
+started with: a changed workspace configuration reaches it only after a
+container restart, or after `python -m finecode stop-wm --shared-server`
+and re-running the script (extension runners pick up a changed
+configuration when they restart).
+
+Assistant executables live in recorded installation directories outside
+every home: `/opt/finecode-installations/home` (created by
+`setup-installations.sh`, owned by the container user) and nvm's
+`current/bin`. `postCreateCommand` runs `setup-installations.sh` after
+`setup-node.sh` and before the first WM start: it links the `fd`/`rg`
+helpers (Debian `fd-find`/`ripgrep`, installed only when missing) into the
+installation `.local/bin`, keeps Pi's already-downloaded copies in
+`<ws>/home/.pi/agent/bin` as assistant state that FineCode never writes,
+and records both directories, the installation home and (when set)
+`FINECODE_OTLP_ENDPOINT` in `finecode-workspace-user.toml` via
+`scripts/record_installations.py`. The record is append-only: an equal
+record is a no-op, a conflicting one refuses naming both sides, and the
+way to replace it is to delete the `[installations]` table and run setup
+again. `remoteEnv.PATH` starts with the installation `.local/bin`, so a
+new terminal resolves `claude` there and `pi` from nvm's `current/bin`.
 
 ## Profiling the WM with py-spy
 

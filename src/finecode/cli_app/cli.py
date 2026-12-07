@@ -12,7 +12,7 @@ from loguru import logger
 
 from finecode import logger_utils, user_messages
 from finecode.wm_server.errors import WmError
-from finecode_common import env_layout
+from finecode_common import env_layout, workspace_environment
 
 if typing.TYPE_CHECKING:
     from finecode.cli_app import utils
@@ -34,6 +34,27 @@ def detect_dev_env() -> str:
     if os.environ.get("CI"):
         return "ci"
     return "cli"
+
+
+def _refuse_other_workspace(directory: pathlib.Path) -> None:
+    """Refuse serving a directory of another workspace before logging or WM start."""
+    try:
+        env_layout.refuse_other_workspace(directory, pathlib.Path(sys.prefix))
+    except env_layout.DeclarationRefused as exc:
+        if exc.case == "other-workspace":
+            click.echo(f"FineCode: {exc.case}: {exc.message}", err=True)
+            raise SystemExit(1) from None
+        raise
+
+
+def _report_workspace_environment_refusal(
+    exc: workspace_environment.WorkspaceEnvironmentRefused,
+) -> None:
+    """Report a broken workspace the same way from every CLI entry point."""
+    click.echo(
+        f"FineCode: workspace-environment: {exc.variable}: {exc.reason}",
+        err=True,
+    )
 
 
 # TODO: unify possibilities of CLI options and env vars
@@ -483,6 +504,8 @@ def run(ctx) -> None:
     # Auto-enable verbose logging in CI, unless the user already requested it.
     verbose = verbose or dev_env == "ci"
 
+    _refuse_other_workspace(workdir_path)
+
     from finecode.wm_server.config import read_configs
 
     wm_telemetry = read_configs.read_wm_telemetry_config(workdir_path)
@@ -495,7 +518,13 @@ def run(ctx) -> None:
     )
 
     if wal_enabled is None:
-        wal_enabled = _parse_env_bool("FINECODE_WAL_ENABLED", False)
+        # In a managed workspace the WM enables WAL from its defined
+        # environment; the client's own variable must not leak into the
+        # spawn. An explicit --wal flag still applies (handled above).
+        if env_layout.workspace_of_interpreter(pathlib.Path(sys.prefix)) is not None:
+            wal_enabled = False
+        else:
+            wal_enabled = _parse_env_bool("FINECODE_WAL_ENABLED", False)
 
     if shared_server and wal_enabled:
         click.echo(
@@ -602,6 +631,9 @@ def run(ctx) -> None:
         )
     except run_cmd.RunFailed as exception:
         click.echo(exception.args[0], err=True)
+        exit_code = 1
+    except workspace_environment.WorkspaceEnvironmentRefused as exception:
+        _report_workspace_environment_refusal(exception)
         exit_code = 1
     except WmError as exception:
         click.echo(str(exception), err=True)
@@ -776,6 +808,7 @@ def prepare_envs(
     from finecode.wm_server.config import read_configs
 
     _cwd = pathlib.Path(os.getcwd())
+    _refuse_other_workspace(_cwd)
     wm_telemetry = read_configs.read_wm_telemetry_config(_cwd)
     logger_utils.init_logger(
         log_name="cli",
@@ -816,6 +849,9 @@ def prepare_envs(
     except prepare_envs_cmd.PrepareEnvsFailed as exception:
         click.echo(exception.message, err=True)
         sys.exit(1)
+    except workspace_environment.WorkspaceEnvironmentRefused as exception:
+        _report_workspace_environment_refusal(exception)
+        sys.exit(1)
     except Exception as exception:
         logger.exception(exception)
         click.echo("Unexpected error, see logs in file for more details", err=True)
@@ -850,6 +886,7 @@ def bootstrap(recreate: bool, log_level: str) -> None:
     from finecode.wm_server.config import read_configs
 
     _cwd = pathlib.Path(os.getcwd())
+    _refuse_other_workspace(_cwd)
     wm_telemetry = read_configs.read_wm_telemetry_config(_cwd)
     logger_utils.init_logger(
         log_name="cli",
@@ -870,6 +907,9 @@ def bootstrap(recreate: bool, log_level: str) -> None:
         )
     except bootstrap_cmd.BootstrapFailed as exception:
         click.echo(exception.message, err=True)
+        sys.exit(1)
+    except workspace_environment.WorkspaceEnvironmentRefused as exception:
+        _report_workspace_environment_refusal(exception)
         sys.exit(1)
     except Exception as exception:
         logger.exception(exception)
@@ -923,6 +963,7 @@ def dump_config(
         except Exception as e:
             logger.info(e)
 
+    _refuse_other_workspace(pathlib.Path(os.getcwd()))
     if project is None:
         click.echo("--project parameter is required", err=True)
         return
@@ -954,6 +995,9 @@ def dump_config(
     except dump_config_cmd.DumpFailed as exception:
         click.echo(exception.message, err=True)
         sys.exit(1)
+    except workspace_environment.WorkspaceEnvironmentRefused as exception:
+        _report_workspace_environment_refusal(exception)
+        sys.exit(1)
 
 
 _LOG_LEVEL_OPTION = click.option(
@@ -972,6 +1016,7 @@ def _run_recovery(coro_factory, log_level: str) -> None:
     from finecode.cli_app.commands import recover_cmd
 
     _cwd = pathlib.Path(os.getcwd())
+    _refuse_other_workspace(_cwd)
     logger_utils.init_logger(
         log_name="cli", log_level=log_level, stdout=True, workspace_path=_cwd
     )
@@ -980,6 +1025,9 @@ def _run_recovery(coro_factory, log_level: str) -> None:
         asyncio.run(coro_factory(_cwd))
     except recover_cmd.RecoveryFailed as exception:
         click.echo(exception.message, err=True)
+        sys.exit(1)
+    except workspace_environment.WorkspaceEnvironmentRefused as exception:
+        _report_workspace_environment_refusal(exception)
         sys.exit(1)
     except WmError as exception:
         click.echo(str(exception), err=True)
@@ -1153,6 +1201,7 @@ def version(log_level: str, shared_server: bool):
     from finecode.cli_app.commands import version_cmd
 
     _cwd = pathlib.Path(os.getcwd())
+    _refuse_other_workspace(_cwd)
     logger_utils.init_logger(
         log_name="cli", log_level=log_level, stdout=True, workspace_path=_cwd
     )
@@ -1168,6 +1217,9 @@ def version(log_level: str, shared_server: bool):
         )
     except version_cmd.VersionCheckFailed as exception:
         click.echo(exception.message, err=True)
+        sys.exit(1)
+    except workspace_environment.WorkspaceEnvironmentRefused as exception:
+        _report_workspace_environment_refusal(exception)
         sys.exit(1)
 
     click.echo(reported_version)
@@ -1197,6 +1249,7 @@ def resource_usage(
     from finecode.cli_app import resource_usage as resource_usage_lib
     from finecode.cli_app.commands import resource_usage_cmd
 
+    _refuse_other_workspace(pathlib.Path(os.getcwd()))
     if not shared_server:
         click.echo("'resource-usage' needs --shared-server", err=True)
         sys.exit(1)
@@ -1225,6 +1278,9 @@ def resource_usage(
         )
     except resource_usage_cmd.ResourceUsageFailed as exception:
         click.echo(exception.message, err=True)
+        sys.exit(1)
+    except workspace_environment.WorkspaceEnvironmentRefused as exception:
+        _report_workspace_environment_refusal(exception)
         sys.exit(1)
     except WmError as exception:
         click.echo(str(exception), err=True)

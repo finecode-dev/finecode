@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import typing
 from pathlib import Path
 
@@ -25,11 +26,12 @@ from finecode.lsp_server.endpoints import inlay_hints as inlay_hints_endpoints
 from finecode.lsp_server.endpoints import navigation as navigation_endpoints
 from finecode.lsp_server.endpoints import semantic_tokens as semantic_tokens_endpoints
 from finecode.lsp_server.endpoints import type_hierarchy as type_hierarchy_endpoints
-from finecode.wm_client import ApiClient, ReconnectPolicy
+from finecode.wm_client import ApiClient, ApiServerError, ReconnectPolicy
 from finecode.wm_server import wm_lifecycle
 from finecode.wm_server.runner.apply_workspace_edit_bridge import (
     ResourceOperationKind,
 )
+from finecode_common import env_layout, workspace_environment
 
 _lsp_converter = lsp_converters.get_converter()
 
@@ -473,9 +475,54 @@ async def _on_initialized(server: LspServer, _params: dict | None) -> None:
 
     workdir = Path.cwd()
     if server._workspace_folders:
-        workdir = Path(server._workspace_folders[0]["uri"].replace("file://", ""))
+        # Serve the first folder this workspace is allowed to serve: a
+        # folder of another workspace of the same layout never starts this
+        # process's WM. With no initialize folders the working directory is
+        # served unchecked, as before.
+        refused: list[env_layout.DeclarationRefused] = []
+        served: Path | None = None
+        for folder in server._workspace_folders:
+            candidate = Path(folder["uri"].replace("file://", ""))
+            try:
+                env_layout.refuse_other_workspace(candidate, Path(sys.prefix))
+            except env_layout.DeclarationRefused as exc:
+                refused.append(exc)
+                continue
+            served = candidate
+            break
+        if served is None:
+            for exc in refused:
+                server.show_message(
+                    f"FineCode: {exc.case}: {exc.message}",
+                    types.MessageType.Error.value,
+                )
+            logger.warning("All workspace folders refused; starting no WM server")
+            return
+        workdir = served
 
-    wm_lifecycle.ensure_running(workdir, log_level=global_state.wm_log_level)
+    # The log file starts here, after classification: an all-refused startup
+    # above returns before any log file or WM exists. Until now output goes
+    # to stderr only.
+    from finecode import logger_utils
+    from finecode.wm_server.config import read_configs
+
+    wm_telemetry = read_configs.read_wm_telemetry_config(workdir)
+    global_state.lsp_log_file_path = logger_utils.init_logger(
+        log_name="lsp_server",
+        log_level=global_state.wm_log_level,
+        workspace_path=workdir,
+        otlp_endpoint=wm_telemetry.otlp_endpoint,
+    )
+
+    try:
+        wm_lifecycle.ensure_running(workdir, log_level=global_state.wm_log_level)
+    except workspace_environment.WorkspaceEnvironmentRefused as exc:
+        server.show_message(
+            f"FineCode: workspace-environment: {exc.variable}: {exc.reason}",
+            types.MessageType.Error.value,
+        )
+        logger.warning(f"Workspace environment refused: {exc.variable}: {exc.reason}")
+        return
     try:
         port = await wm_lifecycle.wait_until_ready()
     except TimeoutError as exc:
@@ -676,6 +723,23 @@ def _on_session_lost(server: LspServer, recoverable: bool) -> None:
     )
 
 
+async def _add_workspace_dir(server: LspServer, dir_path: Path) -> bool:
+    """Add one folder, showing an `other-workspace` refusal instead of raising.
+
+    Returns whether the folder is served. Only the named refusal is handled
+    per-folder; any other exception propagates on today's failure path.
+    """
+    assert global_state.wm_client is not None
+    try:
+        await global_state.wm_client.add_dir(dir_path, start_runners=False)
+    except ApiServerError as exc:
+        if "other-workspace" not in str(exc):
+            raise
+        server.show_message(f"FineCode: {exc}", types.MessageType.Error.value)
+        return False
+    return True
+
+
 async def _attach_session(server: LspServer, *, first_connect: bool) -> None:
     """Establish everything the WM holds on this client's behalf.
 
@@ -689,12 +753,15 @@ async def _attach_session(server: LspServer, *, first_connect: bool) -> None:
         return
 
     global_state.server_initialized.clear()
+    served: list[bool] = []
+
+    async def _add_one(folder: dict) -> None:
+        if await _add_workspace_dir(server, Path(folder["uri"].replace("file://", ""))):
+            served.append(True)
+
     async with asyncio.TaskGroup() as tg:
         for folder in server._workspace_folders:
-            dir_path = Path(folder["uri"].replace("file://", ""))
-            tg.create_task(
-                global_state.wm_client.add_dir(dir_path, start_runners=False)
-            )
+            tg.create_task(_add_one(folder))
 
     if not first_connect:
         # The editor will not re-send these, and without them the WM answers
@@ -711,7 +778,8 @@ async def _attach_session(server: LspServer, *, first_connect: bool) -> None:
             f"Any action that was running was lost."
         )
 
-    global_state.server_initialized.set()
+    if served or not server._workspace_folders:
+        global_state.server_initialized.set()
 
 
 async def _on_shutdown(_server: LspServer, _params: dict | None) -> None:
@@ -741,9 +809,7 @@ async def _workspace_did_change_workspace_folders(
             Path(ws_folder.uri.removeprefix("file://"))
         )
     for ws_folder in typed.event.added:
-        await global_state.wm_client.add_dir(
-            Path(ws_folder.uri.removeprefix("file://")), start_runners=False
-        )
+        await _add_workspace_dir(_server, Path(ws_folder.uri.removeprefix("file://")))
 
 
 async def _lsp_server_shutdown(_server: LspServer, _params: dict | None) -> dict:

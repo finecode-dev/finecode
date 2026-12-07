@@ -14,11 +14,11 @@ from finecode_extension_runner import partial_result_sender
 from finecode_extension_runner._services import run_action as run_action_service
 from finecode_extension_runner.testing import handler_test_session
 
+from fine_agent.history_types import AgentBackend
 from fine_agent.route_agent_task_handler import (
     RouteAgentTaskHandler,
     RouteAgentTaskHandlerConfig,
 )
-from fine_agent.history_types import AgentBackend
 from fine_agent.run_agent_task_action import (
     AgentOutputDelta,
     AgentRunStatus,
@@ -38,7 +38,9 @@ async def _sending_handler(
     await asyncio.sleep(0.5)
     await stream.append("second\n")
     await stream.flush()
-    return RunAgentTaskRunResult(status=AgentRunStatus.SETTLED, output="first\nsecond\n")
+    return RunAgentTaskRunResult(
+        status=AgentRunStatus.SETTLED, output="first\nsecond\n"
+    )
 
 
 class _FailOnceCollector:
@@ -95,7 +97,9 @@ async def test_direct_timer_flush_failure_fails_run_but_keeps_tail(
 
 
 class _FakeIterator:
-    def __init__(self, deltas: list[AgentOutputDelta], final: RunAgentTaskRunResult) -> None:
+    def __init__(
+        self, deltas: list[AgentOutputDelta], final: RunAgentTaskRunResult
+    ) -> None:
         self._deltas = deltas
         self._final = final
         self._index = 0
@@ -122,7 +126,9 @@ class _FakeIterator:
 
 
 class _FakeRunner:
-    def __init__(self, deltas: list[AgentOutputDelta], final: RunAgentTaskRunResult) -> None:
+    def __init__(
+        self, deltas: list[AgentOutputDelta], final: RunAgentTaskRunResult
+    ) -> None:
         self._deltas = deltas
         self._final = final
 

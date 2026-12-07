@@ -185,6 +185,9 @@ file, discovery file or environment action happens — exiting 1 with
 | `in-source-environments` | A `<project>/.venvs` directory exists in a managed workspace; names the project and the path |
 | `in-source-interpreter` | The running interpreter sits inside a managed source root |
 | `python-too-old` | A declaration is present and Python is older than 3.11 |
+| `other-workspace` | The served directory belongs to another workspace of the same layout, or contains one's source root; names both workspaces |
+| `removal-in-progress` | A removal marker names this workspace (or is unreadable); the WM start refuses fail-closed, naming the workspace and removal |
+| `workspace-environment` | A managed workspace setting names its variable and reason (`<VAR>: <reason>`); the WM, clients and ERs refuse before starting with the inherited environment |
 | `environment-missing` | The launcher found no interpreter at the managed address |
 
 In particular, a host process that sees the checkout at any path other than
@@ -192,6 +195,89 @@ the recorded one refuses with `seen-at-other-path` before doing anything:
 opening the managed checkout through a different bind is an error, not a
 second layout. Mounting the layout root at the container path on the host is
 not promised to work — develop inside the container.
+
+A WM started before the same-workspace enforcement landed does not enforce it
+until it is restarted: after upgrading, run `stop-wm` (from inside the target
+workspace, or with `--workdir`) and let the next command start a fresh server.
+A restarted WM refuses directories of another workspace as above.
+
+#### Multiple workspaces
+
+A layout holds one workspace per agent: `<L>/finecode/<ws>/` siblings, each
+with its own source, environments, assistant home and WM. A FineCode process
+serves exactly one workspace — run it from inside that workspace's source or
+pass `--workdir`; a directory of another workspace (or above the workspaces)
+refuses with `other-workspace`, and a WM start refuses with
+`removal-in-progress` while a removal marker exists.
+
+Creating, syncing and removing workspaces is private owner tooling that runs
+from the owning workspace, never from the one being removed; removal refuses
+while uncarried work or workspace processes exist and deletes `home` and
+`cache` with the workspace. The lifecycle tooling's README under `.agents`
+lists the exact invocations. Publish or sideload the VS Code extension build
+that maps each folder to its interpreter before running the new client setup
+in a container window.
+
+#### Defined workspace environment
+
+In a managed workspace the WM and everything it starts run with a defined
+workspace environment built from the wrapper and the workspace's user-layer
+configuration, whichever client started the WM ([ADR-0218](../../finecode_internal_docs/adr/0218-in-a-managed-workspace-the-wm-and-its-runners-run-with-a-defined-workspace-environment.md)).
+The serving WM re-executes itself with exactly this mapping before any file
+is created; a build failure stops the start with
+`FineCode: workspace-environment: <VAR>: <reason>` and no process ever
+runs with the inherited environment. Unmanaged workspaces are unchanged.
+
+The mapping holds exactly these keys, in this `PATH` order:
+
+| Key | Value |
+| --- | --- |
+| `HOME` | `<wrapper>/home` |
+| `PATH` | recorded installation directories (record order), then `<envs>/.venvs/dev_workspace/bin`, then `/usr/local/sbin`, `/usr/local/bin`, `/usr/sbin`, `/usr/bin`, `/sbin`, `/bin` (first occurrence kept) |
+| `TMPDIR` | the workspace temporary directory (below) |
+| `UV_CACHE_DIR` | `<L>/.shared/uv-cache` |
+| `UV_PYTHON_INSTALL_DIR` | `<L>/.shared/uv-python` |
+| `GIT_TERMINAL_PROMPT` | `0` |
+| `GIT_SSH_COMMAND` | `ssh -o BatchMode=yes` |
+| `LANG` | `C.UTF-8` unless configured |
+| configured names | every valid `[environment]` entry (below) |
+
+Nothing else comes from the starting client: shell variables, forwarded
+credentials and extra `PATH` entries are absent by construction. The
+`[environment]` table of `finecode-workspace-user.toml` holds only
+configurable names — `LANG`, `LC_<A-Z>+`, `TZ`, the upper- and lowercase
+proxy names, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`,
+`CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO`,
+`FINECODE_OTLP_ENDPOINT`, `FINECODE_WAL_ENABLED`,
+`FINECODE_MAX_CONCURRENT_PROCESSES`, `FINECODE_ER_LOG_LEVEL`,
+`FINECODE_ER_ENV_*_LOG_LEVEL` and every `FINECODE_*_LOG_GROUP_*` name —
+with per-key value validation; anything else is refused naming the key.
+The `[installations]` table is written by setup
+(`scripts/record_installations.py`), never by hand.
+See [configuration](configuration.md).
+
+`TMPDIR` is a per-workspace directory under `/tmp`
+([ADR-0222](../../finecode_internal_docs/adr/0222-a-managed-workspaces-temporary-directory-lies-outside-the-managed-layout.md)):
+`fc-` followed by the first 16 hex digits of SHA-256 over the UTF-8 bytes
+of the wrapper's real path, distinct per wrapper, created owner-only
+(`0o700`) when missing, refused when the path would exceed 40 bytes, lie
+under `<L>`, or be a symlink, a non-directory, foreign-owned or
+group/other-accessible. A project created in `TMPDIR` is served as
+unmanaged; `<ws>/home`, `<ws>/cache/...` and `<ws>/envs` refuse
+`layout-without-flag` at every entry instead of being served as projects.
+
+Accepted costs: no variable from the user's shell or the starting client
+reaches tools (D8.cost); user-level tool configuration and per-workspace
+cold caches (D9.cost-config); assistant-home dotfiles reaching handler
+tools and vice versa (D9.cost-shared); client-only `FINECODE_*` settings
+not applying until configured (D9.cost-settings); the debug-mode and
+same-runner variables an assistant may additionally carry (D5.cost-allowlist);
+the temporary directory surviving workspace removal and tools failing until
+the next start re-creates it after a deletion (D12.cost-removal,
+D12.cost-cleaner). Assistant installations live outside every home and
+outside `<L>` ([ADR-0220](../../finecode_internal_docs/adr/0220-assistant-installations-live-outside-every-workspace-home.md));
+assistants inherit the runner environment plus only their fixed variables
+([ADR-0221](../../finecode_internal_docs/adr/0221-assistants-inherit-the-runner-environment-and-there-is-no-launch-environment-interface.md)).
 
 #### Installs prove hardlink reuse
 

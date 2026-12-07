@@ -154,6 +154,72 @@ def _probe_start(
     )
 
 
+_WRAPPER_PROBE = (
+    "import json, sys\n"
+    "from finecode_extension_runner import cli, global_state\n"
+    "import finecode_extension_runner.start as rs\n"
+    "import finecode_extension_runner.logs as logs\n"
+    "import finecode_extension_runner.er_wal as er_wal\n"
+    "calls = {}\n"
+    "logs.setup_logging = lambda log_level, log_file_path: calls.update(log_level=log_level, log_file=str(log_file_path)) or 'dummy.log'\n"
+    "er_wal.ErWalWriter = lambda *a, **k: calls.update(wal=True) or 'WAL_SENTINEL'\n"
+    "rs.start_runner_sync = lambda wal_writer=None: calls.update(sync_wal=wal_writer)\n"
+    "cli.main()\n"
+    "print(json.dumps({'wrapper': str(global_state.workspace_wrapper)}))\n"
+)
+
+
+def _probe_wrapper(
+    argv: list[str], cwd: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-c", _WRAPPER_PROBE, *argv],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=str(cwd) if cwd is not None else None,
+        check=False,
+    )
+
+
+def test_start_accepts_workspace_wrapper_absent_and_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The optional wrapper flag parses when given and defaults to none."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    venv = str(tmp_path / "venv")
+    absent = _probe_wrapper(
+        ["start", "--project-path", str(project), "--env-name", "e", "--venv-dir", venv]
+    )
+    assert absent.returncode == 0, absent.stderr
+    assert json.loads(absent.stdout)["wrapper"] == "None"
+    wrapper = tmp_path / "L" / "finecode" / "ws"
+    (wrapper / "home").mkdir(parents=True)
+    _ = (wrapper / "finecode-layout.toml").write_text(
+        "format_version = 1\n"
+        'source_root = "source"\n'
+        'envs_root = "envs"\n'
+        f'mounted_at = "{wrapper.resolve().as_posix()}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(wrapper / "home"))
+    present = _probe_wrapper(
+        [
+            "start",
+            "--project-path",
+            str(project),
+            "--env-name",
+            "e",
+            "--venv-dir",
+            venv,
+            f"--workspace-wrapper={wrapper}",
+        ]
+    )
+    assert present.returncode == 0, present.stderr
+    assert json.loads(present.stdout)["wrapper"] == str(wrapper)
+
+
 def test_start_option_forms_and_defaults(tmp_path: Path) -> None:
     """Equals and space-separated options reach startup; unset flags keep their defaults."""
     project = tmp_path / "proj"

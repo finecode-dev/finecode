@@ -10,9 +10,13 @@ Forms:
   fc-env run <project-rel> <env> [args...]  exec <address>/bin/python
   fc-env env-path <project-rel> <env>        print <address> if the env exists
   fc-env address <project-rel> <env>          print <address> either way
+  fc-env layout <layout-root|wrapper|source|envs>
+      print the managed layout field for the current directory
 
 Errors go to stderr as ``fc-env: <case>: <message>``. Exit 2 on refusal
 or a missing env; ``env-path`` exits 1 silently when unmanaged and missing.
+``layout`` exits 3 naming ``unmanaged`` when there is no declaration and
+exits 1 with the refusal case on a broken declaration.
 """
 
 from __future__ import annotations
@@ -113,10 +117,50 @@ def _cmd_env_path(resolver: object, argv: list, require_exists: bool) -> int:
     )
 
 
+def _cmd_layout(resolver: object, argv: list) -> int:
+    if len(argv) != 1 or argv[0] not in (
+        "layout-root",
+        "wrapper",
+        "source",
+        "envs",
+    ):
+        sys.stderr.write(
+            "fc-env: usage: fc-env layout <layout-root|wrapper|source|envs>\n"
+        )
+        return 2
+    try:
+        layout = resolver.find_layout(Path.cwd())  # type: ignore[attr-defined]
+    except resolver.DeclarationRefused as exc:  # type: ignore[attr-defined]
+        sys.stderr.write(
+            "fc-env: " + exc.case + ": " + exc.message + "\n"  # type: ignore[attr-defined]
+        )
+        return 1
+    if layout is None:
+        sys.stderr.write(
+            "fc-env: unmanaged: no managed declaration from "
+            + str(Path.cwd())
+            + "\n"
+        )
+        return 3
+    wrapper = Path(layout.layout_file).parent
+    if wrapper.parent.name == "finecode":
+        layout_root = wrapper.parent.parent
+    else:
+        layout_root = wrapper.parent
+    fields = {
+        "layout-root": layout_root,
+        "wrapper": wrapper,
+        "source": Path(layout.source_root),
+        "envs": Path(layout.envs_root),
+    }
+    sys.stdout.write(str(fields[argv[0]]) + "\n")
+    return 0
+
+
 def main(argv: list) -> int:
     if len(argv) < 2:
         sys.stderr.write(
-            "fc-env: usage: fc-env {run|env-path|address} <project-rel> <env> [args...]\n"
+            "fc-env: usage: fc-env {run|env-path|address|layout} <args...>\n"
         )
         return 2
     resolver = _load_resolver()
@@ -127,6 +171,8 @@ def main(argv: list) -> int:
         return _cmd_env_path(resolver, rest, require_exists=True)
     if command == "address":
         return _cmd_env_path(resolver, rest, require_exists=False)
+    if command == "layout":
+        return _cmd_layout(resolver, rest)
     sys.stderr.write("fc-env: unknown command '" + command + "'\n")
     return 2
 

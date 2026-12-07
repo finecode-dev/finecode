@@ -42,7 +42,8 @@ _CLAUDE_SESSION_ID = "22222222-2222-4222-8222-222222222222"
 
 
 class _FakeClaudeHandler(ClaudeCodeAgentHandler):
-    def _executable(self) -> list[str]:
+    def _executable(self, executable: pathlib.Path | None = None) -> list[str]:
+        _ = executable  # the record pins the resolved path; the fake stands in
         project_dir = self.project_info_provider.get_current_project_dir_path()
         scenario = {
             "record_path": str(project_dir / _RECORD_NAME),
@@ -95,7 +96,12 @@ class HarnessDispatchCall:
 
 
 class _HarnessIterator:
-    def __init__(self, runner: _HarnessActionRunner, target: HarnessTarget, payload: RunAgentTaskRunPayload) -> None:
+    def __init__(
+        self,
+        runner: _HarnessActionRunner,
+        target: HarnessTarget,
+        payload: RunAgentTaskRunPayload,
+    ) -> None:
         self._runner_target = target
         self._payload = payload
         self._deltas: list[AgentOutputDelta] = []
@@ -484,7 +490,8 @@ def _question_wire_scenario(record_path: str) -> dict[str, object]:
 class _QuestionFakeClaudeHandler(ClaudeCodeAgentHandler):
     """The real handler with a question-mode fake CLI swapped in."""
 
-    def _executable(self) -> list[str]:
+    def _executable(self, executable: pathlib.Path | None = None) -> list[str]:
+        _ = executable  # the record pins the resolved path; the fake stands in
         project_dir = self.project_info_provider.get_current_project_dir_path()
         return [
             sys.executable,

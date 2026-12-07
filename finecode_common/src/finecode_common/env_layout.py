@@ -14,6 +14,7 @@ Without either file nothing changes (unmanaged).
 
 from __future__ import annotations
 
+import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,9 +28,15 @@ __all__ = [
     "ManagedFlagDoc",
     "ManagedLayout",
     "RefusalCase",
+    "RemovalMarkerDoc",
+    "WorkspaceRef",
     "env_address",
     "find_layout",
+    "list_workspaces",
     "refuse_in_source_interpreter",
+    "refuse_other_workspace",
+    "refuse_wm_start_if_removing",
+    "workspace_of_interpreter",
 ]
 
 RefusalCase = Literal[
@@ -43,6 +50,9 @@ RefusalCase = Literal[
     "in-source-environments",
     "in-source-interpreter",
     "python-too-old",
+    "other-workspace",
+    "removal-in-progress",
+    "workspace-environment",
 ]
 
 # Kept for import compatibility with the plan's declared records; adoption
@@ -68,6 +78,39 @@ class ManagedLayout:
     layout_file: Path
     envs_root: Path
     mounted_at: Path
+
+
+@dataclass(frozen=True)
+class WorkspaceRef:
+    """Workspace identity derived from an interpreter or a layout root.
+
+    ``wrapper`` is the resolved layout directory (``<L>/finecode/<ws>``);
+    ``layout_root`` is the resolved ``<L>`` when the wrapper sits directly
+    under a directory named ``finecode``, else ``None``. ``source_root``
+    and ``envs_root`` are resolved real paths read from the layout file.
+    """
+
+    name: str
+    wrapper: Path
+    layout_root: Path | None
+    source_root: Path
+    envs_root: Path
+
+
+class RemovalMarkerDoc(TypedDict):
+    """Removal marker written by lifecycle tooling before deleting a workspace.
+
+    File: ``<wrapper>/removal-in-progress.json``. The reader here is
+    deliberately read-only and shared with no writer: a present marker, or
+    one that cannot be read or parsed, refuses the WM start (fail closed).
+    """
+
+    format_version: Literal[1]
+    removal_id: str
+
+
+_REMOVAL_MARKER_FILENAME = "removal-in-progress.json"
+_REMOVAL_MARKER_FORMAT_VERSION = 1
 
 
 class DeclarationRefused(Exception):
@@ -390,6 +433,218 @@ def env_address(project_dir: Path, env_name: str) -> Path:
     if str(rel) == ".":
         return layout.envs_root / ".venvs" / env_name
     return layout.envs_root / rel / ".venvs" / env_name
+
+
+def _ref_from_wrapper(wrapper_dir: Path) -> WorkspaceRef | None:
+    """Build a ``WorkspaceRef`` from a layout directory, or ``None``.
+
+    ``None`` means the entry cannot be located (no layout file, or a
+    malformed one); callers skip it instead of refusing. A missing
+    interpreter toolchain (``python-too-old``) still refuses loudly.
+    """
+    wrapper_real = _real(wrapper_dir)
+    layout_file = wrapper_real / "finecode-layout.toml"
+    if not _safe_is_file(layout_file):
+        return None
+    try:
+        doc = _load_layout_doc(_real(layout_file))
+    except DeclarationRefused as exc:
+        if exc.case == "python-too-old":
+            raise
+        return None
+    source_real = _real(wrapper_real.joinpath(doc["source_root"]))
+    envs_real = _real(wrapper_real.joinpath(doc["envs_root"]))
+    parent = wrapper_real.parent
+    if parent.name == "finecode":
+        layout_root: Path | None = parent.parent
+    else:
+        layout_root = None
+    return WorkspaceRef(
+        name=wrapper_real.name,
+        wrapper=wrapper_real,
+        layout_root=layout_root,
+        source_root=source_real,
+        envs_root=envs_real,
+    )
+
+
+def workspace_of_interpreter(prefix: Path) -> WorkspaceRef | None:
+    """Map an interpreter prefix to its workspace, or ``None``.
+
+    ``None`` covers every interpreter not under a declared
+    ``<wrapper>/envs``: source checkouts, system prefixes, sibling
+    directories, and wrappers whose layout cannot be read. Paths are
+    compared resolved, so a symlinked spelling maps to the real wrapper.
+    """
+    prefix_path = Path(prefix)
+    try:
+        prefix_real = prefix_path.resolve()
+    except OSError:
+        prefix_real = prefix_path.absolute()
+    ancestors: list[Path] = [prefix_real]
+    ancestors.extend(prefix_real.parents)
+    for ancestor in ancestors:
+        if not _safe_is_file(ancestor / "finecode-layout.toml"):
+            continue
+        ref = _ref_from_wrapper(ancestor)
+        if ref is None:
+            return None
+        if prefix_real == ref.envs_root or _is_within(prefix_real, ref.envs_root):
+            return ref
+        return None
+    return None
+
+
+def list_workspaces(layout_root: Path) -> list[WorkspaceRef]:
+    """List each sibling workspace under ``<layout_root>/finecode/``.
+
+    Entries without a readable layout file, and entries whose layout is
+    malformed, are skipped, not refused: a directory inside them is still
+    refused by ``find_layout`` itself when it is served.
+    """
+    root_real = _real(Path(layout_root))
+    finecode_dir = root_real / "finecode"
+    try:
+        is_dir = finecode_dir.is_dir()
+    except OSError:
+        return []
+    if not is_dir:
+        return []
+    try:
+        entries = sorted(finecode_dir.iterdir())
+    except OSError:
+        return []
+    refs: list[WorkspaceRef] = []
+    for entry in entries:
+        try:
+            entry_is_dir = entry.is_dir()
+        except OSError:
+            continue
+        if not entry_is_dir:
+            continue
+        ref = _ref_from_wrapper(entry)
+        if ref is None:
+            continue
+        refs.append(ref)
+    refs.sort(key=lambda ref: ref.name)
+    return refs
+
+
+def _owning_workspace(directory_real: Path) -> WorkspaceRef | None:
+    """Nearest ancestor-or-self workspace whose layout parses, if any.
+
+    Unresolvable or malformed layouts are skipped outward: a directory
+    whose own declaration cannot be read is still refused by
+    ``find_layout`` itself when it is served.
+    """
+    ancestors: list[Path] = [directory_real]
+    ancestors.extend(directory_real.parents)
+    for ancestor in ancestors:
+        if not _safe_is_file(ancestor / "finecode-layout.toml"):
+            continue
+        ref = _ref_from_wrapper(ancestor)
+        if ref is None:
+            continue
+        return ref
+    return None
+
+
+def refuse_other_workspace(directory: Path, interpreter_prefix: Path) -> None:
+    """Refuse serving a directory of another workspace of the same layout.
+
+    Allows the interpreter's own wrapper, directories inside no workspace
+    that contain none, every directory for an unmanaged interpreter, and
+    everything for an interpreter whose wrapper names no layout root.
+    Only resolved real paths are compared; ``find_layout`` is never used
+    to classify, so env-root paths and the wrapper itself classify here.
+    """
+    me = workspace_of_interpreter(interpreter_prefix)
+    if me is None or me.layout_root is None:
+        return
+    directory_path = Path(directory)
+    try:
+        directory_real = directory_path.resolve()
+    except OSError:
+        directory_real = directory_path.absolute()
+    if directory_real == me.wrapper or _is_within(directory_real, me.wrapper):
+        return
+    owner = _owning_workspace(directory_real)
+    if (
+        owner is not None
+        and owner.layout_root is not None
+        and owner.layout_root == me.layout_root
+        and owner.wrapper != me.wrapper
+    ):
+        raise DeclarationRefused(
+            "other-workspace",
+            f"directory {directory_real} belongs to workspace "
+            f"'{owner.name}' but the interpreter belongs to workspace "
+            f"'{me.name}'; serve it from workspace '{owner.name}' instead",
+        )
+    for sibling in list_workspaces(me.layout_root):
+        if sibling.wrapper == me.wrapper:
+            continue
+        if sibling.source_root == directory_real or _is_within(
+            sibling.source_root, directory_real
+        ):
+            raise DeclarationRefused(
+                "other-workspace",
+                f"directory {directory_real} contains the source root of "
+                f"workspace '{sibling.name}' but the interpreter belongs to "
+                f"workspace '{me.name}'; serve it from workspace "
+                f"'{sibling.name}' instead",
+            )
+
+
+def refuse_wm_start_if_removing(interpreter_prefix: Path) -> None:
+    """Refuse the WM start while a removal marker names this workspace.
+
+    The marker is ``<wrapper>/removal-in-progress.json`` holding a
+    ``RemovalMarkerDoc``. A present marker, an unreadable file, an
+    unparseable document, or an unknown ``format_version`` all refuse
+    (fail closed); a missing marker, or an unmanaged interpreter, returns.
+    The check only reads: it never creates a directory or a lock file.
+    """
+    me = workspace_of_interpreter(interpreter_prefix)
+    if me is None:
+        return
+    marker = me.wrapper / _REMOVAL_MARKER_FILENAME
+    try:
+        with open(marker, "rb") as handle:
+            raw = handle.read()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise DeclarationRefused(
+            "removal-in-progress",
+            f"workspace '{me.name}' holds an unreadable removal marker "
+            f"at {marker} ({exc}); refusing the WM start fail-closed",
+        ) from exc
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise DeclarationRefused(
+            "removal-in-progress",
+            f"workspace '{me.name}' holds an unparseable removal marker "
+            f"at {marker} ({exc}); refusing the WM start fail-closed",
+        ) from exc
+    if (
+        not isinstance(doc, dict)
+        or doc.get("format_version") != _REMOVAL_MARKER_FORMAT_VERSION
+        or not isinstance(doc.get("removal_id"), str)
+        or not doc["removal_id"]
+    ):
+        raise DeclarationRefused(
+            "removal-in-progress",
+            f"workspace '{me.name}' holds a removal marker at {marker} "
+            "with an unknown format; refusing the WM start fail-closed",
+        )
+    removal_id = doc["removal_id"]
+    raise DeclarationRefused(
+        "removal-in-progress",
+        f"workspace '{me.name}' is being removed "
+        f"(removal '{removal_id}'); refusing the WM start",
+    )
 
 
 def refuse_in_source_interpreter(prefix: Path) -> None:

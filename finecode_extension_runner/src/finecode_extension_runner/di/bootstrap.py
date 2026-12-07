@@ -22,6 +22,7 @@ from finecode_extension_api.interfaces import (  # idevenvinfoprovider,
     imanagedenvlayout,
     iprojectactionrunner,
     iprojectinfoprovider,
+    isetupinstallations,
     iuser_messenger,
     iuserprompt,
     iworkslots,
@@ -34,6 +35,7 @@ from loguru import logger
 from finecode_extension_runner import (
     context,
     domain,
+    global_state,
     owned_commands,
     process_slots,
     service_config,
@@ -53,6 +55,7 @@ from finecode_extension_runner.impls import (  # dev_env_info_provider,
     project_action_runner,
     project_info_provider,
     service_registry,
+    setup_installations,
     user_prompt,
     workspace_action_registry,
     workspace_action_runner,
@@ -209,6 +212,10 @@ def bootstrap(
         imanagedenvlayout.IManagedEnvLayout,
         managed_env_layout.ManagedEnvLayout(),
     )
+    registry.register_instance(
+        isetupinstallations.ISetupInstallations,
+        setup_installations.SetupInstallations(global_state.workspace_wrapper),
+    )
 
     registry.register_factory(
         iprojectinfoprovider.IProjectInfoProvider,
@@ -237,6 +244,7 @@ def bootstrap(
         di_registry=registry, config_resolver=config_resolver
     )
     svc_registry.refuse_interface(imanagedenvlayout.IManagedEnvLayout)
+    svc_registry.refuse_interface(isetupinstallations.ISetupInstallations)
     _register_command_runner_service(service_declarations, svc_registry)
     _register_repository_credentials_provider_service(
         service_declarations, svc_registry

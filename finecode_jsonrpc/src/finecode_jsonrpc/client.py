@@ -638,6 +638,7 @@ class JsonRpcClient:
         io_thread: _io_thread.AsyncIOThread,
         debug_port_future: concurrent.futures.Future[int] | None,
         connect: bool = True,
+        env: collections.abc.Mapping[str, str] | None = None,
     ) -> None:
         # The working directory and environment are passed to the subprocess
         # explicitly rather than by mutating this process's cwd/environ around the
@@ -646,8 +647,15 @@ class JsonRpcClient:
         # inherit whichever directory another client left current. Anything the
         # server derives from its cwd (isort's first-party detection, for one)
         # would then vary from run to run.
-        # VIRTUAL_ENV is dropped so that the server does not start in the wrong venv
-        env = {key: value for key, value in os.environ.items() if key != "VIRTUAL_ENV"}
+        # VIRTUAL_ENV is dropped so that the server does not start in the wrong venv.
+        # An explicit mapping (a managed workspace's defined environment)
+        # replaces the inheritance entirely.
+        if env is None:
+            env = {
+                key: value for key, value in os.environ.items() if key != "VIRTUAL_ENV"
+            }
+        else:
+            env = dict(env)
 
         await self._start_server(
             full_cmd=server_cmd,

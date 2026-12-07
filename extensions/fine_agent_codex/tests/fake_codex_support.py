@@ -37,6 +37,7 @@ class FakeScenario(enum.StrEnum):
 class DriverRecord(typing.TypedDict):
     argv: list[str]
     cwd: str
+    env: dict[str, str]
     prompt: str
     schema: JsonValue
     schema_path: str | None

@@ -16,9 +16,11 @@ import dataclasses
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import time
 import typing
+import unittest.mock
 import uuid
 from typing import Any
 
@@ -42,7 +44,11 @@ from fine_agent.run_agent_task_action import (
     RunAgentTaskRunResult,
 )
 from finecode_extension_api import code_action
-from finecode_extension_api.interfaces import icommandrunner
+from finecode_extension_api.interfaces import (
+    icommandrunner,
+    ilogger,
+    isetupinstallations,
+)
 from finecode_extension_api.resource_uri import (
     path_to_resource_uri,
     resource_uri_to_path,
@@ -52,7 +58,7 @@ from finecode_extension_runner._services import run_action as run_action_service
 from finecode_extension_runner.testing import handler_test_session, run_handler
 
 from fine_agent_pi import pi_agent_handler, pi_history, pi_rpc
-from fine_agent_pi.pi_agent_handler import PiAgentHandler
+from fine_agent_pi.pi_agent_handler import PiAgentHandler, PiAgentHandlerConfig
 from fine_agent_pi.run_pi_agent_task_action import RunPiAgentTaskAction
 
 _FAKE_PI = pathlib.Path(__file__).parent / "fake_pi.py"
@@ -80,7 +86,7 @@ class _FakePiHandler(PiAgentHandler):
     is not something configuration should be able to do.
     """
 
-    def _executable(self) -> list[str]:
+    def _executable(self, executable: pathlib.Path | None = None) -> list[str]:
         return [sys.executable, str(_FAKE_PI), json.dumps(_ACTIVE_SCENARIO)]
 
 
@@ -2259,6 +2265,7 @@ async def test_observation_failure_keeps_reported_session(
     assert second.observation.history_status is HistoryDiscoveryStatus.FAILED
     assert second.observation.session_id == first.session.session_id
 
+
 async def test_deltas_join_to_message_text_with_newline(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2266,7 +2273,9 @@ async def test_deltas_join_to_message_text_with_newline(
     monkeypatch.setattr(
         run_action_service,
         "partial_result_sender",
-        partial_result_sender.PartialResultSender(sender=_discard_partial, wait_time_ms=300),
+        partial_result_sender.PartialResultSender(
+            sender=_discard_partial, wait_time_ms=300
+        ),
     )
     deltas_text = "".join(f"t{i};" for i in range(50))
     steps = [{"do": "await_prompt"}]
@@ -2278,43 +2287,458 @@ async def test_deltas_join_to_message_text_with_newline(
     scenario = {"steps": steps}
     action_source = f"{RunAgentTaskAction.__module__}.{RunAgentTaskAction.__qualname__}"
     handler_source = f"{_FakePiHandler.__module__}.{_FakePiHandler.__qualname__}"
-    actions = {RunAgentTaskAction.__name__: {"source": action_source, "handlers": [{"name": "pi", "source": handler_source}]}}
-    _ACTIVE_SCENARIO.clear(); _ACTIVE_SCENARIO.update(scenario)
+    actions = {
+        RunAgentTaskAction.__name__: {
+            "source": action_source,
+            "handlers": [{"name": "pi", "source": handler_source}],
+        }
+    }
+    _ACTIVE_SCENARIO.clear()
+    _ACTIVE_SCENARIO.update(scenario)
     try:
-        async with handler_test_session(project_dir=tmp_path, actions=actions) as session:
-            result = await session.run_action(RunAgentTaskAction.__name__, RunAgentTaskRunPayload(prompt="test"), partial_result_token="tok")
+        async with handler_test_session(
+            project_dir=tmp_path, actions=actions
+        ) as session:
+            result = await session.run_action(
+                RunAgentTaskAction.__name__,
+                RunAgentTaskRunPayload(prompt="test"),
+                partial_result_token="tok",
+            )
             events = list(session.partial_results.events)
     finally:
         _ACTIVE_SCENARIO.clear()
     assert isinstance(result, RunAgentTaskRunResult)
     assert result.output == deltas_text
     assert all(isinstance(e, AgentOutputDelta) for e in events)
-    assert "".join(typing.cast(AgentOutputDelta, e).text for e in events) == deltas_text + "\n"
+    assert (
+        "".join(typing.cast(AgentOutputDelta, e).text for e in events)
+        == deltas_text + "\n"
+    )
 
 
 async def test_two_messages_differ_by_newline_from_output() -> None:
     """Streamed text carries message separators that the final output keeps."""
-    result = await _run({"steps": [{"do": "await_prompt"}, {"do": "emit", "frame": _text("a")}, {"do": "emit", "frame": _assistant_message(_usage(1, 1))}, {"do": "emit", "frame": _text("b")}, {"do": "emit", "frame": _assistant_message(_usage(1, 1))}, {"do": "emit", "frame": {"type": "agent_settled"}}]})
+    result = await _run(
+        {
+            "steps": [
+                {"do": "await_prompt"},
+                {"do": "emit", "frame": _text("a")},
+                {"do": "emit", "frame": _assistant_message(_usage(1, 1))},
+                {"do": "emit", "frame": _text("b")},
+                {"do": "emit", "frame": _assistant_message(_usage(1, 1))},
+                {"do": "emit", "frame": {"type": "agent_settled"}},
+            ]
+        }
+    )
     assert result.status is AgentRunStatus.SETTLED
     assert result.output == "ab"
 
 
 async def test_tool_only_message_sends_no_text() -> None:
     """A run with no assistant text settles without previews."""
-    result = await _run({"steps": [{"do": "await_prompt"}, {"do": "emit", "frame": {"type": "message_end", "message": {"role": "user"}}}, {"do": "emit", "frame": {"type": "agent_settled"}}]})
+    result = await _run(
+        {
+            "steps": [
+                {"do": "await_prompt"},
+                {
+                    "do": "emit",
+                    "frame": {"type": "message_end", "message": {"role": "user"}},
+                },
+                {"do": "emit", "frame": {"type": "agent_settled"}},
+            ]
+        }
+    )
     assert result.status is AgentRunStatus.SETTLED
     assert result.output == ""
 
 
 async def test_retry_resends_text_after_will_retry() -> None:
     """A retry after a transient error re-streams its text; repeats are kept."""
-    result = await _run({"steps": [{"do": "await_prompt"}, {"do": "emit", "frame": _text("same")}, {"do": "emit", "frame": {"type": "agent_end", "willRetry": True}}, {"do": "emit", "frame": _text("same")}, {"do": "emit", "frame": _assistant_message(_usage(1, 1))}, {"do": "emit", "frame": {"type": "agent_settled"}}]})
+    result = await _run(
+        {
+            "steps": [
+                {"do": "await_prompt"},
+                {"do": "emit", "frame": _text("same")},
+                {"do": "emit", "frame": {"type": "agent_end", "willRetry": True}},
+                {"do": "emit", "frame": _text("same")},
+                {"do": "emit", "frame": _assistant_message(_usage(1, 1))},
+                {"do": "emit", "frame": {"type": "agent_settled"}},
+            ]
+        }
+    )
     assert result.status is AgentRunStatus.SETTLED
     assert result.output == "samesame"
 
 
 async def test_failure_after_text_keeps_output() -> None:
     """Text that arrived before a failure is still the run's account."""
-    result = await _run({"steps": [{"do": "await_prompt"}, {"do": "emit", "frame": _text("partial")}, {"do": "emit", "frame": _failed_turn("boom", event="message_end")}, {"do": "emit", "frame": _failed_turn("boom")}, {"do": "emit", "frame": {"type": "agent_settled"}}]})
+    result = await _run(
+        {
+            "steps": [
+                {"do": "await_prompt"},
+                {"do": "emit", "frame": _text("partial")},
+                {"do": "emit", "frame": _failed_turn("boom", event="message_end")},
+                {"do": "emit", "frame": _failed_turn("boom")},
+                {"do": "emit", "frame": {"type": "agent_settled"}},
+            ]
+        }
+    )
     assert result.status is AgentRunStatus.FAILED
     assert result.output == "partial"
+
+
+def _recorded_env(record: pathlib.Path) -> dict[str, str]:
+    return next(entry["env"] for entry in _records(record) if "env" in entry)
+
+
+def _env_scenario(record: pathlib.Path) -> dict[str, Any]:
+    scenario = _settled_scenario(record)
+    scenario["record_env"] = True
+    return scenario
+
+
+async def test_pi_spawn_passes_recorded_env_and_has_no_worktree_flag(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A managed launch passes the recorded environment and adds no worktree flag."""
+
+    home, install_bin = _managed_pi_tree(tmp_path, monkeypatch)
+    fake = _FakeInstallations((install_bin,), install_bin.parent)
+    record = tmp_path / "record.jsonl"
+    project = tmp_path / "proj"
+    project.mkdir()
+    result = await _run(
+        _env_scenario(record),
+        service_overrides={isetupinstallations.ISetupInstallations: fake},
+        project_dir=project,
+    )
+    assert result.status is AgentRunStatus.SETTLED
+    assert "--disable" not in _recorded_argv(record)
+    env = _recorded_env(record)
+    assert env["HOME"] == str(home)
+    assert env["PI_CODING_AGENT_DIR"] == str(home / ".pi" / "agent")
+
+
+async def test_unmanaged_spawn_has_no_env_override_but_still_refuses_worktrees(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Without a launch environment the spawn inherits the process env untouched."""
+    record = tmp_path / "record.jsonl"
+    result = await _run(_env_scenario(record), project_dir=tmp_path)
+    assert result.status is AgentRunStatus.SETTLED
+    assert "--disable" not in _recorded_argv(record)
+    env = _recorded_env(record)
+    assert "PI_CODING_AGENT_DIR" not in env
+
+
+class _WarningRecordingLogger:
+    """Captures warnings without touching the shared log sink."""
+
+    def __init__(self) -> None:
+        self.warnings: list[str] = []
+
+    def exception(self, error: Exception) -> None:
+        pass
+
+    def trace(self, message: str) -> None:
+        pass
+
+    def info(self, message: str) -> None:
+        pass
+
+    def debug(self, message: str) -> None:
+        pass
+
+    def warning(self, message: str) -> None:
+        self.warnings.append(message)
+
+    def error(self, message: str) -> None:
+        pass
+
+    def disable(self, package: str) -> None:
+        pass
+
+    def enable(self, package: str) -> None:
+        pass
+
+
+def _git_repo_with_linked_worktree(root: pathlib.Path) -> pathlib.Path:
+    """A git repo with a linked worktree (built off the event loop)."""
+    repo = root / "repo"
+    repo.mkdir()
+    assert (
+        subprocess.run(
+            ["git", "init", "-q", str(repo)], capture_output=True, check=False
+        ).returncode
+        == 0
+    )
+    assert (
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "base",
+            ],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    assert (
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "add", str(root / "linked")],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    return repo
+
+
+async def test_linked_worktree_present_logs_warning_and_still_spawns(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A linked worktree warns at launch but the run still spawns."""
+
+    repo = await asyncio.to_thread(_git_repo_with_linked_worktree, tmp_path)
+    record = tmp_path / "record.jsonl"
+    logs = _WarningRecordingLogger()
+    result = await _run(
+        _env_scenario(record),
+        project_dir=repo,
+        service_overrides={ilogger.ILogger: logs},
+    )
+    assert result.status is AgentRunStatus.SETTLED
+    assert _recorded_argv(record)
+    assert any("worktree" in warning.lower() for warning in logs.warnings)
+
+
+async def test_fake_cli_records_home_variables_for_two_workspaces_distinct(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two workspaces' runs record distinct homes and never share files."""
+
+    envs = []
+    for name in ("ws1", "ws2"):
+        layout = tmp_path / name / "L"
+        home = layout / "finecode" / name / "home"
+        home.mkdir(parents=True)
+        install_bin = tmp_path / f"{name}-inst" / "bin"
+        install_bin.mkdir(parents=True)
+        _ = (install_bin / "pi").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(install_bin / "pi", 0o755)
+        scratch_tmp = tmp_path / f"{name}-tmp"
+        scratch_tmp.mkdir(exist_ok=True)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.delenv("PI_CODING_AGENT_SESSION_DIR", raising=False)
+        monkeypatch.setenv("TMPDIR", str(scratch_tmp))
+        monkeypatch.setenv(
+            "PATH", str(install_bin) + os.pathsep + os.environ.get("PATH", "")
+        )
+        fake = _FakeInstallations((install_bin,), install_bin.parent)
+        project = tmp_path / name / "proj"
+        project.mkdir(parents=True, exist_ok=True)
+        record = tmp_path / f"record-{name}.jsonl"
+        result = await _run(
+            _env_scenario(record),
+            service_overrides={isetupinstallations.ISetupInstallations: fake},
+            project_dir=project,
+        )
+        assert result.status is AgentRunStatus.SETTLED
+        envs.append(_recorded_env(record))
+    assert envs[0]["HOME"] != envs[1]["HOME"]
+
+
+async def test_two_instances_do_not_share_conversations_memory_settings_plugins(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two Pi runs never see each other's sessions, memory, settings or plugins.
+
+    A run that picked up another workspace's memory or settings would follow
+    instructions and credentials that are not its own, so the second run's
+    recorded spawn must name only its own home.
+    """
+    secrets = ("MEMORY-WS1-SECRET", "SETTINGS-WS1-SECRET", "PLUGIN-WS1-SECRET")
+    first_home = tmp_path / "L1" / "finecode" / "ws1" / "home"
+    pi_home = first_home / ".pi"
+    sessions = pi_home / "agent" / "sessions"
+    _ = sessions.mkdir(parents=True)
+    _ = (sessions / "sess-ws1.jsonl").write_text(
+        json.dumps({"session_id": "sess-ws1"}) + "\n", encoding="utf-8"
+    )
+    _ = (pi_home / "memory").mkdir()
+    _ = (pi_home / "memory" / "MEMORY.md").write_text(
+        secrets[0] + "\n", encoding="utf-8"
+    )
+    _ = (pi_home / "settings.json").write_text(
+        json.dumps({"apiKey": secrets[1]}), encoding="utf-8"
+    )
+    _ = (pi_home / "plugins" / "mine").mkdir(parents=True)
+    _ = (pi_home / "plugins" / "mine" / "plugin.json").write_text(
+        json.dumps({"token": secrets[2]}), encoding="utf-8"
+    )
+    envs = []
+    argvs = []
+    second_home = tmp_path / "L2" / "finecode" / "ws2" / "home"
+    for name, home in (("ws1", first_home), ("ws2", second_home)):
+        _ = home.mkdir(parents=True, exist_ok=True)
+        install_bin = tmp_path / f"share-{name}-inst" / "bin"
+        install_bin.mkdir(parents=True, exist_ok=True)
+        _ = (install_bin / "pi").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(install_bin / "pi", 0o755)
+        scratch_tmp = tmp_path / f"share-{name}-tmp"
+        scratch_tmp.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.delenv("PI_CODING_AGENT_SESSION_DIR", raising=False)
+        monkeypatch.setenv("TMPDIR", str(scratch_tmp))
+        monkeypatch.setenv(
+            "PATH", str(install_bin) + os.pathsep + os.environ.get("PATH", "")
+        )
+        fake = _FakeInstallations((install_bin,), install_bin.parent)
+        project = tmp_path / name
+        _ = project.mkdir(exist_ok=True)
+        record = tmp_path / f"share-record-{name}.jsonl"
+        result = await _run(
+            _env_scenario(record),
+            service_overrides={isetupinstallations.ISetupInstallations: fake},
+            project_dir=project,
+        )
+        assert result.status is AgentRunStatus.SETTLED
+        envs.append(_recorded_env(record))
+        argvs.append(_recorded_argv(record))
+    assert envs[0]["HOME"] != envs[1]["HOME"]
+    blob = json.dumps({"env": envs[1], "argv": argvs[1]})
+    assert str(first_home) not in blob
+    assert "sess-ws1" not in blob
+    for secret in secrets:
+        assert secret not in blob
+
+
+class _FakeInstallations:
+    """An installations service rooted at scratch directories.
+
+    `directories=None` serves the unmanaged answer (`None`).
+    """
+
+    def __init__(
+        self,
+        directories: tuple[pathlib.Path, ...] | None,
+        home: pathlib.Path,
+    ) -> None:
+        self._directories = directories
+        self._home = home
+
+    def paths(self) -> Any:
+        if self._directories is None:
+            return None
+        return isetupinstallations.InstallationPaths(
+            directories=self._directories,
+            installation_home=self._home,
+        )
+
+
+def _managed_pi_tree(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pi_present: bool = True,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """A managed workspace home plus one recorded directory on `PATH`.
+
+    The home sits at `<L>/finecode/<ws>/home` so the assistant-launch checks
+    accept it. Returns `(home, install_bin)`.
+    """
+    home = tmp_path / "L" / "finecode" / "ws" / "home"
+    home.mkdir(parents=True)
+    install_bin = tmp_path / "inst" / "bin"
+    install_bin.mkdir(parents=True)
+    if pi_present:
+        exe = install_bin / "pi"
+        exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(exe, 0o755)
+    scratch_tmp = tmp_path / "tmp"
+    scratch_tmp.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("PI_CODING_AGENT_SESSION_DIR", raising=False)
+    monkeypatch.setenv("TMPDIR", str(scratch_tmp))
+    monkeypatch.setenv("GH_TOKEN", "hostile-token")
+    monkeypatch.setenv(
+        "PATH", str(install_bin) + os.pathsep + os.environ.get("PATH", "")
+    )
+    return home, install_bin
+
+
+def _construct_with_installations(
+    installations: Any,
+    handler_cls: Any = PiAgentHandler,
+) -> PiAgentHandler:
+    """Build the handler the way dependency injection will: with `installations`."""
+    return handler_cls(
+        PiAgentHandlerConfig(),
+        unittest.mock.MagicMock(),
+        unittest.mock.MagicMock(),
+        unittest.mock.MagicMock(),
+        unittest.mock.MagicMock(),
+        installations=installations,
+    )
+
+
+async def test_managed_spawn_sets_pi_agent_dir(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A managed spawn inherits the runner environment and adds only the Pi set.
+
+    The mapping is the ER's own environment plus exactly the two fixed
+    variables, so a credential that reached the ER is visible here exactly as
+    the ER saw it (keeping it out is the WM start's job, not the backend's).
+    """
+    home, _install_bin = _managed_pi_tree(tmp_path, monkeypatch)
+    expected = dict(os.environ)
+    fake = _FakeInstallations((tmp_path / "inst" / "bin",), tmp_path / "inst")
+    _ = _construct_with_installations(fake, handler_cls=_FakePiHandler)
+
+    record = tmp_path / "record.jsonl"
+    project = tmp_path / "proj"
+    project.mkdir()
+    result = await _run(
+        _env_scenario(record),
+        service_overrides={isetupinstallations.ISetupInstallations: fake},
+        project_dir=project,
+    )
+
+    assert result.status is AgentRunStatus.SETTLED
+    env = _recorded_env(record)
+    assert env == {
+        **expected,
+        "PI_CODING_AGENT_DIR": str(home / ".pi" / "agent"),
+        "PI_SKIP_VERSION_CHECK": "1",
+    }
+
+
+async def test_pi_not_in_record_fails_naming_pi(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No `pi` in any recorded directory fails the run naming the assistant."""
+    _home, install_bin = _managed_pi_tree(tmp_path, monkeypatch, pi_present=False)
+    fake = _FakeInstallations((install_bin,), tmp_path / "inst")
+    _ = _construct_with_installations(fake, handler_cls=_FakePiHandler)
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    result = await _run(
+        _settled_scenario(tmp_path / "record.jsonl"),
+        service_overrides={isetupinstallations.ISetupInstallations: fake},
+        project_dir=project,
+    )
+
+    assert result.status is AgentRunStatus.FAILED
+    assert "pi" in (result.error or "")

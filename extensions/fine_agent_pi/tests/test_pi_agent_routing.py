@@ -22,8 +22,8 @@ from fine_agent.run_agent_task_action import (
 )
 from finecode_extension_api import code_action
 from finecode_extension_api.interfaces import iprojectactionrunner
-from finecode_extension_runner._converter import converter
 from finecode_extension_runner import partial_result_sender
+from finecode_extension_runner._converter import converter
 from finecode_extension_runner._services import run_action as run_action_service
 from finecode_extension_runner.testing import Session, handler_test_session
 
@@ -36,7 +36,7 @@ _RECORD_NAME = "driver-pi.jsonl"
 
 
 class _FakePiHandler(PiAgentHandler):
-    def _executable(self) -> list[str]:
+    def _executable(self, executable: pathlib.Path | None = None) -> list[str]:
         project_dir = self.project_info_provider.get_current_project_dir_path()
         scenario = {
             "record_path": str(project_dir / _RECORD_NAME),
@@ -85,7 +85,12 @@ class HarnessDispatchCall:
 
 
 class _HarnessIterator:
-    def __init__(self, runner: _HarnessActionRunner, target: HarnessTarget, payload: RunAgentTaskRunPayload) -> None:
+    def __init__(
+        self,
+        runner: _HarnessActionRunner,
+        target: HarnessTarget,
+        payload: RunAgentTaskRunPayload,
+    ) -> None:
         self._runner_target = target
         self._payload = payload
         self._deltas: list[AgentOutputDelta] = []
@@ -408,6 +413,7 @@ async def test_router_continuation_forwards_the_reference_unchanged(
         )
         assert revived_result.session == first.session
 
+
 class _FailOnce:
     def __init__(self) -> None:
         self.failed = False
@@ -415,6 +421,7 @@ class _FailOnce:
 
     def __call__(self, token, value, formats) -> None:
         from fine_agent.run_agent_task_action import AgentOutputDelta as _D
+
         assert isinstance(value, _D)
         if not self.failed:
             self.failed = True
@@ -430,6 +437,7 @@ async def test_routed_backend_delivery_failure_is_failed_without_output(
     per-run isolation of a stored flush failure is not claimed; see #1041.
     """
     import contextlib as _ctx
+
     collector = _FailOnce()
     monkeypatch.setattr(
         run_action_service,
@@ -452,22 +460,33 @@ async def test_routed_backend_delivery_failure_is_failed_without_output(
     # fresh sessions without the failing sender for the routed check
     async with _ctx.AsyncExitStack() as stack2:
         target2 = await _leaf_target(stack2, tmp_path, {"model": "pi-default"})
+
         # make the leaf fail on delivery by running it with token under failure,
         # then route without token: use a failing iterator double
         class _FailingIter:
-            def __aiter__(self): return self
+            def __aiter__(self):
+                return self
+
             async def __anext__(self):
                 raise iprojectactionrunner.ActionRunFailed(
                     "Action 'run_pi_agent_task' failed to send partial result of type AgentOutputDelta"
                 )
-            async def aclose(self): return None
+
+            async def aclose(self):
+                return None
+
             def final_result(self):
                 raise iprojectactionrunner.FinalResultUnavailable("no result")
+
         class _FailingRunner:
             def run_action_iter(self, *a, **k):
                 return _FailingIter()
+
         router_session2 = await _router_session(
-            stack2, tmp_path, _FailingRunner(), {"default_backend": "pi"}  # type: ignore[arg-type]
+            stack2,
+            tmp_path,
+            _FailingRunner(),
+            {"default_backend": "pi"},  # type: ignore[arg-type]
         )
         result = await router_session2.run_action(
             "run_agent_task", RunAgentTaskRunPayload(prompt="plain")
@@ -476,5 +495,3 @@ async def test_routed_backend_delivery_failure_is_failed_without_output(
         assert result.status is AgentRunStatus.FAILED
         assert result.output == ""
         assert (result.error or "").startswith("backend pi (")
-
-

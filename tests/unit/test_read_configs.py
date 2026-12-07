@@ -594,6 +594,36 @@ def test_workspace_extra_selection_rejects_unknown_key(
         read_workspace_extra_selection(ws_context)
 
 
+def test_workspace_user_file_accepts_environment_and_installations(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Workspace user file with environment and installations tables still returns extras."""
+    _write_toml(
+        tmp_path / "finecode-workspace-user.toml",
+        'extras = { pkg = ["a"] }\n'
+        '[environment]\nLANG = "C.UTF-8"\n'
+        '[installations]\ndirectories = []\n'
+        'home = "/tmp/installation-home"\n',
+    )
+    ws_context = context.WorkspaceContext(ws_dirs_paths=[tmp_path])
+
+    assert read_workspace_extra_selection(ws_context) == {"pkg": ["a"]}
+
+
+def test_workspace_user_file_still_refuses_other_keys(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Keys other than extras, environment and installations still refuse."""
+    _write_toml(
+        tmp_path / "finecode-workspace-user.toml",
+        'extras = { pkg = ["a"] }\nother = 1\n',
+    )
+    ws_context = context.WorkspaceContext(ws_dirs_paths=[tmp_path])
+
+    with pytest.raises(config_models.ConfigurationError, match="other"):
+        read_workspace_extra_selection(ws_context)
+
+
 def test_workspace_extra_selection_rejects_non_list_value(
     tmp_path: pathlib.Path,
 ) -> None:

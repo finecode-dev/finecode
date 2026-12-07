@@ -27,6 +27,10 @@ def _fake_source(tmp_path: Path, *, managed: bool) -> Path:
     scripts.mkdir(parents=True)
     _ = shutil.copy(_REPO_ROOT / "scripts" / "fc-env", scripts / "fc-env")
     _ = (scripts / "fc-env").chmod(0o755)
+    _ = shutil.copy(
+        _REPO_ROOT / "scripts" / "vscode_machine_settings.py",
+        scripts / "vscode_machine_settings.py",
+    )
     pkg = src / "finecode_common" / "src" / "finecode_common"
     pkg.mkdir(parents=True)
     _ = shutil.copy(
@@ -167,6 +171,32 @@ def test_existing_settings_merge_and_non_json_left_alone(tmp_path: Path) -> None
     _ = settings.write_text("{ not json", encoding="utf-8")
     rerun = _run_step(source, home, None)
 
-    assert rerun.returncode == 0
+    assert rerun.returncode != 0
     assert "not plain JSON" in rerun.stderr
     assert settings.read_text(encoding="utf-8") == "{ not json"
+
+
+def test_setup_checks_entry_after_writing_and_reruns_if_dropped(
+    tmp_path: Path,
+) -> None:
+    """A concurrent writer dropping the entry is retried, then reported."""
+    source = _fake_source(tmp_path, managed=True)
+    home = tmp_path / "home"
+    settings = home / ".vscode-server" / "data" / "Machine" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    _ = settings.write_text('{"editor.fontSize": 14}', encoding="utf-8")
+    dropper = subprocess.Popen(
+        [
+            "sh",
+            "-c",
+            f'while :; do printf \'{{"editor.fontSize": 14}}\' > "{settings}"; done',
+        ],
+    )
+    try:
+        completed = _run_step(source, home, None)
+    finally:
+        dropper.kill()
+        _ = dropper.wait()
+
+    assert completed.returncode != 0
+    assert "vscode" in completed.stderr.lower()

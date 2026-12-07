@@ -667,9 +667,7 @@ async def test_all_statuses_and_fields_survive() -> None:
             output_schema={"type": "object"},
             capture_history=True,
         )
-        result = await _run(
-            handler, payload, typing.cast(RunAgentTaskRunContext, ctx)
-        )
+        result = await _run(handler, payload, typing.cast(RunAgentTaskRunContext, ctx))
         assert result == expected
         assert result.status is status
         assert result.output == "text"

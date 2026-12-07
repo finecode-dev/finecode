@@ -456,3 +456,56 @@ def test_activation_stanza(tmp_path: Path, case: str) -> None:
     else:
         assert marker == "marker=unset"
         assert "fc-env:" in err
+
+
+def _managed_target(tmp_path: Path) -> tuple[Path, Path]:
+    """A closed managed tree; returns (wrapper, source-under-wrapper)."""
+    src = _fake_source(tmp_path)
+    wrapper, _ = _declare_managed(src)
+    _ = (src / ".git" / "finecode" / "managed-workspace.toml").write_text(
+        "format_version = 1\nlayout_file = '../finecode-layout.toml'\n",
+        encoding="utf-8",
+    )
+    target = wrapper / "source"
+    for child in list(src.iterdir()):
+        _ = shutil.move(str(child), target / child.name)
+    return wrapper, target
+
+
+def test_layout_subcommand_prints_each_field_for_managed_tree(
+    tmp_path: Path,
+) -> None:
+    """`layout` prints the wrapper, source, envs and layout roots of a managed tree."""
+    wrapper, target = _managed_target(tmp_path)
+    expected = {
+        "layout-root": wrapper.parent.parent,
+        "wrapper": wrapper,
+        "source": wrapper / "source",
+        "envs": wrapper / "envs",
+    }
+    for field, path in expected.items():
+        completed = _run_launcher(["layout", field], target, launcher_src=target)
+        assert completed.returncode == 0, completed.stderr
+        assert completed.stdout.strip() == str(path)
+
+
+def test_layout_subcommand_exit_3_when_unmanaged(tmp_path: Path) -> None:
+    """`layout` exits 3 naming unmanaged when no declaration is present."""
+    src = _fake_source(tmp_path)
+    completed = _run_launcher(["layout", "layout-root"], src)
+    assert completed.returncode == 3
+    assert "unmanaged" in completed.stderr
+
+
+def test_layout_subcommand_refuses_broken_declaration_with_case_name(
+    tmp_path: Path,
+) -> None:
+    """`layout` on a broken declaration exits 1 with the refusal case."""
+    src = _fake_source(tmp_path)
+    _ = (src / ".git" / "finecode").mkdir(parents=True, exist_ok=True)
+    _ = (src / ".git" / "finecode" / "managed-workspace.toml").write_text(
+        "format_version = 1\nlayout_file = 'x.toml'\n", encoding="utf-8"
+    )
+    completed = _run_launcher(["layout", "wrapper"], src)
+    assert completed.returncode == 1
+    assert "flag-without-layout" in completed.stderr

@@ -37,6 +37,7 @@ from finecode.wm_server.runner import (
 from finecode.wm_server.runner import (
     stream_completion as runner_streams,
 )
+from finecode_common import env_layout, workspace_environment
 from finecode_jsonrpc import _io_thread
 
 project_changed_callback: (
@@ -660,6 +661,22 @@ async def _start_extension_runner_process(
         f"--env-name={runner.env_name}",
         f"--venv-dir={venv_dir_path.as_posix()}",
     ]
+    # A managed project serves its workspace wrapper to the ER so the launch
+    # set derives from the wrapper, never from the inherited environment.
+    managed = env_layout.find_layout(runner.working_dir_path)
+    defined_environment: dict[str, str] | None = None
+    if managed is not None:
+        process_args.append(
+            f"--workspace-wrapper={managed.layout_file.parent.as_posix()}"
+        )
+        try:
+            defined_environment = workspace_environment.build_workspace_environment(
+                managed.layout_file.parent
+            )
+        except workspace_environment.WorkspaceEnvironmentRefused as exc:
+            raise RunnerFailedToStart(
+                f"FineCode: workspace-environment: {exc.variable}: {exc.reason}"
+            ) from exc
     if ws_context.wal_writer is not None:
         process_args.append("--wal")
 
@@ -692,6 +709,7 @@ async def _start_extension_runner_process(
             io_thread=ws_context.runner_io_thread,
             debug_port_future=debug_port_future,
             connect=not start_with_debug,
+            env=defined_environment,
         )
     except RunnerFailedToStart as exception:
         pressure = host_pressure.read_host_pressure()

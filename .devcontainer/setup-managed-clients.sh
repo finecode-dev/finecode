@@ -26,26 +26,37 @@ else
 fi
 
 # VS Code extension interpreter path (Machine settings, outside source).
-_VSCODE_MACHINE_DIR="$HOME/.vscode-server/data/Machine"
-_VSCODE_SETTINGS="$_VSCODE_MACHINE_DIR/settings.json"
-mkdir -p "$_VSCODE_MACHINE_DIR"
-if [ ! -f "$_VSCODE_SETTINGS" ]; then
-    printf '{\n  "finecode.devWorkspacePythonPath": "%s"\n}\n' \
-        "$MANAGED_ADDR/bin/python" > "$_VSCODE_SETTINGS"
-elif python -c "import json,sys; json.load(open('$_VSCODE_SETTINGS'))" 2>/dev/null; then
-    python - "$_VSCODE_SETTINGS" "$MANAGED_ADDR/bin/python" <<'EOF'
+# The shared writer records this workspace's entry and keeps a live string.
+# A non-plain-JSON file refuses with the writer's exit code; a concurrent
+# writer dropping the entry is retried, then reported.
+_VSCODE_SETTINGS="$HOME/.vscode-server/data/Machine/settings.json"
+_VSCODE_SOURCE="$(pwd -P)"
+_VSCODE_INTERPRETER="$MANAGED_ADDR/bin/python"
+_VSCODE_ATTEMPTS=0
+while [ "$_VSCODE_ATTEMPTS" -lt 3 ]; do
+    python scripts/vscode_machine_settings.py --settings "$_VSCODE_SETTINGS" \
+        set-entry --source-root "$_VSCODE_SOURCE" --interpreter "$_VSCODE_INTERPRETER"
+    if python - "$_VSCODE_SETTINGS" "$_VSCODE_SOURCE" "$_VSCODE_INTERPRETER" <<'EOF'
 import json
 import sys
 
-path, interpreter = sys.argv[1], sys.argv[2]
-with open(path, encoding="utf-8") as handle:
-    data = json.load(handle)
-data["finecode.devWorkspacePythonPath"] = interpreter
-with open(path, "w", encoding="utf-8") as handle:
-    json.dump(data, handle, indent=2)
-    handle.write("\n")
+path, source, interpreter = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+except (OSError, ValueError):
+    sys.exit(1)
+entry = data.get("finecode.devWorkspacePythonPaths", {}).get(source)
+sys.exit(0 if entry == interpreter else 1)
 EOF
-else
-    echo "FineCode: $_VSCODE_SETTINGS is not plain JSON; leaving it unchanged." >&2
+    then
+        break
+    fi
+    _VSCODE_ATTEMPTS=$((_VSCODE_ATTEMPTS + 1))
+done
+if [ "$_VSCODE_ATTEMPTS" -ge 3 ]; then
+    echo "FineCode: $_VSCODE_SETTINGS still lacks this workspace's entry" \
+        "after 3 attempts; another writer may be replacing the file." >&2
+    exit 1
 fi
-unset _VSCODE_MACHINE_DIR _VSCODE_SETTINGS
+unset _VSCODE_SETTINGS _VSCODE_SOURCE _VSCODE_INTERPRETER _VSCODE_ATTEMPTS

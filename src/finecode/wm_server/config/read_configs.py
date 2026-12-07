@@ -1594,8 +1594,12 @@ def read_workspace_extra_selection(
 ) -> dict[str, list[str]]:
     """Read and validate the gitignored ``finecode-workspace-user.toml``.
 
-    The file may contain only an ``extras`` table mapping package names to the
-    extras they select. Keys are canonicalized (PEP 503), and each selected
+    The file may contain an ``extras`` table mapping package names to the
+    extras they select, plus ``environment`` and ``installations`` tables
+    that apply only in a managed workspace. ``environment`` and
+    ``installations`` are accepted without validation here; the workspace
+    environment builder validates them.
+    Keys are canonicalized (PEP 503), and each selected
     extra is checked against the package's declared
     ``[project.optional-dependencies]`` when the package is workspace-resident;
     selections for packages not in the workspace are left alone (they may be
@@ -1603,8 +1607,9 @@ def read_workspace_extra_selection(
 
     Raises:
         ConfigurationError: the file is malformed, contains a key other than
-            ``extras``, has a non-list extras value, or selects an extra a
-            workspace package does not declare.
+            ``extras``, ``environment`` or ``installations``, has a non-list
+            extras value, or selects an extra a workspace package does not
+            declare.
     """
     if ws_context.ws_extra_selection:
         return ws_context.ws_extra_selection
@@ -1625,9 +1630,9 @@ def read_workspace_extra_selection(
         ) from e
 
     for key in raw:
-        if key != "extras":
+        if key not in ("extras", "environment", "installations"):
             raise config_models.ConfigurationError(
-                f"Unknown key '{key}' in {selection_path}; only 'extras' is allowed."
+                f"Unknown key '{key}' in {selection_path}; only 'extras', 'environment' and 'installations' are allowed."
             )
 
     extras_raw = raw.get("extras", {})

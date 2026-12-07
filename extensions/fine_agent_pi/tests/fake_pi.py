@@ -148,6 +148,8 @@ def main() -> int:
     driver_records: list[dict] = []
     if scenario.get("record_driver"):
         driver_records.append({"argv": sys.argv[2:]})
+    if scenario.get("record_env"):
+        driver_records.append({"env": dict(os.environ)})
 
     def _flush_driver_records() -> None:
         for entry in driver_records:

@@ -144,8 +144,25 @@ def otlp_workspace(tmp_path: Path) -> Path:
     return tmp_path
 
 
+def _venv_python(workspace: Path) -> Path:
+    """Python of the workspace's copied venv (unmanaged: outside every layout)."""
+    venv_dir = workspace / ".venvs" / "dev_workspace"
+    for candidate in (
+        venv_dir / "bin" / "python",
+        venv_dir / "Scripts" / "python.exe",
+    ):
+        if candidate.is_file():
+            return candidate
+    return venv_dir / "bin" / "python"
+
+
 def _boot_wm(workspace: Path, tmp_path: Path) -> tuple[subprocess.Popen, int]:
     port_file = tmp_path / "wm_port"
+    # Boot with the copied venv's python, not the test runner's: the runner's
+    # interpreter belongs to a managed workspace, so a WM under it would
+    # re-execute with the defined environment and drop the monkeypatched
+    # endpoint. The copy under tmp is unmanaged, inheriting ambient env as
+    # before.
     proc = start_server(
         [
             "start-wm-server",
@@ -155,6 +172,7 @@ def _boot_wm(workspace: Path, tmp_path: Path) -> tuple[subprocess.Popen, int]:
             "10",
         ],
         cwd=workspace,
+        python=_venv_python(workspace),
     )
     deadline = time.monotonic() + 60.0
     port = 0

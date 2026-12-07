@@ -131,6 +131,11 @@ def main() -> int:
         # The CLI flags the handler assembled, gated so scenarios that inspect
         # the whole record list keep its shape. Tests read this by key.
         _record(scenario, {"argv": sys.argv[2:]})
+    if scenario.get("record_env"):
+        # The exact environment the handler spawned the CLI with, gated the
+        # same way — the launch set must be asserted without disturbing
+        # existing whole-list assertions.
+        _record(scenario, {"env": dict(os.environ)})
 
     for step in scenario["steps"]:
         action = step["do"]

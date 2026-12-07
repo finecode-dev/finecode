@@ -59,7 +59,9 @@ def wait_for_port(host: str, port: int, timeout: float = 15.0) -> bool:
     return False
 
 
-def start_server(args: list[str], cwd: Path) -> subprocess.Popen:
+def start_server(
+    args: list[str], cwd: Path, *, python: Path | str | None = None
+) -> subprocess.Popen:
     """Launch ``python -m finecode <args>`` in an isolated process group.
 
     Using ``start_new_session=True`` ensures the server and any subprocesses
@@ -68,9 +70,16 @@ def start_server(args: list[str], cwd: Path) -> subprocess.Popen:
 
     Stderr is forwarded to the parent process (captured by pytest and shown on
     failure) via a background thread so the pipe buffer never blocks the child.
+
+    ``python`` selects the interpreter; the default is the test runner's own.
+    A managed interpreter re-executes a serving WM with the defined workspace
+    environment, dropping ambient variables, while an unmanaged one inherits
+    them unchanged — pass an unmanaged venv's python when the test needs the
+    child to see the ambient environment.
     """
+    executable = str(python) if python is not None else sys.executable
     proc = subprocess.Popen(
-        [sys.executable, "-m", "finecode", *args],
+        [executable, "-m", "finecode", *args],
         cwd=cwd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,

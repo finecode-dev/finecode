@@ -1,5 +1,10 @@
 # Changelog for `finecode_extension_api`
 
+## 0.6.2
+
+Additive: the new `ISetupInstallations` interface, `InstallationPaths`
+and `InstallationsRecordError`; no existing interface changed.
+
 ## 0.6.1
 
 Additive: the new `IManagedEnvLayout` interface and its two exceptions

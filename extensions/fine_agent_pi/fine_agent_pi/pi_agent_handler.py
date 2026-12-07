@@ -8,7 +8,7 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
-from fine_agent import backend_support
+from fine_agent import assistant_launch, backend_support
 from fine_agent.history_types import (
     AgentBackend,
     AgentRunObservation,
@@ -39,6 +39,7 @@ from finecode_extension_api.interfaces import (
     icommandrunner,
     ilogger,
     iprojectinfoprovider,
+    isetupinstallations,
     iuser_messenger,
 )
 
@@ -133,6 +134,10 @@ class PiAgentHandlerConfig(code_action.ActionHandlerConfig):
     """
 
 
+class _SpawnSetupError(Exception):
+    """The installations record refused a run; the message is the failure text."""
+
+
 @dataclasses.dataclass(frozen=True)
 class _PiRunSettings:
     """The pi run knobs for one run, after a profile is resolved.
@@ -203,14 +208,6 @@ def _pre_session_observation(gaps: list[str]) -> AgentRunObservation:
         usage_provenance=_unknown_provenance(),
         gaps=list(gaps),
     )
-
-
-def _native_root_for(session_file: str | None) -> pathlib.Path:
-    if session_file:
-        candidate = pathlib.Path(session_file)
-        if candidate.is_absolute():
-            return candidate.parent
-    return pi_history.pi_sessions_root()
 
 
 def _same_path(left: str, right: pathlib.Path) -> bool:
@@ -347,12 +344,33 @@ class PiAgentHandler(
         command_runner: icommandrunner.ICommandRunner,
         user_messenger: iuser_messenger.IUserMessenger,
         project_info_provider: iprojectinfoprovider.IProjectInfoProvider,
+        installations: isetupinstallations.ISetupInstallations,
     ) -> None:
         self.config = config
         self.logger = logger
         self.command_runner = command_runner
         self.user_messenger = user_messenger
         self.project_info_provider = project_info_provider
+        self.installations = installations
+
+    def _spawn_options(self, project_dir: pathlib.Path) -> backend_support.SpawnOptions:
+        """Build the spawn options from the installations record.
+
+        Raises :class:`_SpawnSetupError` with the display text when the run
+        cannot start (an escaping home, a missing executable, a stale
+        record, or an unreadable record).
+        """
+        try:
+            return backend_support.assistant_spawn_options(
+                "pi", self.installations, self.command_runner, project_dir
+            )
+        except (
+            assistant_launch.AssistantStartRefused,
+            assistant_launch.AssistantNotInstalled,
+            assistant_launch.InstallationsRecordChanged,
+            isetupinstallations.InstallationsRecordError,
+        ) as error:
+            raise _SpawnSetupError(str(error)) from error
 
     async def run(
         self,
@@ -401,13 +419,41 @@ class PiAgentHandler(
         requested_session_id = str(uuid.uuid4())
         command = self._build_command(settings, requested_session_id)
         project_dir = self.project_info_provider.get_current_project_dir_path()
+        try:
+            options = self._spawn_options(project_dir)
+        except _SpawnSetupError as error:
+            result = RunAgentTaskRunResult(
+                status=AgentRunStatus.FAILED,
+                error=str(error),
+                duration_sec=0.0,
+            )
+            if payload.capture_history:
+                observation = _pre_session_observation(
+                    ["no native session was available"]
+                )
+                version, version_gap = await self._probe_backend_version()
+                gaps = [*observation.gaps]
+                if version_gap is not None:
+                    gaps.append(version_gap)
+                observation = dataclasses.replace(
+                    observation, backend_version=version, gaps=gaps
+                )
+                result = dataclasses.replace(result, observation=observation)
+            return result
+        command = self._build_command(
+            settings, requested_session_id, executable=options.executable
+        )
+        for warning in options.warnings:
+            self.logger.warning(warning)
+        command = [*command, *options.extra_args]
         self.logger.debug(f"Starting pi: {command!r} in {project_dir}")
-
+        spawn_env = dict(options.env) if options.env is not None else None
         started = time.monotonic()
         try:
             process = await self.command_runner.start_long_running(
                 command,
                 cwd=project_dir,
+                env=spawn_env,
                 # pi runs tools of its own, so tearing it down has to reach them
                 # too -- otherwise an abandoned run leaves a subtree editing the
                 # project after this handler has returned.
@@ -504,9 +550,10 @@ class PiAgentHandler(
             )
         assert project_dir is not None
 
+        lookup_root = pi_history.pi_sessions_root()
         found_id, found_path, gaps = await asyncio.to_thread(
             pi_history.find_pi_session_file,
-            pi_history.pi_sessions_root(),
+            lookup_root,
             ref.session_id,
             None,
         )
@@ -544,13 +591,23 @@ class PiAgentHandler(
                 started,
             )
 
-        command = self._build_command(settings, ref.session_id, continuing=True)
+        try:
+            options = self._spawn_options(project_dir)
+        except _SpawnSetupError as error:
+            return self._continuation_failure(payload, str(error), started)
+        command = self._build_command(
+            settings, ref.session_id, continuing=True, executable=options.executable
+        )
+        for warning in options.warnings:
+            self.logger.warning(warning)
+        command = [*command, *options.extra_args]
         self.logger.debug(f"Continuing pi: {command!r} in {project_dir}")
-
+        spawn_env = dict(options.env) if options.env is not None else None
         try:
             process = await self.command_runner.start_long_running(
                 command,
                 cwd=project_dir,
+                env=spawn_env,
                 new_process_group=True,
             )
         except icommandrunner.CommandStartError as error:
@@ -785,9 +842,7 @@ class PiAgentHandler(
                     error=f"pi closed its prompt pipe before reading it: {error}",
                 ), state
             # The prompt is already sent for new runs; skip the shared send.
-            return await self._drive_events(
-                process, lines, progress, metadata, stream
-            )
+            return await self._drive_events(process, lines, progress, metadata, stream)
         try:
             process.write_to_stdin(pi_rpc.prompt_command(prompt))
         except (BrokenPipeError, ConnectionResetError) as error:
@@ -1382,20 +1437,27 @@ class PiAgentHandler(
             ),
         )
 
-    def _executable(self) -> list[str]:
+    def _executable(self, executable: pathlib.Path | None = None) -> list[str]:
         """The program and fixed arguments, before the mode and run flags.
 
         A seam for tests: the fake swaps this rather than `_build_command`, so
         the flags under test are still assembled by the production code.
         """
+        if executable is not None:
+            return [str(executable)]
         return ["pi"]
 
     def _build_command(
-        self, settings: _PiRunSettings, session_id: str, *, continuing: bool = False
+        self,
+        settings: _PiRunSettings,
+        session_id: str,
+        *,
+        executable: pathlib.Path | None = None,
+        continuing: bool = False,
     ) -> list[str]:
         # Resume by full UUID: a path or --session-id could create a replacement
         # if the looked-up session was deleted, and a partial ID is ambiguous.
-        parts: list[str] = [*self._executable(), "--mode", "rpc"]
+        parts: list[str] = [*self._executable(executable), "--mode", "rpc"]
         parts += ["--session" if continuing else "--session-id", session_id]
         if settings.model is not None:
             parts += ["--model", settings.model]
@@ -1442,7 +1504,7 @@ class PiAgentHandler(
             state.gaps.append(
                 "pi session id differs from the requested capture session"
             )
-        native_root = _native_root_for(state.session_file)
+        native_root = pi_history.pi_sessions_root()
         observation = pi_history.locate_pi_history(state, native_root)
         version, version_gap = await self._probe_backend_version()
         gaps = [*observation.gaps]

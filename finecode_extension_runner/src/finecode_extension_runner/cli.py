@@ -4,8 +4,11 @@ import argparse
 import json
 import os
 import sys
+import typing
 from importlib import metadata
 from pathlib import Path
+
+from finecode_common import env_layout, workspace_environment
 
 
 def _existing_dir(value: str) -> Path:
@@ -39,6 +42,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = start.add_argument("--project-path", type=_existing_dir, required=True)
     _ = start.add_argument("--env-name", default=None)
     _ = start.add_argument("--venv-dir", type=_absolute_dir, default=None)
+    _ = start.add_argument("--workspace-wrapper", type=_absolute_dir, default=None)
 
     dump = sub.add_parser(
         "dump-action-meta",
@@ -47,10 +51,61 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = dump.add_argument("--project-path", type=_existing_dir, required=True)
 
     _ = sub.add_parser("version", help="Show version information.")
+
+    launch_env = sub.add_parser(
+        "launch-env",
+        help="Print the defined workspace environment for a wrapper as JSON.",
+    )
+    _ = launch_env.add_argument("--wrapper", type=_absolute_dir, default=None)
     return parser
 
 
+def _refuse_runner_environment(variable: str, reason: str) -> typing.NoReturn:
+    print(
+        f"error: extension-runner-environment: {variable}: {reason}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
+def _check_workspace_wrapper_environment(wrapper: Path) -> None:
+    try:
+        wrapper_real = wrapper.resolve()
+    except OSError:
+        wrapper_real = wrapper.absolute()
+    expected_home = wrapper_real / "home"
+    try:
+        expected_real = expected_home.resolve()
+    except OSError:
+        expected_real = expected_home.absolute()
+    actual_home = os.environ.get("HOME")
+    if not actual_home:
+        _refuse_runner_environment("HOME", f"HOME is not set: expected {expected_real}")
+    try:
+        actual_real = Path(actual_home).resolve()
+    except OSError:
+        actual_real = Path(actual_home).absolute()
+    if actual_real != expected_real:
+        _refuse_runner_environment(
+            "HOME", f"expected {expected_real}, got {actual_home!r}"
+        )
+    ref = env_layout._ref_from_wrapper(wrapper_real)
+    if ref is None or ref.layout_root is None:
+        _refuse_runner_environment(
+            "TMPDIR", f"no layout root for wrapper {wrapper_real}"
+        )
+    try:
+        _ = workspace_environment.ensure_workspace_temp_dir(
+            ref.wrapper, ref.layout_root
+        )
+    except workspace_environment.WorkspaceEnvironmentRefused as exc:
+        _refuse_runner_environment(exc.variable, exc.reason)
+
+
 def _run_start(args: argparse.Namespace) -> None:
+    if args.workspace_wrapper is not None:
+        _check_workspace_wrapper_environment(args.workspace_wrapper)
+
     from loguru import logger
 
     import finecode_extension_runner.start as runner_start
@@ -88,6 +143,7 @@ def _run_start(args: argparse.Namespace) -> None:
     global_state.project_dir_path = args.project_path
     global_state.env_name = args.env_name
     global_state.venv_dir_path = args.venv_dir
+    global_state.workspace_wrapper = args.workspace_wrapper
     wal_writer = er_wal.ErWalWriter() if args.wal else None
 
     log_file_path = args.venv_dir / "logs" / "runner" / "runner.log"
@@ -131,6 +187,21 @@ def _run_dump_action_meta(args: argparse.Namespace) -> None:
     os.close(saved)
 
 
+def _run_launch_env(args: argparse.Namespace) -> None:
+    if args.wrapper is None:
+        print("null")
+        return
+    try:
+        env = workspace_environment.build_workspace_environment(args.wrapper)
+    except workspace_environment.WorkspaceEnvironmentRefused as exc:
+        print(
+            f"error: launch-env-failed: {exc.variable}: {exc.reason}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    print(json.dumps(dict(env), sort_keys=True))
+
+
 def _run_version() -> None:
     package_version = metadata.version("finecode_extension_runner")
     print(f"FineCode Extension Runner {package_version}")
@@ -144,6 +215,8 @@ def main() -> None:
         _run_start(args)
     elif args.command == "dump-action-meta":
         _run_dump_action_meta(args)
+    elif args.command == "launch-env":
+        _run_launch_env(args)
     elif args.command == "version":
         _run_version()
 

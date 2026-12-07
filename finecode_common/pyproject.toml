@@ -117,6 +117,7 @@ type = "domain_purity"
 domain_modules = [
   "finecode_common.env_layout",
   "finecode_common.cache_reuse",
+  "finecode_common.workspace_environment",
 ]
 
 [tool.setuptools.package-dir]

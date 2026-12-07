@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
+import sys
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -25,6 +26,7 @@ from finecode import user_messages
 from finecode.wm_server import context, domain
 from finecode.wm_server.runner import finecode_cmd
 from finecode.wm_server.services import action_meta_cache
+from finecode_common import env_layout
 
 if TYPE_CHECKING:
     from finecode.wm_server.config.env_selection import EnvSelection
@@ -444,6 +446,10 @@ async def _prepare_envs_impl(
     # Step 1 — Discover projects.
     logger.info("Discovering projects...")
     await user_messages.info("Discovering projects...")
+    try:
+        env_layout.refuse_other_workspace(workdir_path, pathlib.Path(sys.prefix))
+    except env_layout.DeclarationRefused as exc:
+        raise PrepareEnvsFailed(f"{exc.case}: {exc.message}") from None
     if workdir_path not in ws_context.ws_dirs_paths:
         ws_context.ws_dirs_paths.append(workdir_path)
         await read_configs.read_projects_in_dir(workdir_path, ws_context)

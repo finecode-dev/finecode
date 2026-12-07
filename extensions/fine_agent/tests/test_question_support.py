@@ -34,6 +34,8 @@ from fine_agent.question_support import (
     QUESTION_DECLINED_REPLY,
     QUESTION_GRACE_SEC,
     QUESTION_MIN_DEADLINE_SEC,
+    QUESTION_NOT_SUPPORTED_REPLY,
+    START_REFUSAL_ERROR,
     AgentQuestionMode,
     QuestionShape,
     QuestionStart,
@@ -47,10 +49,6 @@ from fine_agent.question_support import (
     unanswered_question_error,
 )
 from fine_agent.route_agent_task_handler import RouteAgentTaskHandlerConfig
-from fine_agent.question_support import (
-    QUESTION_NOT_SUPPORTED_REPLY,
-    START_REFUSAL_ERROR,
-)
 
 
 def _prompt(can_ask: bool, checks: list[int] | None = None) -> typing.Any:
@@ -192,13 +190,20 @@ async def test_the_router_forwards_the_override_unchanged() -> None:
             progress: object = None,
         ) -> typing.Any:
             from finecode_extension_api.interfaces import iprojectactionrunner as _r
+
             class _It:
-                def __aiter__(self): return self
+                def __aiter__(self):
+                    return self
+
                 async def __anext__(self):
                     raise StopAsyncIteration
-                async def aclose(self): return None
+
+                async def aclose(self):
+                    return None
+
                 def final_result(self):
                     return RunAgentTaskRunResult(status=AgentRunStatus.SETTLED)
+
             received.append({"payload": payload, "meta": meta})
             return _It()
 
