@@ -27,6 +27,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from finecode_common import env_layout
+
 REPO = Path(__file__).resolve().parent.parent
 RECORD_SCHEMA_VERSION = 1
 
@@ -184,10 +186,10 @@ def make_workspace(tmp: Path) -> Path:
         "[tool.finecode]\n",
         encoding="utf-8",
     )
-    venvs = ws / ".venvs"
-    venvs.mkdir(parents=True, exist_ok=True)
+    venvs_parent = env_layout.env_address(ws, "dev_workspace").parent
+    venvs_parent.mkdir(parents=True, exist_ok=True)
     current = Path(sys.executable).parent.parent
-    new_venv = venvs / "dev_workspace"
+    new_venv = venvs_parent / "dev_workspace"
     if not new_venv.exists():
         _shutil.copytree(current, new_venv, symlinks=True)
     activate_path = new_venv / "bin" / "activate"
@@ -1017,7 +1019,7 @@ def _log_files_since(log_dir: Path, pattern: str, since: float) -> list[Path]:
 def _wm_log_files_since(since: float) -> list[Path]:
     """WM server log files rotated in by runs started after `since`."""
     return _log_files_since(
-        REPO / ".venvs" / "dev_workspace" / "logs" / "wm_server",
+        env_layout.env_address(REPO, "dev_workspace") / "logs" / "wm_server",
         "wm_server_*.log",
         since,
     )
@@ -1125,7 +1127,9 @@ def run_reporting_row(record: dict, base: str, sink_addr: str, tmp: Path) -> Non
         stop_wm(proc)
     wm_healthy_logs = _wm_log_files_since(healthy_mark)
     assert wm_healthy_logs, "healthy run wrote no WM log"
-    er_log_dir = workspace / ".venvs" / "dev_workspace" / "logs" / "runner"
+    er_log_dir = (
+        env_layout.env_address(workspace, "dev_workspace") / "logs" / "runner"
+    )
     er_healthy_logs = _log_files_since(er_log_dir, "*.log", healthy_mark)
     assert er_healthy_logs, "healthy run wrote no ER log"
     wm_counts = _count_levels(wm_healthy_logs)

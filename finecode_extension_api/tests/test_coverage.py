@@ -114,9 +114,14 @@ def test_required_positional_subclass_constructs_unchanged() -> None:
     assert result.messages == {} and result.coverage == []
     positional = DiagnosticFilesRunResult({})
     assert positional.messages == {}
+    positional_fields = [
+        f for f in dataclasses.fields(DiagnosticFilesRunResult) if not f.kw_only
+    ]
+    assert "coverage" not in [f.name for f in positional_fields]
     with pytest.raises(TypeError):
-        # coverage is keyword-only: a second positional argument is illegal
-        DiagnosticFilesRunResult({}, [])  # type: ignore[call-arg]
+        # coverage is keyword-only: one positional argument beyond the last
+        # positional field is illegal
+        DiagnosticFilesRunResult(*([{}] + [[]] * len(positional_fields)))  # type: ignore[call-arg]
 
 
 def test_join_is_commutative_on_the_full_domain() -> None:

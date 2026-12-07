@@ -29,7 +29,7 @@ def _package_dirs(repo_root: pathlib.Path) -> list[pathlib.Path]:
     # NOTE: `finecode_*` also matches `finecode_internal_experiments`, the
     # gitignored clone of the private repo. It is dropped today only by the
     # `pyproject.toml` existence check three lines below — that directory holds
-    # no project of its own, just `presets/` and `extensions/` subtrees. Add a
+    # no project of its own, just `extensions/` subtree. Add a
     # `pyproject.toml` there and it silently becomes an editable install.
     dirs += sorted(repo_root.glob("finecode_*"))
     dirs += sorted(repo_root.glob("extensions/*"))
@@ -39,7 +39,6 @@ def _package_dirs(repo_root: pathlib.Path) -> list[pathlib.Path]:
     # `pyproject.toml` files that the workspace scanner explicitly skips, and a
     # generalised walk would install them as editable packages unless it
     # replicated that exclusion and the `finecode_config_dump` one below.
-    dirs += sorted(repo_root.glob("finecode_internal_experiments/presets/*"))
     dirs += sorted(repo_root.glob("finecode_internal_experiments/extensions/*"))
     return [
         d

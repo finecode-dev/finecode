@@ -43,6 +43,7 @@ def action_meta(cls: type, project_dir: Path | None) -> dict:
     return {
         "canonical_source": f"{cls.__module__}.{cls.__qualname__}",
         "runs_concurrently": cls.HANDLER_EXECUTION == HandlerExecution.CONCURRENT,
+        "separatePartialType": cls.PARTIAL_RESULT_TYPE is not None,
         "scope": cls.SCOPE.value,
         "parentActionSource": (
             f"{parent.__module__}.{parent.__qualname__}" if parent is not None else None
@@ -672,7 +673,13 @@ def _narrow_files(
         narrow.update(_module_chain(parent.__module__))
     narrow = {p for p in narrow if p.exists() and p.is_file() and not _is_stdlib(p)}
 
-    for attr in ("PARENT_ACTION", "LANGUAGE", "SCOPE", "HANDLER_EXECUTION"):
+    for attr in (
+        "PARENT_ACTION",
+        "LANGUAGE",
+        "SCOPE",
+        "HANDLER_EXECUTION",
+        "PARTIAL_RESULT_TYPE",
+    ):
         holder: type | None = None
         for base in getattr(cls, "__mro__", ()):
             if not isinstance(base, type):

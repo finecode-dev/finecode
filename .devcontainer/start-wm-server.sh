@@ -12,7 +12,7 @@ if [ -z "${FINECODE_WM_AUTOSTART:-}" ] || [ "${FINECODE_WM_AUTOSTART}" = "0" ]; 
     exit 0
 fi
 
-VENV_PYTHON=".venvs/dev_workspace/bin/python"
+VENV_PYTHON="$(python scripts/fc-env address . dev_workspace)/bin/python"
 if [ ! -x "$VENV_PYTHON" ]; then
     echo "FineCode WM autostart: $VENV_PYTHON not found, skipping." >&2
     exit 0

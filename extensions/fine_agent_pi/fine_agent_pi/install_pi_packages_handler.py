@@ -5,7 +5,7 @@ import pathlib
 import re
 import shutil
 
-from fine_agent import backend_support
+from fine_agent import assistant_launch, backend_support
 from fine_system_setup.setup_system_action import (
     SetupSystemAction,
     SetupSystemRunContext,
@@ -17,6 +17,7 @@ from finecode_extension_api.interfaces import (
     icommandrunner,
     ilogger,
     iprojectinfoprovider,
+    isetupinstallations,
 )
 
 _REMOTE_PREFIXES = ("npm:", "git:", "https://", "http://", "ssh://", "git://")
@@ -54,8 +55,8 @@ def _error_text(process: icommandrunner.IAsyncProcess) -> tuple[str, str]:
     return full, short
 
 
-def _parse_project_packages(output: str) -> dict[str, str | None]:
-    """Map each project-scope source in `pi list` output to its installed path.
+def _parse_section(output: str, wanted: str) -> dict[str, str | None]:
+    """Map each source in one `pi list` section to its installed path.
 
     A value of `None` means the source is recorded but no valid installed path
     follows it: either the entry is missing on disk, or the line is not an
@@ -74,7 +75,7 @@ def _parse_project_packages(output: str) -> dict[str, str | None]:
             section = "user"
             last = None
             continue
-        if section != "project":
+        if section != wanted:
             continue
         if line.startswith("    "):
             if last is None:
@@ -89,6 +90,16 @@ def _parse_project_packages(output: str) -> dict[str, str | None]:
             last = src
             continue
     return result
+
+
+def _parse_project_packages(output: str) -> dict[str, str | None]:
+    """Map each project-scope source in `pi list` output to its installed path."""
+    return _parse_section(output, "project")
+
+
+def _parse_user_packages(output: str) -> dict[str, str | None]:
+    """Map each user-scope source in `pi list` output to its installed path."""
+    return _parse_section(output, "user")
 
 
 def _split_npm_spec(src: str) -> tuple[str, str | None] | None:
@@ -133,6 +144,11 @@ class InstallPiPackagesHandler(
     ]
 ):
     """Install configured pi packages into the project's own `.pi/`.
+
+    In an unmanaged workspace the scope is the project only. In a managed
+    workspace the install runs with the launch set at user scope (no `-l`),
+    so the package lands in the workspace home's agent directory and the
+    ambient process environment never reaches pi.
 
     Project scope only. It writes `<project>/.pi/settings.json` (pi merges the
     `packages` key, keeps the other keys, and reformats the file),
@@ -202,11 +218,13 @@ class InstallPiPackagesHandler(
         logger: ilogger.ILogger,
         command_runner: icommandrunner.ICommandRunner,
         project_info_provider: iprojectinfoprovider.IProjectInfoProvider,
+        installations: isetupinstallations.ISetupInstallations,
     ) -> None:
         self.config = config
         self.logger = logger
         self.command_runner = command_runner
         self.project_info_provider = project_info_provider
+        self.installations = installations
 
     async def run(
         self,
@@ -217,14 +235,37 @@ class InstallPiPackagesHandler(
         if not packages:
             return SetupSystemRunResult()
 
-        if shutil.which("pi") is None:
+        try:
+            paths = self.installations.paths()
+        except isetupinstallations.InstallationsRecordError as error:
             return SetupSystemRunResult(
-                failed=[
-                    f"pi package {src}: pi not found in PATH, install pi first "
-                    f"(fine_agent_pi.InstallPiHandler)"
-                    for src in packages
-                ]
+                failed=[f"pi package {src}: {error}" for src in packages]
             )
+
+        pi_program: str
+        if paths is None:
+            if shutil.which("pi") is None:
+                return SetupSystemRunResult(
+                    failed=[
+                        f"pi package {src}: pi not found in PATH, install pi first "
+                        f"(fine_agent_pi.InstallPiHandler)"
+                        for src in packages
+                    ]
+                )
+            pi_program = "pi"
+        else:
+            try:
+                resolved = assistant_launch.resolve_assistant_executable(
+                    "pi", paths, os.environ.get("PATH", "")
+                )
+            except (
+                assistant_launch.AssistantNotInstalled,
+                assistant_launch.InstallationsRecordChanged,
+            ) as error:
+                return SetupSystemRunResult(
+                    failed=[f"pi package {src}: {error}" for src in packages]
+                )
+            pi_program = str(resolved)
 
         failed: list[str] = []
         supported: list[str] = []
@@ -254,12 +295,31 @@ class InstallPiPackagesHandler(
             return SetupSystemRunResult(failed=failed)
 
         cwd = self.project_info_provider.get_current_project_dir_path()
-        if self.config.allow_lifecycle_scripts:
-            env = None
+        managed = paths is not None
+        env: dict[str, str] | None
+        local_flag: list[str]
+        if managed:
+            try:
+                managed_env = assistant_launch.prepare_assistant_environment(
+                    "pi", os.environ
+                )
+            except assistant_launch.AssistantStartRefused as error:
+                return SetupSystemRunResult(
+                    failed=[f"pi package {src}: {error}" for src in packages]
+                )
+            if self.config.allow_lifecycle_scripts:
+                env = dict(managed_env)
+            else:
+                env = {**managed_env, "npm_config_ignore_scripts": "true"}
+            local_flag = []
         else:
-            env = {**os.environ, "npm_config_ignore_scripts": "true"}
+            if self.config.allow_lifecycle_scripts:
+                env = None
+            else:
+                env = {**os.environ, "npm_config_ignore_scripts": "true"}
+            local_flag = ["-l"]
 
-        list_cmd = ["pi", "list", "--approve"]
+        list_cmd = [pi_program, "list", "--approve"]
         try:
             list_process = await self.command_runner.run_to_completion(
                 list_cmd, cwd=cwd, env=env
@@ -295,7 +355,10 @@ class InstallPiPackagesHandler(
             self.logger.error(stderr)
             return SetupSystemRunResult(failed=failed)
 
-        present = _parse_project_packages(list_process.get_output())
+        if managed:
+            present = _parse_user_packages(list_process.get_output())
+        else:
+            present = _parse_project_packages(list_process.get_output())
         skipped: list[str] = []
         to_install: list[str] = []
         for src in supported:
@@ -311,11 +374,18 @@ class InstallPiPackagesHandler(
 
         for src in present:
             if src not in packages:
-                self.logger.info(
-                    f"pi package {src} is in {cwd}/.pi/settings.json but not in "
-                    f"the FineCode config; left in place (remove with: pi remove "
-                    f"{src} -l)"
-                )
+                if managed:
+                    self.logger.info(
+                        f"pi package {src} is in the workspace home's user pi "
+                        f"settings but not in the FineCode config; left in place "
+                        f"(remove with: pi remove {src})"
+                    )
+                else:
+                    self.logger.info(
+                        f"pi package {src} is in {cwd}/.pi/settings.json but not in "
+                        f"the FineCode config; left in place (remove with: pi remove "
+                        f"{src} -l)"
+                    )
 
         installed_sources: list[str] = []
         if to_install:
@@ -324,7 +394,7 @@ class InstallPiPackagesHandler(
             ) as progress:
                 for src in to_install:
                     await progress.report(f"pi install {src}")
-                    install_cmd = ["pi", "install", src, "-l", "--approve"]
+                    install_cmd = [pi_program, "install", src, *local_flag, "--approve"]
                     try:
                         process = await self.command_runner.run_to_completion(
                             install_cmd, cwd=cwd, env=env
@@ -348,7 +418,7 @@ class InstallPiPackagesHandler(
                         self.logger.error(full)
 
         if installed_sources:
-            check_cmd = ["pi", "list", "--approve"]
+            check_cmd = [pi_program, "list", "--approve"]
             try:
                 check_process = await self.command_runner.run_to_completion(
                     check_cmd, cwd=cwd, env=env
@@ -360,15 +430,25 @@ class InstallPiPackagesHandler(
                 _full, short = _error_text(check_process)
                 self.logger.warning(short)
             else:
-                after = _parse_project_packages(check_process.get_output())
+                if managed:
+                    after = _parse_user_packages(check_process.get_output())
+                else:
+                    after = _parse_project_packages(check_process.get_output())
                 still_installed: list[str] = []
                 for src in installed_sources:
                     if src not in after:
-                        failed.append(
-                            f"pi package {src}: pi reported success but did not "
-                            f"record it in {cwd}/.pi/settings.json (is the file "
-                            f"writable?)"
-                        )
+                        if managed:
+                            failed.append(
+                                f"pi package {src}: pi reported success but did not "
+                                f"record it in the workspace home's user pi "
+                                f"settings (is the home writable?)"
+                            )
+                        else:
+                            failed.append(
+                                f"pi package {src}: pi reported success but did not "
+                                f"record it in {cwd}/.pi/settings.json (is the file "
+                                f"writable?)"
+                            )
                     elif after[src] is None:
                         failed.append(
                             f"pi package {src}: pi recorded it but it is not "

@@ -1,5 +1,16 @@
 # Changelog for `finecode_extension_api`
 
+## 0.6.2
+
+Additive: the new `ISetupInstallations` interface, `InstallationPaths`
+and `InstallationsRecordError`; no existing interface changed.
+
+## 0.6.1
+
+Additive: the new `IManagedEnvLayout` interface and its two exceptions
+(`LayoutDeclarationRefusedError`, `CacheReuseUnprovenError`); no existing
+interface changed.
+
 ## 0.6.0 — BREAKING
 
 Breaking changes (minor bump is breaking in `0.x`):
@@ -41,3 +52,13 @@ Additions:
 - `RunActionContext.delegated_calls_outcome()` and
   `code_action.DelegatedCallsOutcome`: whether every delegated call of the
   handler's own action run ended stopped.
+- `finecode_extension_api.interfaces` — a curated facade re-exporting the
+  22 core service interfaces as the same class objects, so extension
+  authors import them from one place.
+- `code_action.RunActionPartialResult` — base class for an action's separate
+  partial-result type, with its own `update()` and `to_text()`.
+- `Action.PARTIAL_RESULT_TYPE` (default `None`, meaning partials have
+  `RESULT_TYPE`) — declaring the separate type.
+  `PartialResultSender.send()` accepts partial results too.
+- `ActionRef.partial_result_type`, `ActionRunIterator` (with `final_result()`),
+  `FinalResultUnavailable`, and the `run_action_iter` return type using them.

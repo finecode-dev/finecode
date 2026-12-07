@@ -264,6 +264,18 @@ class RunActionResult:
         return RunReturnCode.SUCCESS
 
 
+@dataclasses.dataclass
+class RunActionPartialResult:
+    """Base class for an action's separate partial-result type."""
+
+    def update(self, other: RunActionPartialResult) -> None:
+        """Merge ``other`` into ``self``."""
+        raise NotImplementedError()
+
+    def to_text(self) -> str | textstyler.StyledText:
+        return str(self)
+
+
 def _iter_nested_results(
     value: typing.Any,
 ) -> collections.abc.Iterator[RunActionResult]:
@@ -330,11 +342,11 @@ class RunContextInfoProvider:
 class PartialResultSender(typing.Protocol):
     """Handler-facing interface for sending partial results to the client."""
 
-    async def send(self, result: RunActionResult) -> None: ...
+    async def send(self, result: RunActionResult | RunActionPartialResult) -> None: ...
 
 
 class _NoOpPartialResultSender(PartialResultSender):
-    async def send(self, result: RunActionResult) -> None:
+    async def send(self, result: RunActionResult | RunActionPartialResult) -> None:
         pass
 
 
@@ -602,6 +614,7 @@ class Action(Generic[RunPayloadType, RunContextType, RunResultType]):
     PAYLOAD_TYPE: type[RunActionPayload] = RunActionPayload
     RUN_CONTEXT_TYPE: type[RunActionContext[RunPayloadType]] = RunActionContext
     RESULT_TYPE: type[RunActionResult] = RunActionResult
+    PARTIAL_RESULT_TYPE: ClassVar[type[RunActionPartialResult] | None] = None
     CONFIG_TYPE: type[ActionConfig] = ActionConfig
     LANGUAGE: ClassVar[str | None] = None
     PARENT_ACTION: ClassVar[type[Action] | None] = None

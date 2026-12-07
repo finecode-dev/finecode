@@ -7,7 +7,7 @@ import time
 import typing
 import uuid
 
-from fine_agent import backend_support, question_support
+from fine_agent import assistant_launch, backend_support, question_support
 from fine_agent.history_types import (
     AgentBackend,
     AgentRunObservation,
@@ -33,13 +33,14 @@ from fine_agent.session_support import (
     session_project_error,
     with_session,
 )
-from fine_agent.snapshot_stream import SnapshotStream
+from fine_agent.text_delta_stream import TextDeltaStream
 from finecode_extension_api import code_action
 from finecode_extension_api.interfaces import (
     icommandrunner,
     ilogger,
     iprojectactionrunner,
     iprojectinfoprovider,
+    isetupinstallations,
     iuser_messenger,
     iuserprompt,
 )
@@ -203,6 +204,10 @@ class _ClaudeRunSettings:
     may_ask_questions: bool = False
 
 
+class _SpawnSetupError(Exception):
+    """The installations record refused a run; the message is the failure text."""
+
+
 def _unknown_provenance() -> UsageProvenance:
     return UsageProvenance(
         token_source=UsageSource.UNKNOWN,
@@ -250,11 +255,10 @@ class ClaudeCodeAgentHandler(
     *not* sufficient for success. The outcome is decided from the `result`
     frame; the exit code only adds to it.
 
-    One complete snapshot is sent per assistant frame, with no time-driven
-    flush (i = infinity). For M assistant messages over T seconds, at most
-    M + ceil(T / i) + 1, or M + 1, partials are sent. Snapshot text across
-    those hops is bounded by that count times the longest snapshot; terminal
-    fields are not part of this bound.
+    One delta is sent per assistant frame, with no time-driven flush
+    (i = infinity). For M assistant messages over T seconds, at most
+    M + 1 partials are sent. Each partial carries only new text; the final
+    result stays the return value.
     """
 
     def __init__(
@@ -265,6 +269,7 @@ class ClaudeCodeAgentHandler(
         user_messenger: iuser_messenger.IUserMessenger,
         project_info_provider: iprojectinfoprovider.IProjectInfoProvider,
         user_prompt: iuserprompt.IUserPrompt,
+        installations: isetupinstallations.ISetupInstallations,
     ) -> None:
         self.config = config
         self.logger = logger
@@ -272,57 +277,94 @@ class ClaudeCodeAgentHandler(
         self.user_messenger = user_messenger
         self.project_info_provider = project_info_provider
         self.user_prompt = user_prompt
+        self.installations = installations
+
+    def _spawn_options(self, project_dir: pathlib.Path) -> backend_support.SpawnOptions:
+        """Build the spawn options from the installations record.
+
+        Raises :class:`_SpawnSetupError` with the display text when the run
+        cannot start (an escaping home, a missing executable, a stale
+        record, or an unreadable record).
+        """
+        try:
+            return backend_support.assistant_spawn_options(
+                "claude", self.installations, self.command_runner, project_dir
+            )
+        except (
+            assistant_launch.AssistantStartRefused,
+            assistant_launch.AssistantNotInstalled,
+            assistant_launch.InstallationsRecordChanged,
+            isetupinstallations.InstallationsRecordError,
+        ) as error:
+            raise _SpawnSetupError(str(error)) from error
+
+    async def _pre_spawn_failure(
+        self, error: str, payload: RunAgentTaskRunPayload
+    ) -> RunAgentTaskRunResult:
+        """A failure before any native process was started.
+
+        With capture, the run carries an unavailable observation, versioned
+        by the backend probe, naming why no session was started.
+        """
+        result = RunAgentTaskRunResult(
+            status=AgentRunStatus.FAILED, error=error, duration_sec=0.0
+        )
+        if payload.capture_history:
+            observation = _pre_session_observation(["no native session was available"])
+            version, version_gap = await self._probe_backend_version()
+            gaps = [*observation.gaps]
+            if version_gap is not None:
+                gaps.append(version_gap)
+            observation = dataclasses.replace(
+                observation, backend_version=version, gaps=gaps
+            )
+            result = dataclasses.replace(result, observation=observation)
+        return result
 
     async def run(
         self,
         payload: RunAgentTaskRunPayload,
         run_context: RunAgentTaskRunContext,
     ) -> RunAgentTaskRunResult:
-        snapshots = SnapshotStream(
+        stream = TextDeltaStream(
             run_context.partial_result_sender,
             min_interval_sec=None,
-            logger=self.logger,
         )
-        result = await self._run_with_snapshots(payload, run_context, snapshots)
-        return await snapshots.finish(result)
+        result = await self._run_with_snapshots(payload, run_context, stream)
+        await stream.flush()
+        return result
 
     async def _run_with_snapshots(
         self,
         payload: RunAgentTaskRunPayload,
         run_context: RunAgentTaskRunContext,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
     ) -> RunAgentTaskRunResult:
         if payload.continue_session is not None:
-            return await self._run_continuation(payload, run_context, snapshots)
+            return await self._run_continuation(payload, run_context, stream)
         settings = self._resolve(payload.profile)
         if isinstance(settings, str):
             # Fail before spawning anything: an unknown profile is a
             # configuration error, not a run that got partway.
-            result = RunAgentTaskRunResult(
-                status=AgentRunStatus.FAILED, error=settings, duration_sec=0.0
-            )
-            if payload.capture_history:
-                observation = _pre_session_observation(
-                    ["no native session was available"]
-                )
-                version, version_gap = await self._probe_backend_version()
-                gaps = [*observation.gaps]
-                if version_gap is not None:
-                    gaps.append(version_gap)
-                observation = dataclasses.replace(
-                    observation, backend_version=version, gaps=gaps
-                )
-                result = dataclasses.replace(result, observation=observation)
-            return result
+            return await self._pre_spawn_failure(settings, payload)
         start = await self._question_start(payload, settings)
         if start.mode is question_support.AgentQuestionMode.REFUSED:
             return self._refused_at_question_start(payload, start.refusal_error)
+        project_dir = self.project_info_provider.get_current_project_dir_path()
+        try:
+            options = self._spawn_options(project_dir)
+        except _SpawnSetupError as error:
+            return await self._pre_spawn_failure(str(error), payload)
         command = self._build_command(
             settings,
             payload.output_schema,
             questions=start.mode is question_support.AgentQuestionMode.WITH_QUESTIONS,
+            executable=options.executable,
         )
-        project_dir = self.project_info_provider.get_current_project_dir_path()
+        for warning in options.warnings:
+            self.logger.warning(warning)
+        command = [*command, *options.extra_args]
+        spawn_env = dict(options.env) if options.env is not None else None
         self.logger.debug(f"Starting claude: {command!r} in {project_dir}")
 
         started = time.monotonic()
@@ -330,6 +372,7 @@ class ClaudeCodeAgentHandler(
             process = await self.command_runner.start_long_running(
                 command,
                 cwd=project_dir,
+                env=spawn_env,
                 # claude runs tools of its own, so tearing it down has to reach them
                 # too -- otherwise an abandoned run leaves a subtree editing the
                 # project after this handler has returned.
@@ -340,24 +383,9 @@ class ClaudeCodeAgentHandler(
             # (on Windows) a shim refusing an argument cmd.exe would
             # reinterpret. A settled-with-error result is still a structured
             # one a caller can read.
-            result = RunAgentTaskRunResult(
-                status=AgentRunStatus.FAILED,
-                error=backend_support.spawn_error(command[0], error),
-                duration_sec=0.0,
+            return await self._pre_spawn_failure(
+                backend_support.spawn_error(command[0], error), payload
             )
-            if payload.capture_history:
-                observation = _pre_session_observation(
-                    ["no native session was available"]
-                )
-                version, version_gap = await self._probe_backend_version()
-                gaps = [*observation.gaps]
-                if version_gap is not None:
-                    gaps.append(version_gap)
-                observation = dataclasses.replace(
-                    observation, backend_version=version, gaps=gaps
-                )
-                result = dataclasses.replace(result, observation=observation)
-            return result
 
         return await self._settle_spawned_run(
             payload,
@@ -367,7 +395,7 @@ class ClaudeCodeAgentHandler(
             settings,
             project_dir,
             started,
-            snapshots,
+            stream,
             questions=start.mode is question_support.AgentQuestionMode.WITH_QUESTIONS,
         )
 
@@ -380,7 +408,7 @@ class ClaudeCodeAgentHandler(
         settings: _ClaudeRunSettings,
         project_dir: pathlib.Path,
         started: float,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
         questions: bool = False,
     ) -> RunAgentTaskRunResult:
         try:
@@ -390,7 +418,7 @@ class ClaudeCodeAgentHandler(
                 process,
                 command,
                 settings,
-                snapshots,
+                stream,
                 project_dir,
                 questions,
             )
@@ -463,7 +491,7 @@ class ClaudeCodeAgentHandler(
         self,
         payload: RunAgentTaskRunPayload,
         run_context: RunAgentTaskRunContext,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
     ) -> RunAgentTaskRunResult:
         ref = payload.continue_session
         assert ref is not None
@@ -496,10 +524,11 @@ class ClaudeCodeAgentHandler(
             usage_provenance=_unknown_provenance(),
             gaps=[],
         )
+        lookup_root = claude_code_history.claude_config_root()
         observation = await asyncio.to_thread(
             claude_code_history.locate_claude_history,
             lookup_state,
-            claude_code_history.claude_config_root(),
+            lookup_root,
         )
         main = next(
             (f for f in observation.files if f.role is NativeHistoryRole.MAIN),
@@ -546,18 +575,28 @@ class ClaudeCodeAgentHandler(
         if start.mode is question_support.AgentQuestionMode.REFUSED:
             return self._refused_at_question_start(payload, start.refusal_error)
 
+        try:
+            options = self._spawn_options(project_dir)
+        except _SpawnSetupError as error:
+            return self._continuation_failure(payload, str(error), started)
         command = self._build_command(
             settings,
             payload.output_schema,
             continue_session=ref,
             questions=start.mode is question_support.AgentQuestionMode.WITH_QUESTIONS,
+            executable=options.executable,
         )
+        for warning in options.warnings:
+            self.logger.warning(warning)
+        command = [*command, *options.extra_args]
+        spawn_env = dict(options.env) if options.env is not None else None
         self.logger.debug(f"Continuing claude: {command!r} in {project_dir}")
 
         try:
             process = await self.command_runner.start_long_running(
                 command,
                 cwd=project_dir,
+                env=spawn_env,
                 new_process_group=True,
             )
         except icommandrunner.CommandStartError as error:
@@ -580,7 +619,7 @@ class ClaudeCodeAgentHandler(
             settings,
             project_dir,
             started,
-            snapshots,
+            stream,
             questions=start.mode is question_support.AgentQuestionMode.WITH_QUESTIONS,
         )
 
@@ -591,7 +630,7 @@ class ClaudeCodeAgentHandler(
         process: icommandrunner.IAsyncProcess,
         command: list[str],
         settings: _ClaudeRunSettings,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
         project_dir: pathlib.Path,
         questions: bool = False,
     ) -> tuple[RunAgentTaskRunResult, ClaudeObservationState]:
@@ -600,13 +639,13 @@ class ClaudeCodeAgentHandler(
                 if questions:
                     clock = _QuestionClock()
                     drive = self._drive_questions(
-                        process, payload.prompt, progress, snapshots, clock
+                        process, payload.prompt, progress, stream, clock
                     )
                     result, observation_state = await self._run_with_movable_budget(
                         drive, settings, clock, process
                     )
                 else:
-                    drive = self._drive(process, payload.prompt, progress, snapshots)
+                    drive = self._drive(process, payload.prompt, progress, stream)
                     result, observation_state = await asyncio.wait_for(
                         drive,
                         timeout=settings.settle_timeout_sec,
@@ -758,7 +797,7 @@ class ClaudeCodeAgentHandler(
         process: icommandrunner.IAsyncProcess,
         prompt: str,
         progress: code_action.ProgressContext,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
     ) -> tuple[RunAgentTaskRunResult, ClaudeObservationState]:
         # Subscribe before prompting. The stream replays anything produced
         # earlier, so this is not load-bearing -- it just keeps the order on the
@@ -816,7 +855,8 @@ class ClaudeCodeAgentHandler(
 
             if event == claude_code_stream.ClaudeEvent.ASSISTANT:
                 turns += 1
-                streamed.append(claude_code_stream.assistant_text(frame))
+                text = claude_code_stream.assistant_text(frame)
+                streamed.append(text)
                 # Tool names, never the model's own text (R-304): that text is
                 # result data and belongs in `output`.
                 tools = claude_code_stream.assistant_tool_names(frame)
@@ -824,7 +864,8 @@ class ClaudeCodeAgentHandler(
                     await progress.report(f"Tool: {tool}")
                 if not tools:
                     await progress.report(f"Turn {turns}")
-                await snapshots.update("".join(streamed), message_end=True)
+                await stream.append(text)
+                await stream.end_message()
                 continue
 
             if event == claude_code_stream.ClaudeEvent.RESULT:
@@ -885,7 +926,7 @@ class ClaudeCodeAgentHandler(
         process: icommandrunner.IAsyncProcess,
         prompt: str,
         progress: code_action.ProgressContext,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
         clock: _QuestionClock,
     ) -> tuple[RunAgentTaskRunResult, ClaudeObservationState]:
         """Drive a run that routes permission prompts to the run's person."""
@@ -995,7 +1036,8 @@ class ClaudeCodeAgentHandler(
                     continue
                 if event == claude_code_stream.ClaudeEvent.ASSISTANT:
                     turns += 1
-                    streamed.append(claude_code_stream.assistant_text(frame))
+                    text = claude_code_stream.assistant_text(frame)
+                    streamed.append(text)
                     for tool_use_id in claude_code_stream.tool_use_ids(frame):
                         if tool_use_id not in tool_use_seen:
                             tool_use_seen.add(tool_use_id)
@@ -1005,7 +1047,8 @@ class ClaudeCodeAgentHandler(
                         await progress.report(f"Tool: {tool}")
                     if not tools:
                         await progress.report(f"Turn {turns}")
-                    await snapshots.update("".join(streamed), message_end=True)
+                    await stream.append(text)
+                    await stream.end_message()
                     continue
                 if event == claude_code_stream.ClaudeEvent.USER:
                     for result_id in claude_code_stream.tool_result_ids(frame):
@@ -1559,12 +1602,14 @@ class ClaudeCodeAgentHandler(
             result = dataclasses.replace(result, observation=observation)
         return result
 
-    def _executable(self) -> list[str]:
+    def _executable(self, executable: pathlib.Path | None = None) -> list[str]:
         """The program and fixed arguments, before the mode and run flags.
 
         A seam for tests: the fake swaps this rather than `_build_command`, so
         the flags under test are still assembled by the production code.
         """
+        if executable is not None:
+            return [str(executable)]
         return ["claude"]
 
     def _build_command(
@@ -1574,11 +1619,12 @@ class ClaudeCodeAgentHandler(
         *,
         continue_session: AgentSessionRef | None = None,
         questions: bool = False,
+        executable: pathlib.Path | None = None,
     ) -> list[str]:
         # `--verbose` is not optional: the CLI rejects `stream-json` output in
         # print mode without it.
         parts = [
-            *self._executable(),
+            *self._executable(executable),
             "--print",
             "--output-format",
             "stream-json",
@@ -1607,19 +1653,23 @@ class ClaudeCodeAgentHandler(
             parts += ["--effort", settings.thinking]
         if self.config.permission_mode is not None:
             parts += ["--permission-mode", self.config.permission_mode]
+        disallowed = list(
+            dict.fromkeys(
+                [
+                    *(self.config.disallowed_tools or []),
+                    backend_support.CLAUDE_ENTER_WORKTREE_TOOL,
+                ]
+            )
+        )
         if continue_session is not None:
             # A resumed run must name its tool lists explicitly: omitting
             # them would silently restore whatever the saved session allowed.
             parts += ["--allowed-tools", *(self.config.allowed_tools or [""])]
-            parts += [
-                "--disallowed-tools",
-                *(self.config.disallowed_tools or [""]),
-            ]
+            parts += ["--disallowed-tools", *disallowed]
         else:
             if self.config.allowed_tools:
                 parts += ["--allowed-tools", *self.config.allowed_tools]
-            if self.config.disallowed_tools:
-                parts += ["--disallowed-tools", *self.config.disallowed_tools]
+            parts += ["--disallowed-tools", *disallowed]
         if self.config.append_system_prompt is not None:
             parts += ["--append-system-prompt", self.config.append_system_prompt]
         if self.config.max_budget_usd is not None:
@@ -1657,9 +1707,8 @@ class ClaudeCodeAgentHandler(
         result: RunAgentTaskRunResult,
         state: ClaudeObservationState,
     ) -> RunAgentTaskRunResult:
-        observation = claude_code_history.locate_claude_history(
-            state, claude_code_history.claude_config_root()
-        )
+        native_root = claude_code_history.claude_config_root()
+        observation = claude_code_history.locate_claude_history(state, native_root)
         version, version_gap = await self._probe_backend_version()
         gaps = [*observation.gaps]
         if version_gap is not None:

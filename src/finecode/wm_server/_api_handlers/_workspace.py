@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import pathlib
+import sys
 
 from loguru import logger
 
@@ -13,6 +14,7 @@ from finecode.wm_server._api_handlers._helpers import (
     _project_to_dict,
 )
 from finecode.wm_server.runner import wm_bridge
+from finecode_common import env_layout
 
 
 async def _handle_list_projects(
@@ -134,6 +136,17 @@ async def _handle_add_dir(
         params = params or {}
         dir_path = pathlib.Path(params["dirPath"])
         start_runners: bool = params.get("startRunners", True)
+        # another workspace of the same layout refuses first,
+        # then a broken or foreign managed declaration refuses
+        # before the dir is tracked, so no runner ever starts from it.
+        try:
+            env_layout.refuse_other_workspace(dir_path, pathlib.Path(sys.prefix))
+        except env_layout.DeclarationRefused as exc:
+            raise ValueError(f"{exc.case}: {exc.message}") from None
+        try:
+            env_layout.find_layout(dir_path)
+        except env_layout.DeclarationRefused as exc:
+            raise ValueError(f"{exc.case}: {exc.message}") from None
         initialize_all_handlers: bool = params.get("initializeAllHandlers", True)
         projects_filter: set[str] | None = (
             set(params["projects"]) if params.get("projects") else None
@@ -469,6 +482,12 @@ async def _handle_prepare_envs(
     dir_path_str = params.get("dirPath")
     if not dir_path_str:
         raise ValueError("dirPath parameter is required")
+    try:
+        env_layout.refuse_other_workspace(
+            pathlib.Path(dir_path_str), pathlib.Path(sys.prefix)
+        )
+    except env_layout.DeclarationRefused as exc:
+        raise ValueError(f"{exc.case}: {exc.message}") from None
     recreate: bool = params.get("recreate", False)
     env_names: list[str] | None = params.get("envNames")
     project_names: list[str] | None = params.get("projectNames")

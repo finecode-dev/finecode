@@ -9,10 +9,10 @@ from finecode_extension_api import service
 from finecode_extension_api.code_action import ItemCoverage
 from finecode_extension_api.resource_uri import ResourceUri
 
-from fine_inspect_code.diagnostic_types import Diagnostic, RatchetTarget
+from fine_inspect_code.diagnostic_types import Diagnostic
 from fine_inspect_code.ratchet_matching import RatchetOutcome, RatchetScope
 
-__all__ = ["DiagnosticsRatchetSettings", "IDiagnosticsRatchet", "RatchetTarget"]
+__all__ = ["DiagnosticsRatchetSettings", "IDiagnosticsRatchet"]
 
 
 @dataclasses.dataclass

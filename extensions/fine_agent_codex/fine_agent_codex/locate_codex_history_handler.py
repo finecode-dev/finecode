@@ -12,6 +12,7 @@ from fine_agent.locate_agent_history_action import (
     LocateAgentHistoryRunResult,
 )
 from finecode_extension_api import code_action
+from finecode_extension_api.interfaces import isetupinstallations
 
 from fine_agent_codex import codex_history
 from fine_agent_codex.codex_history import CodexObservationState
@@ -38,8 +39,13 @@ class LocateCodexHistoryHandler(
     FineCode, so no usage was observed: provenance is unknown.
     """
 
-    def __init__(self, config: LocateCodexHistoryHandlerConfig) -> None:
+    def __init__(
+        self,
+        config: LocateCodexHistoryHandlerConfig,
+        installations: isetupinstallations.ISetupInstallations,
+    ) -> None:
         self._config = config
+        self._installations = installations
 
     async def run(
         self,

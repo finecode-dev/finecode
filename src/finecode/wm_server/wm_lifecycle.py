@@ -19,6 +19,8 @@ import typing
 from filelock import FileLock
 from loguru import logger
 
+from finecode_common import env_layout, workspace_environment
+
 NO_CLIENT_TIMEOUT_SECONDS = 30
 STARTUP_LOCK_FILENAME = "wm_start.lock"
 STARTUP_READY_TIMEOUT_SECONDS = 10.0
@@ -96,9 +98,28 @@ def ensure_running(
     A server that is already listening is left alone, whatever settings it was
     started with — this ensures *a* server, not one configured like this.
     """
+    # A removal marker names this workspace: refuse before the startup lock
+    # is taken (taking it creates the cache directory) and again inside the
+    # lock, catching a marker written between the two checks.
+    env_layout.refuse_wm_start_if_removing(pathlib.Path(sys.prefix))
     with _startup_lock():
+        env_layout.refuse_wm_start_if_removing(pathlib.Path(sys.prefix))
         if is_running():
             return
+        # In a managed workspace the spawned WM gets exactly the defined
+        # environment. Built here, after the running check, so attaching to
+        # a live server never builds; a refusal propagates and nothing
+        # is spawned.
+        defined_environment: dict[str, str] | None = None
+        interpreter_ref = env_layout.workspace_of_interpreter(
+            pathlib.Path(sys.prefix)
+        )
+        if interpreter_ref is not None:
+            defined_environment = (
+                workspace_environment.build_workspace_environment(
+                    interpreter_ref.wrapper
+                )
+            )
 
         python_cmd = sys.executable
         stderr_path = startup_stderr_log_path()
@@ -116,18 +137,22 @@ def ensure_running(
             command.append(f"--disconnect-timeout={disconnect_timeout}")
         if wal_enabled:
             command.append("--wal")
+        if defined_environment is not None:
+            command.append("--environment-applied")
+        popen_kwargs: dict[str, typing.Any] = {
+            "cwd": str(workdir),
+            "stdout": subprocess.DEVNULL,
+            # Own session: the shared server must outlive whichever client
+            # happened to start it, so it must not take that client's
+            # signals. The disconnect timer is what keeps it from becoming
+            # an orphan.
+            "start_new_session": True,
+        }
+        if defined_environment is not None:
+            popen_kwargs["env"] = defined_environment
         with open(stderr_path, "w") as stderr_file:
-            subprocess.Popen(
-                command,
-                cwd=str(workdir),
-                stdout=subprocess.DEVNULL,
-                stderr=stderr_file,
-                # Own session: the shared server must outlive whichever client
-                # happened to start it, so it must not take that client's
-                # signals. The disconnect timer is what keeps it from becoming
-                # an orphan.
-                start_new_session=True,
-            )
+            popen_kwargs["stderr"] = stderr_file
+            subprocess.Popen(command, **popen_kwargs)
 
         # Keep the lock until the spawned server is observable via discovery and
         # TCP probe so competing callers do not start a duplicate process.
@@ -186,6 +211,7 @@ def start_own_server(
     ``wait_until_ready_from_file()`` to obtain the port and connect.
     The server auto-stops after the client disconnects.
     """
+    env_layout.refuse_wm_start_if_removing(pathlib.Path(sys.prefix))
     if port_file is None:
         fd, port_file_str = tempfile.mkstemp(suffix=".finecode_port")
         os.close(fd)
@@ -198,6 +224,14 @@ def start_own_server(
     # first (there `_startup_lock()` creates it as a side effect before the
     # log file is opened) — on a first-ever start in this venv it is missing.
     stderr_path.parent.mkdir(parents=True, exist_ok=True)
+    # A managed dedicated WM gets exactly the defined environment; a
+    # refusal propagates and nothing is spawned.
+    defined_environment: dict[str, str] | None = None
+    interpreter_ref = env_layout.workspace_of_interpreter(pathlib.Path(sys.prefix))
+    if interpreter_ref is not None:
+        defined_environment = workspace_environment.build_workspace_environment(
+            interpreter_ref.wrapper
+        )
     logger.info(f"Starting dedicated FineCode WM server in {workdir}")
     command = [
         sys.executable,
@@ -211,6 +245,8 @@ def start_own_server(
     ]
     if wal_enabled:
         command.append("--wal")
+    if defined_environment is not None:
+        command.append("--environment-applied")
 
     # No own session, unlike `ensure_running`: a dedicated server belongs to
     # exactly one client and is reachable only through that client's port file,
@@ -218,13 +254,15 @@ def start_own_server(
     # captured to a file (not DEVNULL'd) so a crash before the server's own
     # logger is initialized is not silently lost — see `wait_until_ready_from_file`,
     # whose error message points here.
+    popen_kwargs: dict[str, typing.Any] = {
+        "cwd": str(workdir),
+        "stdout": subprocess.DEVNULL,
+    }
+    if defined_environment is not None:
+        popen_kwargs["env"] = defined_environment
     with open(stderr_path, "w") as stderr_file:
-        subprocess.Popen(
-            command,
-            cwd=str(workdir),
-            stdout=subprocess.DEVNULL,
-            stderr=stderr_file,
-        )
+        popen_kwargs["stderr"] = stderr_file
+        subprocess.Popen(command, **popen_kwargs)
     return port_file
 
 

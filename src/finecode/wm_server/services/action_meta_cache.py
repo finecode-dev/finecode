@@ -389,6 +389,7 @@ async def resolve_unresolved(
         with contextlib.suppress(KeyError, ValueError):
             action.scope = domain.ActionScope(meta["scope"])
         action.runs_concurrently = bool(meta.get("runs_concurrently", False))
+        action.separate_partial_type = bool(meta.get("separatePartialType", False))
         action.meta_from_cache = True
         applied += 1
     if applied:

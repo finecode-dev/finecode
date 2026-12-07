@@ -2,6 +2,8 @@ import re
 import sys
 from pathlib import Path
 
+from finecode_common import env_layout
+
 # Matches the standard `python -m venv` / virtualenv activate script:
 #   VIRTUAL_ENV='/abs/path/.venvs/dev'
 _VIRTUAL_ENV_POSIX_RE = re.compile(
@@ -22,8 +24,9 @@ _VIRTUAL_ENV_WIN_RE = re.compile(
 
 
 def get_venv_dir_path(project_path: Path, env_name: str) -> Path:
-    venv_dir_path = project_path / ".venvs" / env_name
-    return venv_dir_path
+    # the WM resolves each address once through the managed
+    # layout resolver. Unmanaged workspaces keep today's spelling.
+    return env_layout.env_address(project_path, env_name)
 
 
 class VenvRelocatedError(ValueError):

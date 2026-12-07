@@ -195,6 +195,7 @@ def _resume(
         record: dict[str, Any] = {
             "argv": rest,
             "cwd": os.getcwd(),
+            "env": dict(os.environ),
             "prompt": prompt,
             "schema": schema,
             "schema_path": schema_path,
@@ -317,6 +318,7 @@ def main() -> int:
         record: dict[str, Any] = {
             "argv": rest,
             "cwd": os.getcwd(),
+            "env": dict(os.environ),
             "prompt": prompt,
             "schema": schema,
             "schema_path": schema_path,

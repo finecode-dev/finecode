@@ -433,13 +433,12 @@ async def test_partial_results_are_not_previewed_when_stderr_is_not_a_terminal(
     assert "final answer" in captured.out
 
 
-async def test_cumulative_previews_print_only_the_new_text_under_one_label(
+async def test_unmarked_preview_that_starts_with_the_previous_text_prints_whole(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A snapshot that extends the previous one adds only its new part; a
-    single project's stream is headed once, not before every snapshot."""
+    """An extended preview repeats the whole text so no earlier line is lost."""
     client = _FakeApiClient(
         [_action("run agent task", "pkg.RunAgentTask", "project")], tmp_path
     )
@@ -453,7 +452,7 @@ async def test_cumulative_previews_print_only_the_new_text_under_one_label(
                 }
             },
         }
-        for text in ("one", "one two", "one two", "one two three")
+        for text in ("a.py: OK", "a.py: OK\nb.py: 1 error")
     ]
 
     monkeypatch.setattr(run_cmd.sys.stderr, "isatty", lambda: True)
@@ -467,9 +466,45 @@ async def test_cumulative_previews_print_only_the_new_text_under_one_label(
 
     err = capsys.readouterr().err
     label = "-- preview: run agent task (" + str(tmp_path) + ") --"
-    assert err.count(label) == 1
-    assert err.count("one") == 1
-    assert err.index("one") < err.index(" two") < err.index(" three")
+    assert err.count(label) == 2
+    assert label + "\na.py: OK\nb.py: 1 error" in err
+
+
+async def test_identical_consecutive_unmarked_previews_both_print(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A repeated preview prints again so a watcher sees each arrival."""
+    client = _FakeApiClient(
+        [_action("run agent task", "pkg.RunAgentTask", "project")], tmp_path
+    )
+    client.partial_results_to_send = [
+        {
+            "project": str(tmp_path),
+            "results": {
+                "pkg.RunAgentTask": {
+                    "resultByFormat": {"string": text},
+                    "returnCode": 0,
+                }
+            },
+        }
+        for text in ("3 files unchanged.", "3 files unchanged.")
+    ]
+
+    monkeypatch.setattr(run_cmd.sys.stderr, "isatty", lambda: True)
+    await _run(
+        [_action("run agent task", "pkg.RunAgentTask", "project")],
+        names=["run agent task"],
+        monkeypatch=monkeypatch,
+        client=client,
+        workdir_path=tmp_path,
+    )
+
+    err = capsys.readouterr().err
+    label = "-- preview: run agent task (" + str(tmp_path) + ") --"
+    assert err.count(label) == 2
+    assert err.count("3 files unchanged.") == 2
 
 
 async def test_a_snapshot_that_does_not_extend_the_previous_one_is_printed_whole(

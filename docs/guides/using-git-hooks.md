@@ -8,7 +8,7 @@ Git hooks let you run automation at specific points in the Git workflow. FineCod
 python -m finecode run install_git_hooks
 ```
 
-This writes `.git/hooks/pre-commit` and makes it executable. The hook is a small Python script that calls `python -m finecode run --dev-env=git_hook precommit` at commit time.
+This writes `.git/hooks/pre-commit` and makes it executable. The hook is a small POSIX `sh` script. It runs the `dev_workspace` environment's interpreter (`.venvs/dev_workspace` relative to the repository root, or the absolute address in a managed workspace) with `-m finecode run --dev-env=git_hook precommit`. It needs no `python3` on `PATH`, and it blocks the commit naming the interpreter when that is missing. A hook installed by an earlier version keeps working; reinstall with `--force=true` to get the new form.
 
 If a pre-commit hook file already exists, the command skips it and warns you. To overwrite it:
 

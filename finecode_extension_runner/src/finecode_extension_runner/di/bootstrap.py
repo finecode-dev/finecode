@@ -19,8 +19,10 @@ from finecode_extension_api.interfaces import (  # idevenvinfoprovider,
     ifilemanager,
     iknowledgestore,
     ilogger,
+    imanagedenvlayout,
     iprojectactionrunner,
     iprojectinfoprovider,
+    isetupinstallations,
     iuser_messenger,
     iuserprompt,
     iworkslots,
@@ -33,6 +35,7 @@ from loguru import logger
 from finecode_extension_runner import (
     context,
     domain,
+    global_state,
     owned_commands,
     process_slots,
     service_config,
@@ -48,9 +51,11 @@ from finecode_extension_runner.impls import (  # dev_env_info_provider,
     inmemory_cache,
     knowledge_store,
     loguru_logger,
+    managed_env_layout,
     project_action_runner,
     project_info_provider,
     service_registry,
+    setup_installations,
     user_prompt,
     workspace_action_registry,
     workspace_action_runner,
@@ -203,6 +208,14 @@ def bootstrap(
         knowledge_store.KnowledgeStoreImpl(send_request_to_wm),
     )
     # registry.register_instance(idevenvinfoprovider.IDevEnvInfoProvider, dev_env_info_provider_instance)
+    registry.register_instance(
+        imanagedenvlayout.IManagedEnvLayout,
+        managed_env_layout.ManagedEnvLayout(),
+    )
+    registry.register_instance(
+        isetupinstallations.ISetupInstallations,
+        setup_installations.SetupInstallations(global_state.workspace_wrapper),
+    )
 
     registry.register_factory(
         iprojectinfoprovider.IProjectInfoProvider,
@@ -230,6 +243,8 @@ def bootstrap(
     svc_registry = service_registry.ServiceRegistry(
         di_registry=registry, config_resolver=config_resolver
     )
+    svc_registry.refuse_interface(imanagedenvlayout.IManagedEnvLayout)
+    svc_registry.refuse_interface(isetupinstallations.ISetupInstallations)
     _register_command_runner_service(service_declarations, svc_registry)
     _register_repository_credentials_provider_service(
         service_declarations, svc_registry
@@ -280,7 +295,7 @@ def _activate_extensions(
     for pkg_name in packages_to_activate:
         try:
             activator_cls = all_eps[pkg_name].load()
-            activator_cls(registry=svc_registry).activate()
+            activator_cls(registry=svc_registry.with_source(pkg_name)).activate()
             logger.debug(f"Activated extension '{pkg_name}'")
         # Entry-point loading imports a third-party extension package and
         # activate() is its code; the reachable exception set is open.
@@ -298,7 +313,7 @@ def _make_deferred_activator(
     def activate() -> None:
         try:
             activator_cls = ep.load()
-            activator_cls(registry=svc_registry).activate()
+            activator_cls(registry=svc_registry.with_source(pkg_name)).activate()
             logger.debug(f"On-demand activated extension '{pkg_name}'")
         # Entry-point loading imports a third-party extension package and
         # activate() is its code; the reachable exception set is open.
@@ -437,7 +452,7 @@ def _apply_user_service_config(
         try:
             interface = import_module_member_by_source_str(svc.interface)
             impl_cls = import_module_member_by_source_str(svc.source)
-            svc_registry.register_impl(interface, impl_cls)
+            svc_registry.with_source(svc.source).register_impl(interface, impl_cls)
             logger.trace(f"Configured service '{svc.source}' for '{svc.interface}'")
         # The imports execute user-configured modules' top-level code, so the
         # reachable exception set is open and not enumerable here.

@@ -22,7 +22,7 @@ if typing.TYPE_CHECKING:
 
     from finecode_knowledge.model.registry import SchemaRegistry
 
-__all__ = ["FactStore", "FieldValue"]
+__all__ = ["FactStore"]
 
 DEFAULT_UNIT_ID = "__all__"
 """Bucket unit for a provider that has not been broken down by source unit yet

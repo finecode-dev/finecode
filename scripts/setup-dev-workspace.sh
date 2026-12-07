@@ -6,7 +6,12 @@
 # Must be run from the repo root.
 set -eu
 
-VENV_DIR=".venvs/dev_workspace"
+# Every environment lives at its resolved address: in-source
+# `.venvs/dev_workspace` in an unmanaged checkout, outside the source root
+# in a managed one. `address` prints either way and exits non-zero on a
+# broken or foreign declaration, so with `set -eu` the seed refuses before
+# touching anything.
+VENV_DIR="$(python scripts/fc-env address . dev_workspace)"
 
 # venv layout differs on Windows (python.exe under Scripts/, not bin/); this script also
 # runs under Git Bash on GitHub Actions' windows-* runners, where `uname -s` reports
@@ -31,9 +36,21 @@ is_valid_venv() {
     "$VENV_PYTHON" -m finecode version >/dev/null 2>&1
 }
 
+is_managed() {
+    ! python -c "import sys; sys.path.insert(0, 'finecode_common/src'); from finecode_common import env_layout; sys.exit(0 if env_layout.find_layout('.') is None else 1)" 2>/dev/null
+}
+
 recreate_venv() {
     rm -rf "$VENV_DIR"
-    python -m venv "$VENV_DIR"
+    mkdir -p "$(dirname "$VENV_DIR")"
+    if is_managed; then
+        # ensurepip copies pip into the venv instead of hardlinking it from the
+        # uv cache, which the cache_reuse verify below rejects. Nothing uses
+        # this venv's pip: every install goes through uv.
+        python -m venv --without-pip "$VENV_DIR"
+    else
+        python -m venv "$VENV_DIR"
+    fi
 
     # Ensure expected uv version is present in pipx-managed tools.
     pipx install --force "uv==0.11.*"
@@ -42,7 +59,15 @@ recreate_venv() {
     # The editable package list is generated (not hand-maintained) so it can't go stale —
     # see list_dev_workspace_editables.py and docs/guides/developing-finecode.md#continuous-integration.
     EDITABLE_ARGS=$(python scripts/list_dev_workspace_editables.py)
-    uv pip install --python "$VENV_PYTHON" --group dev_workspace $EDITABLE_ARGS -e .
+    if ! is_managed; then
+        uv pip install --python "$VENV_PYTHON" --group dev_workspace $EDITABLE_ARGS -e .
+    else
+        # Managed: prove hardlink reuse of the shared uv cache around the install.
+        CACHE_DIR="$(uv cache dir)"
+        python finecode_common/src/finecode_common/cache_reuse.py probe --project-dir . --env-dir "$VENV_DIR" --cache-dir "$CACHE_DIR"
+        uv pip install --python "$VENV_PYTHON" --link-mode=hardlink --group dev_workspace $EDITABLE_ARGS -e .
+        python finecode_common/src/finecode_common/cache_reuse.py verify --project-dir . --env-dir "$VENV_DIR" --cache-dir "$CACHE_DIR"
+    fi
 
     # FINECODE_LOG_LEVEL is set by CI (INFO normally, DEBUG on a debug re-run); it is
     # unset in the devcontainer, where it falls back to INFO.

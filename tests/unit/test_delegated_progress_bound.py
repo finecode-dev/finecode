@@ -206,6 +206,8 @@ class _FakeBridgeCtx:
         self.partials = partials
         self.progress = progress
         self.responses = responses
+        # A result-typed slot decides no separate final.
+        self.slot_final: None = None
 
     def __aiter__(self) -> typing.AsyncIterator[dict]:
         return self.partials.__aiter__()
@@ -233,6 +235,8 @@ def _response(return_code: int = 0) -> typing.Any:
             self.status = "streamed"
             self.result_by_format: dict[str, dict] = {}
             self.return_code = return_code
+            self.separate_partial_type = False
+            self.final_outcome = None
 
     return _Resp()
 

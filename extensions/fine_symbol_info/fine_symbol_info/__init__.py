@@ -1,23 +1,12 @@
-from fine_symbol_info.definition_dispatch_handler import (
-    DefinitionDispatchHandler,
-    DefinitionDispatchHandlerConfig,
-)
+from fine_symbol_info.definition_dispatch_handler import DefinitionDispatchHandler
 from fine_symbol_info.document_highlight_dispatch_handler import (
     DocumentHighlightDispatchHandler,
-    DocumentHighlightDispatchHandlerConfig,
 )
-from fine_symbol_info.hover_dispatch_handler import (
-    HoverDispatchHandler,
-    HoverDispatchHandlerConfig,
-)
+from fine_symbol_info.hover_dispatch_handler import HoverDispatchHandler
 from fine_symbol_info.implementation_dispatch_handler import (
     ImplementationDispatchHandler,
-    ImplementationDispatchHandlerConfig,
 )
-from fine_symbol_info.references_dispatch_handler import (
-    ReferencesDispatchHandler,
-    ReferencesDispatchHandlerConfig,
-)
+from fine_symbol_info.references_dispatch_handler import ReferencesDispatchHandler
 from fine_symbol_info.text_document_definition_action import (
     DefinitionPayload,
     DefinitionResult,
@@ -50,28 +39,22 @@ from fine_symbol_info.text_document_type_definition_action import (
 )
 from fine_symbol_info.type_definition_dispatch_handler import (
     TypeDefinitionDispatchHandler,
-    TypeDefinitionDispatchHandlerConfig,
 )
 
 __all__ = [
     "DefinitionDispatchHandler",
-    "DefinitionDispatchHandlerConfig",
     "DefinitionPayload",
     "DefinitionResult",
     "DocumentHighlightDispatchHandler",
-    "DocumentHighlightDispatchHandlerConfig",
     "DocumentHighlightPayload",
     "DocumentHighlightResult",
     "HoverDispatchHandler",
-    "HoverDispatchHandlerConfig",
     "HoverPayload",
     "HoverResult",
     "ImplementationDispatchHandler",
-    "ImplementationDispatchHandlerConfig",
     "ImplementationPayload",
     "ImplementationResult",
     "ReferencesDispatchHandler",
-    "ReferencesDispatchHandlerConfig",
     "ReferencesPayload",
     "ReferencesResult",
     "TextDocumentDefinitionAction",
@@ -81,7 +64,6 @@ __all__ = [
     "TextDocumentReferencesAction",
     "TextDocumentTypeDefinitionAction",
     "TypeDefinitionDispatchHandler",
-    "TypeDefinitionDispatchHandlerConfig",
     "TypeDefinitionPayload",
     "TypeDefinitionResult",
 ]

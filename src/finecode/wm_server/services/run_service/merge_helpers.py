@@ -27,16 +27,26 @@ async def merge_slot_results(
     ]
     if not counted_entries:
         return None
+    project_def = ws_context.ws_projects.get(project_path)
+    action_def = None
+    if isinstance(project_def, domain.CollectedProject):
+        action_def = next(
+            (a for a in project_def.actions if a.name == action_name), None
+        )
+    if action_def is not None and action_def.separate_partial_type:
+        raise ActionRunFailed(
+            "merge_slot_results called for separate-partial-type action "
+            f"'{action_name}' in project '{project_path}': partials of these "
+            "actions are never merged into a final result"
+        )
     if len(counted_entries) == 1:
         return strip_unrequested_formats(counted_entries[0], requested_formats)
 
-    project_def = ws_context.ws_projects.get(project_path)
     if not isinstance(project_def, domain.CollectedProject):
         raise ActionRunFailed(
             f"Cannot merge {len(counted_entries)} partial results for action "
             f"'{action_name}': project '{project_path}' has no collected actions"
         )
-    action_def = next((a for a in project_def.actions if a.name == action_name), None)
     if action_def is None:
         raise ActionRunFailed(
             f"Cannot merge partial results for action '{action_name}': "

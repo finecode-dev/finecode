@@ -11,11 +11,13 @@ from finecode.wm_server.config.read_configs import (
     merge_projects_configs,
     read_preset_config,
     read_project_config,
+    read_project_config_sources,
     read_project_user_config,
     read_wm_telemetry_config,
     read_workspace_extra_selection,
     resolve_interpreter_matrices,
     resolve_workspace_packages,
+    resolve_workspace_packages_install_exclude,
     resolve_workspace_packages_install_mode,
 )
 
@@ -589,6 +591,36 @@ def test_workspace_extra_selection_rejects_unknown_key(
     ws_context = context.WorkspaceContext(ws_dirs_paths=[tmp_path])
 
     with pytest.raises(config_models.ConfigurationError, match="presets"):
+        read_workspace_extra_selection(ws_context)
+
+
+def test_workspace_user_file_accepts_environment_and_installations(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Workspace user file with environment and installations tables still returns extras."""
+    _write_toml(
+        tmp_path / "finecode-workspace-user.toml",
+        'extras = { pkg = ["a"] }\n'
+        '[environment]\nLANG = "C.UTF-8"\n'
+        '[installations]\ndirectories = []\n'
+        'home = "/tmp/installation-home"\n',
+    )
+    ws_context = context.WorkspaceContext(ws_dirs_paths=[tmp_path])
+
+    assert read_workspace_extra_selection(ws_context) == {"pkg": ["a"]}
+
+
+def test_workspace_user_file_still_refuses_other_keys(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Keys other than extras, environment and installations still refuse."""
+    _write_toml(
+        tmp_path / "finecode-workspace-user.toml",
+        'extras = { pkg = ["a"] }\nother = 1\n',
+    )
+    ws_context = context.WorkspaceContext(ws_dirs_paths=[tmp_path])
+
+    with pytest.raises(config_models.ConfigurationError, match="other"):
         read_workspace_extra_selection(ws_context)
 
 
@@ -1612,3 +1644,312 @@ def test_workspace_packages_install_mode_exact_key_wins(
     _, ws_context = _discovered_project(tmp_path, "pkg")
 
     assert resolve_workspace_packages_install_mode(ws_context, "ci") == "editable"
+
+
+# ---------------------------------------------------------------------------
+# Unwrapped TOML sites: malformed and unreadable files raise ConfigurationError
+# ---------------------------------------------------------------------------
+
+
+def test_unwrapped_project_config_sources_malformed_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A broken project pyproject.toml fails workspace init with the file path."""
+    import tomllib
+
+    project, _ = _make_project(tmp_path, "pkg", '[project]\nname = "pkg"\n')
+    project.def_path.write_bytes(b"[bad toml\n")
+
+    with pytest.raises(config_models.ConfigurationError) as exc_info:
+        read_project_config_sources(project)
+
+    assert exc_info.value.message.startswith("Failed to parse ")
+    assert str(project.def_path) in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, tomllib.TOMLDecodeError)
+
+
+def test_unwrapped_project_config_sources_unreadable_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A deleted project pyproject.toml fails with the file path, not a bare OSError."""
+    project, _ = _make_project(tmp_path, "pkg", '[project]\nname = "pkg"\n')
+    project.def_path.unlink()
+
+    with pytest.raises(config_models.ConfigurationError) as exc_info:
+        read_project_config_sources(project)
+
+    assert exc_info.value.message.startswith("Failed to read ")
+    assert str(project.def_path) in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, OSError)
+
+
+def test_unwrapped_preset_config_malformed_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A broken preset.toml fails preset resolution with the file path."""
+    import tomllib
+
+    preset_path = tmp_path / "preset.toml"
+    preset_path.write_bytes(b"[bad toml\n")
+
+    with pytest.raises(config_models.ConfigurationError) as exc_info:
+        read_preset_config(preset_path, "pkg")
+
+    assert exc_info.value.message.startswith("Failed to parse ")
+    assert str(preset_path) in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, tomllib.TOMLDecodeError)
+
+
+def test_unwrapped_preset_config_unreadable_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A missing preset.toml under an editable-layout dir fails with the file path."""
+    fallback_dir = tmp_path / "fallback"
+    (fallback_dir / "pkg").mkdir(parents=True)
+    missing = fallback_dir / "pkg" / "preset.toml"
+    assert not missing.exists()
+
+    with pytest.raises(config_models.ConfigurationError) as exc_info:
+        read_preset_config(fallback_dir / "preset.toml", "pkg")
+
+    assert exc_info.value.message.startswith("Failed to read ")
+    assert str(missing) in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, OSError)
+
+
+def test_unwrapped_extra_gates_pyproject_malformed_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A broken sibling pyproject.toml fails extra-gate validation with its path."""
+    import tomllib
+
+    _write_toml(
+        tmp_path / "preset.toml",
+        '[tool.finecode.extra.lint_fix]\npresets = [{ source = "fine_lint_fix" }]\n',
+    )
+    pyproject_path = tmp_path / "pyproject.toml"
+    pyproject_path.write_bytes(b"[bad toml\n")
+
+    with pytest.raises(config_models.ConfigurationError) as exc_info:
+        read_preset_config(tmp_path / "preset.toml", "pkg")
+
+    assert exc_info.value.message.startswith("Failed to parse ")
+    assert str(pyproject_path) in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, tomllib.TOMLDecodeError)
+
+
+def test_unwrapped_extra_gates_pyproject_unreadable_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An unreadable sibling pyproject.toml fails with its path, not a bare OSError."""
+    _write_toml(
+        tmp_path / "preset.toml",
+        '[tool.finecode.extra.lint_fix]\npresets = [{ source = "fine_lint_fix" }]\n',
+    )
+    pyproject_path = tmp_path / "pyproject.toml"
+    _write_toml(
+        pyproject_path,
+        '[project]\nname = "pkg"\n[project.optional-dependencies]\nlint_fix = []\n',
+    )
+    pyproject_path.unlink()
+    pyproject_path.mkdir()
+
+    with pytest.raises(config_models.ConfigurationError) as exc_info:
+        read_preset_config(tmp_path / "preset.toml", "pkg")
+
+    assert exc_info.value.message.startswith("Failed to read ")
+    assert str(pyproject_path) in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, OSError)
+
+
+def test_unwrapped_workspace_packages_malformed_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A broken finecode-workspace.toml fails package resolution with its path."""
+    import tomllib
+
+    ws_config_path = tmp_path / "finecode-workspace.toml"
+    ws_config_path.write_bytes(b"[bad toml\n")
+    ws_context = context.WorkspaceContext(ws_dirs_paths=[tmp_path])
+
+    with pytest.raises(config_models.ConfigurationError) as exc_info:
+        resolve_workspace_packages(ws_context)
+
+    assert exc_info.value.message.startswith("Failed to parse ")
+    assert str(ws_config_path) in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, tomllib.TOMLDecodeError)
+
+
+def test_unwrapped_workspace_packages_unreadable_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An unreadable finecode-workspace.toml fails with its path."""
+    ws_config_path = tmp_path / "finecode-workspace.toml"
+    ws_config_path.mkdir()
+    ws_context = context.WorkspaceContext(ws_dirs_paths=[tmp_path])
+
+    with pytest.raises(config_models.ConfigurationError) as exc_info:
+        resolve_workspace_packages(ws_context)
+
+    assert exc_info.value.message.startswith("Failed to read ")
+    assert str(ws_config_path) in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, OSError)
+
+
+def test_unwrapped_workspace_packages_extra_entry_malformed_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A broken extra entry pyproject.toml fails with the entry path."""
+    import tomllib
+
+    _write_toml(
+        tmp_path / "finecode-workspace.toml",
+        '[workspace.workspace_packages]\nall_projects = false\nextra = ["extpkg"]\n',
+    )
+    entry_pyproject = tmp_path / "extpkg" / "pyproject.toml"
+    entry_pyproject.parent.mkdir()
+    entry_pyproject.write_bytes(b"[bad toml\n")
+    ws_context = context.WorkspaceContext(ws_dirs_paths=[tmp_path])
+
+    with pytest.raises(config_models.ConfigurationError) as exc_info:
+        resolve_workspace_packages(ws_context)
+
+    assert exc_info.value.message.startswith("Failed to parse ")
+    assert str(entry_pyproject) in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, tomllib.TOMLDecodeError)
+
+
+def test_unwrapped_workspace_packages_extra_entry_unreadable_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An unreadable extra entry pyproject.toml fails with the entry path."""
+    _write_toml(
+        tmp_path / "finecode-workspace.toml",
+        '[workspace.workspace_packages]\nall_projects = false\nextra = ["extpkg"]\n',
+    )
+    entry_pyproject = tmp_path / "extpkg" / "pyproject.toml"
+    entry_pyproject.parent.mkdir()
+    entry_pyproject.mkdir()
+    ws_context = context.WorkspaceContext(ws_dirs_paths=[tmp_path])
+
+    with pytest.raises(config_models.ConfigurationError) as exc_info:
+        resolve_workspace_packages(ws_context)
+
+    assert exc_info.value.message.startswith("Failed to read ")
+    assert str(entry_pyproject) in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, OSError)
+
+
+def test_unwrapped_install_mode_malformed_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A broken finecode-workspace.toml fails install-mode resolution with its path."""
+    import tomllib
+
+    ws_config_path = tmp_path / "finecode-workspace.toml"
+    ws_config_path.write_bytes(b"[bad toml\n")
+    ws_context = context.WorkspaceContext(ws_dirs_paths=[tmp_path])
+
+    with pytest.raises(config_models.ConfigurationError) as exc_info:
+        resolve_workspace_packages_install_mode(ws_context, "local")
+
+    assert exc_info.value.message.startswith("Failed to parse ")
+    assert str(ws_config_path) in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, tomllib.TOMLDecodeError)
+
+
+def test_unwrapped_install_mode_unreadable_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An unreadable finecode-workspace.toml fails install-mode lookup with its path."""
+    ws_config_path = tmp_path / "finecode-workspace.toml"
+    ws_config_path.mkdir()
+    ws_context = context.WorkspaceContext(ws_dirs_paths=[tmp_path])
+
+    with pytest.raises(config_models.ConfigurationError) as exc_info:
+        resolve_workspace_packages_install_mode(ws_context, "local")
+
+    assert exc_info.value.message.startswith("Failed to read ")
+    assert str(ws_config_path) in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, OSError)
+
+
+def test_unwrapped_install_exclude_malformed_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A broken finecode-workspace.toml fails exclude resolution with its path."""
+    import tomllib
+
+    ws_config_path = tmp_path / "finecode-workspace.toml"
+    ws_config_path.write_bytes(b"[bad toml\n")
+    ws_context = context.WorkspaceContext(ws_dirs_paths=[tmp_path])
+
+    with pytest.raises(config_models.ConfigurationError) as exc_info:
+        resolve_workspace_packages_install_exclude(ws_context)
+
+    assert exc_info.value.message.startswith("Failed to parse ")
+    assert str(ws_config_path) in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, tomllib.TOMLDecodeError)
+
+
+def test_unwrapped_install_exclude_unreadable_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An unreadable finecode-workspace.toml fails exclude lookup with its path."""
+    ws_config_path = tmp_path / "finecode-workspace.toml"
+    ws_config_path.mkdir()
+    ws_context = context.WorkspaceContext(ws_dirs_paths=[tmp_path])
+
+    with pytest.raises(config_models.ConfigurationError) as exc_info:
+        resolve_workspace_packages_install_exclude(ws_context)
+
+    assert exc_info.value.message.startswith("Failed to read ")
+    assert str(ws_config_path) in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, OSError)
+
+
+def test_unwrapped_extra_selection_project_malformed_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A broken workspace project pyproject.toml fails selection validation with its path."""
+    import tomllib
+
+    project, ws_context = _make_project(tmp_path, "pkg", '[project]\nname = "pkg"\n')
+    ws_context.ws_projects[project.dir_path] = project
+    _write_toml(
+        tmp_path / "finecode-workspace-user.toml",
+        'extras = { pkg = ["lint_fix"] }\n',
+    )
+    project.def_path.write_bytes(b"[bad toml\n")
+
+    with pytest.raises(config_models.ConfigurationError) as exc_info:
+        read_workspace_extra_selection(ws_context)
+
+    assert exc_info.value.message.startswith("Failed to parse ")
+    assert str(project.def_path) in exc_info.value.message
+    assert str(tmp_path / "finecode-workspace-user.toml") not in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, tomllib.TOMLDecodeError)
+
+
+def test_unwrapped_extra_selection_project_unreadable_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A deleted workspace project pyproject.toml fails selection with its path."""
+    project, ws_context = _make_project(
+        tmp_path,
+        "pkg",
+        '[project]\nname = "pkg"\n[project.optional-dependencies]\nlint_fix = []\n',
+    )
+    ws_context.ws_projects[project.dir_path] = project
+    _write_toml(
+        tmp_path / "finecode-workspace-user.toml",
+        'extras = { pkg = ["lint_fix"] }\n',
+    )
+    project.def_path.unlink()
+
+    with pytest.raises(config_models.ConfigurationError) as exc_info:
+        read_workspace_extra_selection(ws_context)
+
+    assert exc_info.value.message.startswith("Failed to read ")
+    assert str(project.def_path) in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, OSError)

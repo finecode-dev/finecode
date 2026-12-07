@@ -254,21 +254,60 @@ class _PartialResultAccumulator:
         self,
         token: int | str | None = None,
         send_func: collections.abc.Callable[
-            [int | str, code_action.RunActionResult, list[str] | None],
+            [
+                int | str,
+                code_action.RunActionResult | code_action.RunActionPartialResult,
+                list[str] | None,
+            ],
             collections.abc.Awaitable[None],
         ]
         | None = None,
         result_formats: list[str] | None = None,
         observer: code_action.PartialResultSender | None = None,
+        action_name: str | None = None,
+        partial_result_type: type[code_action.RunActionPartialResult] | None = None,
+        # Carries handler sends plus the caller's sentinel marker, so the
+        # element type is genuinely open.
+        partial_result_queue: asyncio.Queue[typing.Any] | None = None,
     ) -> None:
         self._token = token
         self._send_func = send_func
         self.result_formats = result_formats
         self._observer = observer
+        self._action_name = action_name
+        self._partial_result_type = partial_result_type
+        self._partial_result_queue = partial_result_queue
         self.has_sent = False
         self.accumulated: code_action.RunActionResult | None = None
 
-    async def send(self, result: code_action.RunActionResult) -> None:
+    async def send(
+        self, result: code_action.RunActionResult | code_action.RunActionPartialResult
+    ) -> None:
+        if self._partial_result_type is not None:
+            if not isinstance(result, self._partial_result_type):
+                raise ActionFailedException(
+                    f"Action '{self._action_name}' sent invalid partial result of type "
+                    f"{_type_name(type(result))}: expected PARTIAL_RESULT_TYPE "
+                    f"{_type_name(self._partial_result_type)}; the value was not forwarded"
+                )
+            # Separate-type sends are a side stream: never folded into the
+            # final result. They go to the token sender and to the delegation
+            # queue as sent, in send order.
+            self.has_sent = True
+            if self._observer is not None:
+                await self._observer.send(result)
+            if self._send_func is not None:
+                assert self._token is not None
+                await self._send_func(self._token, result, self.result_formats)
+            if self._partial_result_queue is not None:
+                await self._partial_result_queue.put(result)
+            return
+        if isinstance(result, code_action.RunActionPartialResult):
+            raise ActionFailedException(
+                f"Action '{self._action_name}' sent partial result of type "
+                f"{_type_name(type(result))} but declares no PARTIAL_RESULT_TYPE; "
+                "the value was not forwarded"
+            )
         self.has_sent = True
         if self.accumulated is None:
             # The coalescer also retains this object (schedule_sending stores it
@@ -383,6 +422,169 @@ def _structure_payload(
         ) from exception
 
 
+def check_partial_type_names(
+    action_name: str,
+    declared: type[code_action.RunActionPartialResult] | None,
+    expected: str | None,
+) -> None:
+    """Shared core of the partial-type match.
+
+    ``declared`` is the child's declared separate type, ``expected`` the
+    parent's expectation as a qualified name (or None for result-typed).
+    A mismatch fails without running anything.
+    """
+    if expected is None:
+        if declared is not None:
+            raise ActionFailedException(
+                f"Action '{action_name}' declares PARTIAL_RESULT_TYPE "
+                f"{_type_name(declared)} but the caller expects a result-typed "
+                "action (partialTypeCheck.expected is None)"
+            )
+        return
+    if declared is None:
+        raise ActionFailedException(
+            f"Action '{action_name}' declares no PARTIAL_RESULT_TYPE but the "
+            f"caller expects partial result type {expected}"
+        )
+    names = {
+        f"{klass.__module__}.{klass.__qualname__}"
+        for klass in declared.__mro__
+        if isinstance(klass, type)
+        and issubclass(klass, code_action.RunActionPartialResult)
+        and klass is not code_action.RunActionPartialResult
+    }
+    if expected not in names:
+        raise ActionFailedException(
+            f"Action '{action_name}' declares PARTIAL_RESULT_TYPE "
+            f"{_type_name(declared)} which does not match the caller's expected "
+            f"partial result type {expected}"
+        )
+
+
+def _check_partial_type_check(
+    action: domain.ActionDeclaration,
+    action_exec_info: domain.ActionExecInfo,
+    check: schemas.PartialTypeCheck | None,
+) -> None:
+    """Enforce the caller's partial-type expectation before any handler runs."""
+    if check is None:
+        return
+    check_partial_type_names(
+        action.name, action_exec_info.partial_result_type, check.expected
+    )
+
+
+def _check_separate_result_type(
+    action_name: str,
+    result_type: type[code_action.RunActionResult] | None,
+    value: code_action.RunActionResult | None,
+    *,
+    source: str,
+) -> None:
+    """Fail a separate-type run whose value falls outside RESULT_TYPE.
+
+    A wrong-typed return or stop is a framework type error, not a value the
+    join may silently ignore. ``source`` names where the value came from.
+    """
+    if (
+        value is not None
+        and result_type is not None
+        and not isinstance(value, result_type)
+    ):
+        raise ActionFailedException(
+            f"Action '{action_name}' {source} invalid result "
+            f"of type {_type_name(type(value))}: expected RESULT_TYPE "
+            f"{_type_name(result_type)}"
+        )
+
+
+def _check_separate_returned_value(
+    action_name: str,
+    result_type: type[code_action.RunActionResult] | None,
+    handler_name: str,
+    value: code_action.RunActionResult | None,
+) -> None:
+    _check_separate_result_type(
+        action_name,
+        result_type,
+        value,
+        source=f"handler '{handler_name}' returned",
+    )
+
+
+FinalOutcomeKind = schemas.FinalOutcomeKind
+
+
+@dataclasses.dataclass
+class SeparateRunOutcome:
+    """What ``run_action`` returns for a separate-type action.
+
+    ``result`` is the final value for ``"stop"`` and ``"returned"``; it is
+    ``None`` if and only if ``kind`` is ``"none"``.
+    """
+
+    kind: FinalOutcomeKind
+    result: code_action.RunActionResult | None = None
+
+
+def _decide_separate_outcome(
+    action_name: str,
+    stops: list[code_action.RunActionResult],
+    action_result: code_action.RunActionResult | None,
+) -> SeparateRunOutcome:
+    """Apply ADR-0189's outcome order over one ER run, first match deciding."""
+    if len(stops) > 1:
+        raise ActionFailedException(
+            f"Action '{action_name}' stopped {len(stops)} times: a separate-type "
+            "action run must stop at most once"
+        )
+    if stops:
+        return SeparateRunOutcome(kind="stop", result=stops[0])
+    if action_result is not None:
+        return SeparateRunOutcome(kind="returned", result=action_result)
+    return SeparateRunOutcome(kind="none", result=None)
+
+
+def separate_outcome_to_value(
+    action_name: str, outcome: SeparateRunOutcome
+) -> code_action.RunActionResult:
+    """Turn a separate-type outcome into the in-process final value.
+
+    ``"none"`` raises ``ActionFailedException``; the other kinds return the value.
+    """
+    if outcome.kind == "none":
+        raise ActionFailedException(
+            f"Action '{action_name}' produced no final result: no handler returned "
+            "a value and the run did not stop"
+        )
+    assert outcome.result is not None
+    return outcome.result
+
+
+async def _flush_streaming_partials(
+    action_name: str,
+    partial_result_type: type[code_action.RunActionPartialResult] | None,
+) -> None:
+    """Flush the token sender's window, failing a separate-type run on send errors.
+
+    A render or serialization failure while flushing a separate-type partial
+    fails the run with ``ActionFailedException`` naming the action and the
+    partial type — including a failure the detached timer flush stashed for
+    this flush point. Result-typed runs re-raise unchanged.
+    """
+    try:
+        await partial_result_sender.send_all_immediately()
+    except ActionFailedException:
+        raise
+    except Exception as exception:
+        if partial_result_type is not None:
+            raise ActionFailedException(
+                f"Action '{action_name}' failed to send partial result of type "
+                f"{_type_name(partial_result_type)}: {exception}"
+            ) from exception
+        raise
+
+
 def set_partial_result_sender(send_func: typing.Callable) -> None:
     global partial_result_sender
     partial_result_sender = partial_result_sender_module.PartialResultSender(
@@ -478,7 +680,7 @@ async def run_action(
     progress_sender: code_action.ProgressSender | None = None,
     partial_result_observer: code_action.PartialResultSender | None = None,
     ledger_out: list[delegation_ledger.DelegationLedger] | None = None,
-) -> code_action.RunActionResult | None:
+) -> code_action.RunActionResult | SeparateRunOutcome | None:
     # design decisions:
     # - keep payload unchanged between all subaction runs.
     #   For intermediate data use run_context
@@ -532,6 +734,9 @@ async def run_action(
         # used e.g. by the test session to observe handler sends directly.
         observer=partial_result_observer,
         result_formats=result_formats,
+        action_name=action_def.name,
+        partial_result_type=action_exec_info.partial_result_type,
+        partial_result_queue=partial_result_queue,
     )
     context_sender: code_action.PartialResultSender = tracking_sender
 
@@ -577,6 +782,8 @@ async def run_action(
         run_context = AsyncPlaceholderContext()
 
     action_result: code_action.RunActionResult | None = initial_result
+    stops: list[code_action.RunActionResult] = []
+    separate_outcome: SeparateRunOutcome | None = None
     if initial_result is not None:
         run_context_info.update(initial_result)
 
@@ -633,23 +840,36 @@ async def run_action(
                     )
                     handler_results: list[code_action.RunActionResult | None] = []
                     for handler in action_def.handlers:
-                        handler_result = await execute_action_handler(
-                            action_name=action_def.name,
-                            handler=handler,
-                            payload=payload,
-                            run_context=run_context_instance,
-                            run_id=run_id,
-                            action_cache=action_cache,
-                            action_exec_info=action_exec_info,
-                            runner_context=runner_context,
-                            partial_result_token=partial_result_token,
-                            wal_run_id=wal_run_id,
-                            traceparent=traceparent,
-                            trigger=meta.trigger,
-                            dev_env=meta.dev_env,
-                            tracking_sender=tracking_sender,
-                            partial_result_queue=partial_result_queue,
-                        )
+                        try:
+                            handler_result = await execute_action_handler(
+                                action_name=action_def.name,
+                                handler=handler,
+                                payload=payload,
+                                run_context=run_context_instance,
+                                run_id=run_id,
+                                action_cache=action_cache,
+                                action_exec_info=action_exec_info,
+                                runner_context=runner_context,
+                                partial_result_token=partial_result_token,
+                                wal_run_id=wal_run_id,
+                                traceparent=traceparent,
+                                trigger=meta.trigger,
+                                dev_env=meta.dev_env,
+                                tracking_sender=tracking_sender,
+                                partial_result_queue=partial_result_queue,
+                            )
+                        except code_action.StopActionRunWithResult as stop:
+                            if action_exec_info.partial_result_type is None:
+                                raise
+                            _check_separate_result_type(
+                                action_def.name,
+                                action_exec_info.result_type,
+                                stop.result,
+                                source="stop carried",
+                            )
+                            stops.append(stop.result)
+                            handler_results.append(None)
+                            continue
                         handler_results.append(handler_result)
 
                     explicit_results = [r for r in handler_results if r is not None]
@@ -663,7 +883,9 @@ async def run_action(
                             else:
                                 action_result.update(result)
                         if send_partial_results:
-                            await partial_result_sender.send_all_immediately()
+                            await _flush_streaming_partials(
+                                action_def.name, action_exec_info.partial_result_type
+                            )
                     elif handler_used_direct_sends:
                         # Handler sent results directly via partial_result_sender.send().
                         # Flush any buffered streaming sends, and surface the
@@ -675,7 +897,9 @@ async def run_action(
                             logger.trace(
                                 f"R{run_id} | all subresults are ready, send them"
                             )
-                            await partial_result_sender.send_all_immediately()
+                            await _flush_streaming_partials(
+                                action_def.name, action_exec_info.partial_result_type
+                            )
                         action_result = tracking_sender.accumulated
                     else:
                         # Classic scheduler path.
@@ -800,7 +1024,9 @@ async def run_action(
                             logger.trace(
                                 f"R{run_id} | all subresults are ready, send them"
                             )
-                            await partial_result_sender.send_all_immediately()
+                            await _flush_streaming_partials(
+                                action_def.name, action_exec_info.partial_result_type
+                            )
                         for subresult_task in subresults_tasks:
                             result = subresult_task.result()
                             if result is not None:
@@ -836,20 +1062,75 @@ async def run_action(
                                     )
                                     handlers_tasks.append(handler_task)
                         except ExceptionGroup as eg:
-                            all_cancelled, message = _classify_exception_group(eg)
-                            if all_cancelled:
-                                raise ActionCancelledException(
-                                    f"Running action handlers of '{action_def.name}' was cancelled"
-                                    f"(Run {run_id}): {message}"
+                            if action_exec_info.partial_result_type is not None:
+                                # A stop inside the group is an outcome, not a
+                                # failure: siblings cancelled by the group are its
+                                # consequence (ADR-0189). Anything else fails the run.
+                                leaves = _flatten_exception_group(eg)
+                                stop_values = [
+                                    leaf.result
+                                    for leaf in leaves
+                                    if isinstance(
+                                        leaf,
+                                        code_action.StopActionRunWithResult,
+                                    )
+                                ]
+                                others = [
+                                    leaf
+                                    for leaf in leaves
+                                    if not isinstance(
+                                        leaf,
+                                        code_action.StopActionRunWithResult,
+                                    )
+                                    and not _is_cancellation(leaf)
+                                ]
+                                if not stop_values or others:
+                                    all_cancelled, message = _classify_exception_group(
+                                        eg
+                                    )
+                                    if all_cancelled:
+                                        raise ActionCancelledException(
+                                            f"Running action handlers of '{action_def.name}' was cancelled"
+                                            f"(Run {run_id}): {message}"
+                                        ) from eg
+                                    raise ActionFailedException(
+                                        f"Running action handlers of '{action_def.name}' failed"
+                                        f"(Run {run_id}): {message}. See ER logs for more details"
+                                    ) from eg
+                                for stop_value in stop_values:
+                                    _check_separate_result_type(
+                                        action_def.name,
+                                        action_exec_info.result_type,
+                                        stop_value,
+                                        source="stop carried",
+                                    )
+                                    stops.append(stop_value)
+                            else:
+                                all_cancelled, message = _classify_exception_group(eg)
+                                if all_cancelled:
+                                    raise ActionCancelledException(
+                                        f"Running action handlers of '{action_def.name}' was cancelled"
+                                        f"(Run {run_id}): {message}"
+                                    ) from eg
+                                raise ActionFailedException(
+                                    f"Running action handlers of '{action_def.name}' failed"
+                                    f"(Run {run_id}): {message}. See ER logs for more details"
                                 ) from eg
-                            raise ActionFailedException(
-                                f"Running action handlers of '{action_def.name}' failed"
-                                f"(Run {run_id}): {message}. See ER logs for more details"
-                            ) from eg
 
                         for handler, handler_task in zip(
                             action_def.handlers, handlers_tasks, strict=False
                         ):
+                            if action_exec_info.partial_result_type is not None:
+                                if handler_task.cancelled():
+                                    # Cancelled as the stop's consequence; the
+                                    # outcome carries the stop, not this task.
+                                    continue
+                                if isinstance(
+                                    handler_task.exception(),
+                                    code_action.StopActionRunWithResult,
+                                ):
+                                    # Recorded from the group above.
+                                    continue
                             coro_result = handler_task.result()
                             if coro_result is not None:
                                 if action_result is None:
@@ -876,6 +1157,17 @@ async def run_action(
                                     tracking_sender=tracking_sender,
                                     partial_result_queue=partial_result_queue,
                                 )
+                            except code_action.StopActionRunWithResult as stop:
+                                if action_exec_info.partial_result_type is None:
+                                    raise
+                                _check_separate_result_type(
+                                    action_def.name,
+                                    action_exec_info.result_type,
+                                    stop.result,
+                                    source="stop carried",
+                                )
+                                stops.append(stop.result)
+                                continue
                             except ActionFailedException:
                                 raise
 
@@ -898,7 +1190,10 @@ async def run_action(
                             # sequential handlers stream results one-by-one rather than
                             # buffering all of them until the 300 ms debounce fires.
                             if send_partial_results and tracking_sender.has_sent:
-                                await partial_result_sender.send_all_immediately()
+                                await _flush_streaming_partials(
+                                    action_def.name,
+                                    action_exec_info.partial_result_type,
+                                )
 
                     # Surface results sent via run_context.partial_result_sender.send()
                     # -- these are not captured by handler return values but must
@@ -915,7 +1210,18 @@ async def run_action(
                     # streaming mode. Without this flush, scheduled sends are delayed
                     # 300 ms and arrive after the WM has already ended the stream.
                     if send_partial_results and tracking_sender.has_sent:
-                        await partial_result_sender.send_all_immediately()
+                        await _flush_streaming_partials(
+                            action_def.name, action_exec_info.partial_result_type
+                        )
+            if action_exec_info.partial_result_type is not None:
+                # Decide the outcome now so the sink below folds into
+                # the final value — the stop value or the join — and
+                # never into a partial.
+                separate_outcome = _decide_separate_outcome(
+                    action_def.name, stops, action_result
+                )
+                if separate_outcome.result is not None:
+                    action_result = separate_outcome.result
         finally:
             # A partial sent by a handler that then raised would otherwise wait out
             # the 300 ms debounce and race the error response to the WM. Flush it
@@ -953,6 +1259,9 @@ async def run_action(
         f"R{run_id} | Run action end '{action_def.name}', duration: {duration}ms"
     )
 
+    if separate_outcome is not None:
+        return separate_outcome
+
     if partial_result_token is not None and tracking_sender.has_sent:
         er_wal.emit_run_event(
             runner_context.wal_writer,
@@ -982,6 +1291,66 @@ async def run_action(
         return None
 
     return action_result
+
+
+def _separate_run_action_response(
+    outcome: SeparateRunOutcome,
+    result_formats: list[typing.Literal["json", "string"]],
+) -> schemas.RunActionResponse:
+    """Reply payload for a separate-type ``actions/run`` run.
+
+    ``resultByFormat`` holds the final value in the requested formats for a
+    stop or a returned join — including ``json`` for a stop — and is empty
+    for ``"none"``. The WM decides ``"none"``; the ER never
+    fails it here.
+    """
+    if outcome.kind == "none" or outcome.result is None:
+        return schemas.RunActionResponse(
+            return_code=code_action.RunReturnCode.SUCCESS.value,
+            result_by_format={},
+            separate_partial_type=True,
+            final_outcome="none",
+        )
+    formatted = action_result_to_run_action_response(outcome.result, result_formats)
+    return schemas.RunActionResponse(
+        return_code=formatted.return_code,
+        result_by_format=formatted.result_by_format or {},
+        separate_partial_type=True,
+        final_outcome=outcome.kind,
+    )
+
+
+def _separate_run_handlers_response(
+    options: schemas.RunActionOptions,
+    context_out: _ContextOut,
+    outcome: SeparateRunOutcome,
+) -> schemas.RunHandlersResponse:
+    """Reply payload for a separate-type ``actions/runHandlers`` segment.
+
+    ``result`` carries the final value's json for chaining — or the seed the
+    segment was given when handlers returned nothing — and is empty for
+    ``"none"``.
+    """
+    if outcome.kind == "none" or outcome.result is None:
+        return schemas.RunHandlersResponse(
+            return_code=code_action.RunReturnCode.SUCCESS.value,
+            result={},
+            result_by_format={},
+            context=context_out.context,
+            separate_partial_type=True,
+            final_outcome="none",
+        )
+    formatted = action_result_to_run_action_response(
+        outcome.result, options.result_formats
+    )
+    return schemas.RunHandlersResponse(
+        return_code=formatted.return_code,
+        result=_converter.unstructure(outcome.result),
+        result_by_format=formatted.result_by_format or {},
+        context=context_out.context,
+        separate_partial_type=True,
+        final_outcome=outcome.kind,
+    )
 
 
 async def run_action_raw(
@@ -1060,6 +1429,8 @@ async def run_action_raw(
 
     meta = dataclasses.replace(options.meta, wal_run_id=wal_run_id)
 
+    _check_partial_type_check(action, action_exec_info, options.partial_type_check)
+
     er_wal.emit_run_event(
         runner_context.wal_writer,
         event_type=er_wal.ErWalEventType.RUN_DISPATCHED,
@@ -1098,6 +1469,8 @@ async def run_action_raw(
         result_formats=options.result_formats,
         ledger_out=ledger_out,
     )
+    if isinstance(action_result, SeparateRunOutcome):
+        return _separate_run_action_response(action_result, options.result_formats)
 
     response = action_result_to_run_action_response(
         action_result, options.result_formats
@@ -1240,6 +1613,9 @@ async def run_handlers_raw(
             )
 
     ctx_out = _ContextOut()
+    _check_partial_type_check(
+        filtered_action, action_exec_info, options.partial_type_check
+    )
     action_result = await run_action(
         action_def=filtered_action,
         payload=payload,
@@ -1256,6 +1632,8 @@ async def run_handlers_raw(
         result_formats=options.result_formats,
         ledger_out=ledger_out,
     )
+    if isinstance(action_result, SeparateRunOutcome):
+        return _separate_run_handlers_response(options, ctx_out, action_result)
 
     # Raw serialized result for chaining to the next segment.
     raw_result: dict = (
@@ -1300,15 +1678,129 @@ def create_action_exec_info(action: domain.ActionDeclaration) -> domain.ActionEx
     result_type = typed_action_type_def.RESULT_TYPE
     handler_execution = typed_action_type_def.HANDLER_EXECUTION
 
-    # TODO: validate that classes and correct subclasses?
+    partial_result_type = typed_action_type_def.PARTIAL_RESULT_TYPE
+    _validate_separate_partial_type(
+        action,
+        typed_action_type_def,
+        partial_result_type,
+        result_type,
+        run_context_type,
+    )
 
     action_exec_info = domain.ActionExecInfo(
         payload_type=payload_type,
         run_context_type=run_context_type,
         result_type=result_type,
         handler_execution=handler_execution,
+        partial_result_type=partial_result_type,
     )
     return action_exec_info
+
+
+def _type_name(value: typing.Any) -> str:
+    if isinstance(value, type):
+        return f"{value.__module__}.{value.__qualname__}"
+    return repr(value)
+
+
+def _partial_type_defining_class(action_type: type) -> type | None:
+    for klass in action_type.__mro__:
+        if "PARTIAL_RESULT_TYPE" in klass.__dict__:
+            return klass
+    return None
+
+
+def _validate_separate_partial_type(
+    action: domain.ActionDeclaration,
+    action_type: type,
+    partial_result_type: typing.Any,
+    result_type: typing.Any,
+    run_context_type: typing.Any,
+) -> None:
+    parent_action_type = getattr(action_type, "PARENT_ACTION", None)
+    has_parent = parent_action_type is not None
+    parent_effective: typing.Any = None
+    if (
+        has_parent
+        and isinstance(parent_action_type, type)
+        and issubclass(parent_action_type, code_action.Action)
+    ):
+        parent_effective = parent_action_type.PARTIAL_RESULT_TYPE
+    involves_separate = partial_result_type is not None or parent_effective is not None
+    if has_parent and involves_separate:
+        both = partial_result_type is not None and parent_effective is not None
+        subclass_ok = (
+            both
+            and isinstance(partial_result_type, type)
+            and isinstance(parent_effective, type)
+            and issubclass(partial_result_type, parent_effective)
+        )
+        if not subclass_ok:
+            defining = _partial_type_defining_class(action_type)
+            defining_name = _type_name(defining) if defining is not None else "unknown"
+            parent_defining = (
+                _partial_type_defining_class(parent_action_type)
+                if isinstance(parent_action_type, type)
+                else None
+            )
+            parent_defining_name = (
+                _type_name(parent_defining)
+                if parent_defining is not None
+                else "unknown"
+            )
+            raise ActionFailedException(
+                f"Action '{action.source}' has incompatible PARTIAL_RESULT_TYPE: "
+                f"child {_type_name(partial_result_type)} (defined in {defining_name}) "
+                f"is not a subclass of parent {_type_name(parent_effective)} "
+                f"(defined in {parent_defining_name})"
+            )
+    if partial_result_type is None:
+        return
+    action_name = action.source
+    type_name = _type_name(partial_result_type)
+    if not isinstance(partial_result_type, type):
+        raise ActionFailedException(
+            f"Action '{action_name}' declares invalid PARTIAL_RESULT_TYPE {type_name}: "
+            "must be a dataclass subclassing RunActionPartialResult"
+        )
+    if "__dataclass_fields__" not in partial_result_type.__dict__ or not issubclass(
+        partial_result_type, code_action.RunActionPartialResult
+    ):
+        raise ActionFailedException(
+            f"Action '{action_name}' declares invalid PARTIAL_RESULT_TYPE {type_name}: "
+            "must be a dataclass subclassing RunActionPartialResult"
+        )
+    if issubclass(partial_result_type, code_action.RunActionResult):
+        raise ActionFailedException(
+            f"Action '{action_name}' declares invalid PARTIAL_RESULT_TYPE {type_name}: "
+            "must not subclass RunActionResult"
+        )
+    if isinstance(result_type, type) and issubclass(
+        result_type, code_action.RunActionPartialResult
+    ):
+        raise ActionFailedException(
+            f"Action '{action_name}' has invalid RESULT_TYPE {_type_name(result_type)}: "
+            "RESULT_TYPE must not subclass RunActionPartialResult"
+        )
+    defines_update = False
+    for klass in partial_result_type.__mro__:
+        if klass is code_action.RunActionPartialResult:
+            break
+        if "update" in klass.__dict__:
+            defines_update = True
+            break
+    if not defines_update:
+        raise ActionFailedException(
+            f"Action '{action_name}' declares PARTIAL_RESULT_TYPE {type_name} "
+            "without an update() implementation"
+        )
+    if isinstance(run_context_type, type) and issubclass(
+        run_context_type, code_action.RunActionWithPartialResultsContext
+    ):
+        raise ActionFailedException(
+            f"Action '{action_name}' with separate PARTIAL_RESULT_TYPE {type_name} "
+            "must not use RunActionWithPartialResultsContext"
+        )
 
 
 async def resolve_func_args_with_di(
@@ -1403,14 +1895,15 @@ async def ensure_handler_instantiated(
     logger.trace(f"Load action handler {handler.name}")
     try:
         action_handler = run_utils.import_module_member_by_source_str(handler.source)
-    except ModuleNotFoundError as error:
+    except ImportError as error:
         logger.error(
             f"Source of action handler {handler.name} '{handler.source}'"
             " could not be imported"
         )
         logger.error(error)
         raise ActionFailedException(
-            f"Import of action handler '{handler.name}' failed: {handler.source}"
+            f"Import of action handler '{handler.name}' failed: "
+            f"{handler.source}: {error}"
         ) from error
 
     def get_handler_config(param_type):
@@ -1586,6 +2079,18 @@ async def execute_action_handler(
                 # functions which are class methods. Use `isawaitable` on result instead.
                 call_result = handler_run_func(**args)
                 if inspect.isasyncgen(call_result):
+                    if action_exec_info.partial_result_type is not None:
+                        # Separate-type actions stream only explicit sends: folds
+                        # of yielded values into a final result do not apply to
+                        # them. Refuse before the first __anext__ so the body
+                        # never runs and no partial is delivered.
+                        await call_result.aclose()
+                        raise ActionFailedException(
+                            f"Action '{action_name}' handler '{handler.name}' is an async "
+                            "generator, which separate partial result type "
+                            f"{_type_name(action_exec_info.partial_result_type)} "
+                            "does not support"
+                        )
                     stream_result: code_action.RunActionResult | None = None
                     async for partial_result in call_result:
                         partial_result = typing.cast(
@@ -1631,7 +2136,9 @@ async def execute_action_handler(
                         else:
                             stream_result.update(partial_result)
                     if partial_result_token is not None:
-                        await partial_result_sender.send_all_immediately()
+                        await _flush_streaming_partials(
+                            action_name, action_exec_info.partial_result_type
+                        )
                         execution_result = stream_result
                     elif partial_result_queue is not None:
                         execution_result = (
@@ -1641,7 +2148,18 @@ async def execute_action_handler(
                         execution_result = stream_result
                 elif inspect.isawaitable(call_result):
                     handler_result = await call_result
-                    if tracking_sender.has_sent:
+                    if action_exec_info.partial_result_type is not None:
+                        # Send tracking is per handler for separate-type runs:
+                        # every handler's return counts in the join, whether or
+                        # not any handler sent.
+                        _check_separate_returned_value(
+                            action_name,
+                            action_exec_info.result_type,
+                            handler.name,
+                            handler_result,
+                        )
+                        execution_result = handler_result
+                    elif tracking_sender is not None and tracking_sender.has_sent:
                         # Do not flush here: let the caller flush at the right time.
                         # For concurrent handlers, flushing per-handler causes duplicate
                         # partial-result notifications (each handler's task flushes before
@@ -1652,9 +2170,21 @@ async def execute_action_handler(
                     else:
                         execution_result = handler_result
                 else:
+                    if action_exec_info.partial_result_type is not None:
+                        _check_separate_returned_value(
+                            action_name,
+                            action_exec_info.result_type,
+                            handler.name,
+                            call_result,
+                        )
                     execution_result = call_result
             except Exception as exception:
                 if isinstance(exception, code_action.StopActionRunWithResult):
+                    if action_exec_info.partial_result_type is not None:
+                        # Separate-type stops stay raw: run_action collects them
+                        # into the outcome instead of rendering a hard-coded
+                        # ["string"] response here.
+                        raise
                     action_result = exception.result
                     response = action_result_to_run_action_response(
                         action_result, ["string"]

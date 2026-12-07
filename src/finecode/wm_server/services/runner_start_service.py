@@ -22,6 +22,7 @@ Environment auto-repair behaviour
   ``_start_runner_and_read_config`` was cancelled before preset resolution completed):
   not restarted (env is healthy), but included in the retry so that
   ``_start_runner_and_read_config`` can finish and upgrade them to ``ResolvedProject``.
+- A restart of an abandoned start that fails is re-raised without repair.
 
 Cascade prevention
 ------------------
@@ -56,6 +57,8 @@ async def _auto_prepare_and_retry(
     projects: list[domain.Project],
     ws_context: context.WorkspaceContext,
     initialize_all_handlers: bool,
+    *,
+    batch: runner_manager.BatchHold,
 ) -> None:
     """Attempt to fix unprepared environments, then retry runner startup.
 
@@ -130,7 +133,9 @@ async def _auto_prepare_and_retry(
 
     for project in affected_projects:
         try:
-            await install_env_for_project(project, "dev_workspace", ws_context)
+            await install_env_for_project(
+                project, "dev_workspace", ws_context, batch=batch
+            )
         except PrepareEnvsFailed as prep_exc:
             logger.error(
                 f"Auto install_env failed for {project.name}: {prep_exc.message}"
@@ -179,6 +184,7 @@ async def _auto_prepare_and_retry(
             projects=retry_projects,
             ws_context=ws_context,
             initialize_all_handlers=initialize_all_handlers,
+            batch=batch,
         )
     except runner_manager.RunnerFailedToStart as retry_exc:
         _notify(f"Runner start failed after auto prepare-envs: {retry_exc.message}")
@@ -193,6 +199,7 @@ async def start_runners_with_auto_prepare(
     initialize_all_handlers: bool = False,
     python_overrides: dict[str, str] | None = None,
     resolve_presets: bool = True,
+    batch: runner_manager.BatchHold | None = None,
 ) -> None:
     """Start runners for *projects*, auto-preparing environments on failure.
 
@@ -201,43 +208,28 @@ async def start_runners_with_auto_prepare(
     ``fine_envs`` actions automatically and retries before surfacing the error.
     """
 
-    try:
-        await runner_manager.start_runners_with_presets(
-            projects=projects,
-            ws_context=ws_context,
-            initialize_all_handlers=initialize_all_handlers,
-            python_overrides=python_overrides,
-            resolve_presets=resolve_presets,
-        )
-    except runner_manager.RunnerFailedToStart as exc:
-        # Catches both RunnerConfigurationError (NO_VENV detected early) and plain
-        # RunnerFailedToStart (venv exists but packages missing → process exits with error).
-        # _auto_prepare_and_retry inspects runner statuses and re-raises exc unchanged if
-        # no runners are in FAILED/NO_VENV state (i.e. not an env-preparation problem).
-        await _auto_prepare_and_retry(
-            exc=exc,
-            projects=projects,
-            ws_context=ws_context,
-            initialize_all_handlers=initialize_all_handlers,
-        )
-
-
-def _crashed_before_port(exc: BaseException) -> bool:
-    """True when the ``__cause__`` chain contains a ``ServerExitedBeforePort``.
-
-    Follows ``__cause__`` only, not ``__context__``: the ``raise ... from`` at
-    the spawn site sets ``__cause__``, and following implicit context could
-    match an unrelated earlier ``ServerExitedBeforePort``. Bounded by a
-    seen-set against a cyclic chain.
-    """
-    seen: set[int] = set()
-    cause = exc.__cause__
-    while cause is not None and id(cause) not in seen:
-        seen.add(id(cause))
-        if isinstance(cause, _jsonrpc_client.ServerExitedBeforePort):
-            return True
-        cause = cause.__cause__
-    return False
+    with runner_manager.hold_batch(projects, ws_context, batch) as batch_hold:
+        try:
+            await runner_manager.start_runners_with_presets(
+                projects=projects,
+                ws_context=ws_context,
+                initialize_all_handlers=initialize_all_handlers,
+                python_overrides=python_overrides,
+                resolve_presets=resolve_presets,
+                batch=batch_hold,
+            )
+        except runner_manager.RunnerFailedToStart as exc:
+            # Catches both RunnerConfigurationError (NO_VENV detected early) and plain
+            # RunnerFailedToStart (venv exists but packages missing → process exits with error).
+            # _auto_prepare_and_retry inspects runner statuses and re-raises exc unchanged if
+            # no runners are in FAILED/NO_VENV state (i.e. not an env-preparation problem).
+            await _auto_prepare_and_retry(
+                exc=exc,
+                projects=projects,
+                ws_context=ws_context,
+                initialize_all_handlers=initialize_all_handlers,
+                batch=batch_hold,
+            )
 
 
 def start_failure_is_repairable(
@@ -261,7 +253,7 @@ def start_failure_is_repairable(
     return (
         include_crashed
         and runner.status == domain.ExtensionRunnerStatus.FAILED
-        and _crashed_before_port(exc)
+        and runner_manager.crashed_before_port(exc)
     )
 
 
@@ -331,7 +323,9 @@ async def get_or_start_runner_with_auto_prepare(
     Wraps ``runner_manager.get_or_start_runner`` with the same signature.  On
     ``RunnerFailedToStart`` where the runner's status is ``NO_VENV``, or where
     the runner crashed before publishing its port, installs the env via
-    ``install_env_for_project`` and retries.
+    ``install_env_for_project`` and retries. A restart of an abandoned start
+    that fails (``AbandonedRestartFailed``) is re-raised without repair: a
+    start made under D1.option is never repaired by the call that made it.
 
     Raises ``RunnerFailedToStart`` if the runner cannot start even after auto-prepare,
     or if the failure is not env-related.
@@ -344,8 +338,11 @@ async def get_or_start_runner_with_auto_prepare(
             initialize_all_handlers=initialize_all_handlers,
             action_names_to_initialize=action_names_to_initialize,
             cmd_override=cmd_override,
+            restart_abandoned=runner_manager.RestartAbandoned(batch=None),
         )
     except _jsonrpc_client.ServerFailedToStart as exc:
+        if isinstance(exc, runner_manager.AbandonedRestartFailed):
+            raise
         runner = ws_context.ws_projects_extension_runners.get(
             project_def.dir_path, {}
         ).get(env_name)
@@ -399,6 +396,21 @@ async def get_or_start_runners_with_presets(
     dev_workspace_runner = ws_context.ws_projects_extension_runners[project_dir_path][
         "dev_workspace"
     ]
+    project_for_restart = ws_context.ws_projects.get(project_dir_path)
+    if (
+        dev_workspace_runner.status == domain.ExtensionRunnerStatus.FAILED
+        and project_for_restart is not None
+        and project_for_restart.status == domain.ProjectStatus.CONFIG_VALID
+        and runner_manager.abandoned_start_restartable(
+            dev_workspace_runner, ws_context, batch=None
+        )
+    ):
+        await runner_manager.start_runners_with_presets(
+            [project_for_restart], ws_context
+        )
+        dev_workspace_runner = ws_context.ws_projects_extension_runners[
+            project_dir_path
+        ]["dev_workspace"]
     if dev_workspace_runner.status == domain.ExtensionRunnerStatus.RUNNING:
         return dev_workspace_runner
     elif dev_workspace_runner.status == domain.ExtensionRunnerStatus.INITIALIZING:

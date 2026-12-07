@@ -25,12 +25,11 @@ import pytest
 from finecode.wm_server import domain
 from finecode.wm_server.services import shutdown_service
 from tests.integration.test_delegated_cancellation import (
-    _copy_env,
     _has_event,
     _read_events,
-    _repair_copied_venv_path,
     _wait_for,
 )
+from tests.venv_copies import copy_venv_for_test
 
 FIXTURE_MODULE = "shared_config_dump_probe"
 B = 5.0
@@ -75,11 +74,9 @@ def _prepare_probe_project(
     shutil.copy(_repo_fixture_module(), fixture_modules / f"{FIXTURE_MODULE}.py")
     venvs_dir = project_dir / ".venvs"
     venvs_dir.mkdir(exist_ok=True)
-    _copy_env(source_env, venvs_dir / "dev_workspace")
-    _repair_copied_venv_path(venvs_dir / "dev_workspace", source_env)
+    copy_venv_for_test(source_env, venvs_dir / "dev_workspace")
     for leaf_env in leaf_envs:
-        _copy_env(source_env, venvs_dir / leaf_env)
-        _repair_copied_venv_path(venvs_dir / leaf_env, source_env)
+        copy_venv_for_test(source_env, venvs_dir / leaf_env)
     purelib_relative = pathlib.Path(sysconfig.get_paths()["purelib"]).relative_to(
         source_env
     )

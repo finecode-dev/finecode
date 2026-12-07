@@ -12,6 +12,7 @@ from fine_agent.locate_agent_history_action import (
     LocateAgentHistoryRunResult,
 )
 from finecode_extension_api import code_action
+from finecode_extension_api.interfaces import isetupinstallations
 
 from fine_agent_claude_code import claude_code_history
 from fine_agent_claude_code.claude_code_history import ClaudeObservationState
@@ -38,8 +39,13 @@ class LocateClaudeCodeHistoryHandler(
     provenance is unknown.
     """
 
-    def __init__(self, config: LocateClaudeCodeHistoryHandlerConfig) -> None:
+    def __init__(
+        self,
+        config: LocateClaudeCodeHistoryHandlerConfig,
+        installations: isetupinstallations.ISetupInstallations,
+    ) -> None:
         self._config = config
+        self._installations = installations
 
     async def run(
         self,

@@ -12,6 +12,7 @@ from fine_agent.locate_agent_history_action import (
     LocateAgentHistoryRunResult,
 )
 from finecode_extension_api import code_action
+from finecode_extension_api.interfaces import isetupinstallations
 
 from fine_agent_pi import pi_history
 from fine_agent_pi.pi_history import PiObservationState
@@ -40,8 +41,13 @@ class LocatePiHistoryHandler(
     usage was observed: provenance is unknown.
     """
 
-    def __init__(self, config: LocatePiHistoryHandlerConfig) -> None:
+    def __init__(
+        self,
+        config: LocatePiHistoryHandlerConfig,
+        installations: isetupinstallations.ISetupInstallations,
+    ) -> None:
         self._config = config
+        self._installations = installations
 
     async def run(
         self,

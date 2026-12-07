@@ -945,3 +945,149 @@ async def test_text_question_forwards_and_answers() -> None:
     )
     assert reply == {"outcome": "answered", "value": "hello"}
     assert recorder.questions == []
+
+
+class _GatedEffects(_Effects):
+    """Records partials, then blocks until the test releases the gate."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def partial_result(self, value: typing.Any) -> None:
+        self.partials.append(value)
+        await self.gate.wait()
+
+
+def _marked_value(text: str, project: str = "/probe") -> dict[str, typing.Any]:
+    return {
+        "project": project,
+        "resultByFormat": {"json": {"text": text}},
+        "separatePartialType": True,
+    }
+
+
+async def test_separate_partials_drained_before_result() -> None:
+    """Partials queued at response time still reach the front first.
+
+    The forwarder is stalled on the first marked partial when the response
+    arrives; the drain forwards the queued second one before the tool
+    returns, and both carry the marker.
+    """
+    recorder = _GatedEffects()
+    service, client, _ = _make_service(effects=recorder)
+    await service.ensure_connected()
+
+    async def _run_action(
+        action_source: str,
+        project: str,
+        params: dict[str, typing.Any] | None = None,
+        options: dict[str, typing.Any] | None = None,
+        *,
+        progress_token: str | None = None,
+        partial_result_token: str | None = None,
+    ) -> typing.Any:
+        _ = (params, options, progress_token)
+        handler = client.notification_handlers["actions/partialResult"]
+        await handler({"token": partial_result_token, "value": _marked_value("m1")})
+        await handler({"token": partial_result_token, "value": _marked_value("m2")})
+        return {
+            "results": {
+                project or "/probe": {
+                    action_source: {
+                        "resultByFormat": {"json": {"output": "fin"}},
+                        "returnCode": 0,
+                    }
+                }
+            },
+            "returnCode": 0,
+        }
+
+    client.run_action = _run_action  # type: ignore[method-assign]
+    task = asyncio.create_task(service.call_tool("probe_action", {"project": "/probe"}))
+    await asyncio.sleep(0.2)
+    assert not task.done()
+    recorder.gate.set()
+    outcome = await asyncio.wait_for(task, timeout=10.0)
+    assert isinstance(outcome, ToolData)
+    assert [v["resultByFormat"]["json"]["text"] for v in recorder.partials] == [
+        "m1",
+        "m2",
+    ]
+    assert all(v.get("separatePartialType") is True for v in recorder.partials)
+    assert service._partial_result_queues == {}
+    assert service._progress_queues == {}
+
+
+class _FirstSendBlocksEffects(_Effects):
+    """Blocks the first send until released, recording each send when it ends."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+        self._sends = 0
+
+    async def partial_result(self, value: typing.Any) -> None:
+        self._sends += 1
+        if self._sends == 1:
+            await self.gate.wait()
+        self.partials.append(value)
+
+
+async def test_separate_partials_reach_front_in_order() -> None:
+    """A send in flight at response time completes before later partials.
+
+    The forwarder is mid-send of the first marked partial when the response
+    arrives. The second must not overtake it, and the first must not be lost.
+    """
+    recorder = _FirstSendBlocksEffects()
+    service, client, _ = _make_service(effects=recorder)
+    await service.ensure_connected()
+
+    async def _run_action(
+        action_source: str,
+        project: str,
+        params: dict[str, typing.Any] | None = None,
+        options: dict[str, typing.Any] | None = None,
+        *,
+        progress_token: str | None = None,
+        partial_result_token: str | None = None,
+    ) -> typing.Any:
+        _ = (params, options, progress_token)
+        handler = client.notification_handlers["actions/partialResult"]
+        await handler({"token": partial_result_token, "value": _marked_value("m1")})
+        await asyncio.sleep(0)
+        await handler({"token": partial_result_token, "value": _marked_value("m2")})
+        return {
+            "results": {
+                project or "/probe": {
+                    action_source: {
+                        "resultByFormat": {"json": {"output": "fin"}},
+                        "returnCode": 0,
+                    }
+                }
+            },
+            "returnCode": 0,
+        }
+
+    client.run_action = _run_action
+    task = asyncio.create_task(service.call_tool("probe_action", {"project": "/probe"}))
+    await asyncio.sleep(0.2)
+    recorder.gate.set()
+    outcome = await asyncio.wait_for(task, timeout=10.0)
+    assert isinstance(outcome, ToolData)
+    assert [v["resultByFormat"]["json"]["text"] for v in recorder.partials] == [
+        "m1",
+        "m2",
+    ]
+    assert service._partial_result_queues == {}
+
+
+async def test_result_typed_forwarding_unchanged() -> None:
+    """Unmarked runs forward their partials and clean up the queues."""
+    service, client, recorder = _make_service()
+    outcome = await service.call_tool("probe_action", {"project": "/probe"})
+    assert isinstance(outcome, ToolData)
+    assert recorder.partials == [{"partial": 1}]
+    assert service._partial_result_queues == {}
+    assert service._progress_queues == {}

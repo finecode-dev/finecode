@@ -73,7 +73,7 @@ Register the handler in the root project's `setup_system` handler list,
 after `install_pi`:
 
 ```toml
-{ name = "install_codex", source = "fine_agent_codex.InstallCodexHandler", env = "dev_workspace", dependencies = ["fine_agent_codex~=0.1.0"] },
+{ name = "install_codex", source = "fine_agent_codex.InstallCodexHandler", env = "dev_workspace", dependencies = ["fine_agent_codex~=0.2.0"] },
 ```
 
 ## Running agent tasks (opt-in backend)
@@ -89,7 +89,7 @@ of the run.
 handlers_mode = "replace"
 handlers = [
   { name = "codex_agent", source = "fine_agent_codex.CodexAgentHandler", env = "dev_no_runtime", dependencies = [
-    "fine_agent_codex~=0.1.0",
+    "fine_agent_codex~=0.2.0",
   ] },
 ]
 

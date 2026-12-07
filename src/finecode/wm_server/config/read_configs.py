@@ -3,6 +3,7 @@ import copy
 import dataclasses
 import os
 import re
+import tomllib
 from importlib import metadata
 from pathlib import Path
 from typing import Any, Literal
@@ -10,7 +11,6 @@ from typing import Any, Literal
 import cattrs
 from loguru import logger
 from packaging.utils import canonicalize_name
-from tomlkit import loads as toml_loads
 
 from finecode._converter import converter as _converter
 from finecode.wm_server import context, domain
@@ -28,7 +28,7 @@ def read_project_finecode_config(project_dir: Path) -> dict | None:
         return None
     try:
         with open(finecode_toml_path, "rb") as f:
-            return toml_loads(f.read()).unwrap()
+            return tomllib.load(f)
     except Exception as e:
         raise config_models.ConfigurationError(
             f"Failed to parse {finecode_toml_path}: {e}"
@@ -49,7 +49,7 @@ def read_project_user_config(project_dir: Path) -> dict | None:
         return None
     try:
         with open(user_config_path, "rb") as f:
-            raw = dict(toml_loads(f.read()).unwrap())
+            raw = dict(tomllib.load(f))
     except Exception as e:
         raise config_models.ConfigurationError(
             f"Failed to parse {user_config_path}: {e}"
@@ -124,7 +124,7 @@ async def read_projects_in_dir(
 
         try:
             with open(def_file, "rb") as pyproject_file:
-                project_def = toml_loads(pyproject_file.read()).unwrap()
+                project_def = tomllib.load(pyproject_file)
         except Exception as e:
             raise config_models.ConfigurationError(
                 f"Failed to parse '{def_file}': {e}"
@@ -254,7 +254,7 @@ def read_wm_logging_config(workspace_root: Path) -> config_models.ErLoggingConfi
     if ws_config_path.exists():
         try:
             with open(ws_config_path, "rb") as f:
-                ws_config = toml_loads(f.read()).unwrap()
+                ws_config = tomllib.load(f)
             logging_raw = (
                 ws_config.get("workspace", {}).get("wm", {}).get("logging", {})
             )
@@ -282,7 +282,7 @@ def read_wm_telemetry_config(workspace_root: Path) -> config_models.WmTelemetryC
     if ws_config_path.exists():
         try:
             with open(ws_config_path, "rb") as f:
-                ws_config = toml_loads(f.read()).unwrap()
+                ws_config = tomllib.load(f)
             telemetry_raw = (
                 ws_config.get("workspace", {}).get("wm", {}).get("telemetry", {})
             )
@@ -303,7 +303,7 @@ def read_wm_wal_config(workspace_root: Path) -> config_models.WmWalConfig:
     if ws_config_path.exists():
         try:
             with open(ws_config_path, "rb") as f:
-                ws_config = toml_loads(f.read()).unwrap()
+                ws_config = tomllib.load(f)
             wal_raw = ws_config.get("workspace", {}).get("wm", {}).get("wal", {})
             enabled = bool(wal_raw.get("enabled", False))
         except Exception:
@@ -358,8 +358,9 @@ def read_project_config_sources(
     for def_path types other than ``pyproject.toml`` (not supported yet).
 
     Raises:
-        ConfigurationError: finecode.toml declares a [workspace] table, or a preset
-            entry does not match FinecodePresetDefinition.
+        ConfigurationError: finecode.toml declares a [workspace] table, a preset
+            entry does not match FinecodePresetDefinition, or a config file
+            cannot be read or is not valid TOML.
     """
     if project.def_path.name != "pyproject.toml":
         logger.info(
@@ -367,9 +368,17 @@ def read_project_config_sources(
         )
         return None
 
-    with open(project.def_path, "rb") as pyproject_file:
-        # TODO: handle error if toml is invalid
-        project_def = toml_loads(pyproject_file.read()).unwrap()
+    try:
+        with open(project.def_path, "rb") as pyproject_file:
+            project_def = tomllib.load(pyproject_file)
+    except tomllib.TOMLDecodeError as e:
+        raise config_models.ConfigurationError(
+            f"Failed to parse {project.def_path}: {e}"
+        ) from e
+    except OSError as e:
+        raise config_models.ConfigurationError(
+            f"Failed to read {project.def_path}: {e}"
+        ) from e
     # TODO: validate that finecode is installed?
 
     finecode_toml_raw = read_project_finecode_config(project.def_path.parent)
@@ -565,8 +574,17 @@ def read_preset_config(
                     f"preset.toml not found in project '{preset_id}'"
                 )
 
-    with open(config_path, "rb") as preset_toml_file:
-        preset_toml = toml_loads(preset_toml_file.read()).unwrap()
+    try:
+        with open(config_path, "rb") as preset_toml_file:
+            preset_toml = tomllib.load(preset_toml_file)
+    except tomllib.TOMLDecodeError as e:
+        raise config_models.ConfigurationError(
+            f"Failed to parse {config_path}: {e}"
+        ) from e
+    except OSError as e:
+        raise config_models.ConfigurationError(
+            f"Failed to read {config_path}: {e}"
+        ) from e
 
     try:
         presets = preset_toml["tool"]["finecode"]["presets"]
@@ -601,7 +619,7 @@ def read_preset_config(
     if preset_user_config_path.exists():
         try:
             with open(preset_user_config_path, "rb") as f:
-                preset_user_raw = dict(toml_loads(f.read()).unwrap())
+                preset_user_raw = dict(tomllib.load(f))
         except Exception as e:  # noqa: BLE001
             raise config_models.ConfigurationError(
                 f"Failed to parse {preset_user_config_path}: {e}"
@@ -700,8 +718,17 @@ def _validate_extra_gates(
     pyproject_path = _find_package_pyproject(config_path)
     if pyproject_path is None:
         return
-    with open(pyproject_path, "rb") as f:
-        pyproject_toml = toml_loads(f.read()).unwrap()
+    try:
+        with open(pyproject_path, "rb") as f:
+            pyproject_toml = tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        raise config_models.ConfigurationError(
+            f"Failed to parse {pyproject_path}: {e}"
+        ) from e
+    except OSError as e:
+        raise config_models.ConfigurationError(
+            f"Failed to read {pyproject_path}: {e}"
+        ) from e
     declared_extras = pyproject_toml.get("project", {}).get("optional-dependencies", {})
 
     for extra_name in extra_gates:
@@ -1384,7 +1411,8 @@ def resolve_workspace_packages(
 
     Raises:
         ConfigurationError: an ``extra`` entry is missing, malformed, or two
-            different paths resolve to the same package name.
+            different paths resolve to the same package name, or a config
+            file cannot be read or is not valid TOML.
     """
     if not ws_context.ws_dirs_paths:
         return {}
@@ -1392,8 +1420,17 @@ def resolve_workspace_packages(
     ws_root = ws_context.ws_dirs_paths[0]
     ws_config_path = ws_root / "finecode-workspace.toml"
     if ws_config_path.exists():
-        with open(ws_config_path, "rb") as f:
-            ws_config = toml_loads(f.read()).unwrap()
+        try:
+            with open(ws_config_path, "rb") as f:
+                ws_config = tomllib.load(f)
+        except tomllib.TOMLDecodeError as e:
+            raise config_models.ConfigurationError(
+                f"Failed to parse {ws_config_path}: {e}"
+            ) from e
+        except OSError as e:
+            raise config_models.ConfigurationError(
+                f"Failed to read {ws_config_path}: {e}"
+            ) from e
     else:
         ws_config = {}
 
@@ -1423,8 +1460,17 @@ def resolve_workspace_packages(
             raise config_models.ConfigurationError(
                 f"[workspace.workspace_packages].extra entry '{raw_entry}' has no pyproject.toml: {entry_path}"
             )
-        with open(pyproject_path, "rb") as f:
-            entry_toml = toml_loads(f.read()).unwrap()
+        try:
+            with open(pyproject_path, "rb") as f:
+                entry_toml = tomllib.load(f)
+        except tomllib.TOMLDecodeError as e:
+            raise config_models.ConfigurationError(
+                f"Failed to parse {pyproject_path}: {e}"
+            ) from e
+        except OSError as e:
+            raise config_models.ConfigurationError(
+                f"Failed to read {pyproject_path}: {e}"
+            ) from e
         pkg_name = entry_toml.get("project", {}).get("name")
         if pkg_name is None:
             raise config_models.ConfigurationError(
@@ -1456,7 +1502,8 @@ def resolve_workspace_packages_install_mode(
 
     Raises:
         ConfigurationError: a configured value is not ``"editable"`` or
-            ``"wheel"``.
+            ``"wheel"``, or the config file cannot be read or is not valid
+            TOML.
     """
     bucket = "ci" if dev_env == "ci" else "local"
     default: Literal["editable", "wheel"] = "wheel" if bucket == "ci" else "editable"
@@ -1469,8 +1516,17 @@ def resolve_workspace_packages_install_mode(
     if not ws_config_path.exists():
         return default
 
-    with open(ws_config_path, "rb") as f:
-        ws_config = toml_loads(f.read()).unwrap()
+    try:
+        with open(ws_config_path, "rb") as f:
+            ws_config = tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        raise config_models.ConfigurationError(
+            f"Failed to parse {ws_config_path}: {e}"
+        ) from e
+    except OSError as e:
+        raise config_models.ConfigurationError(
+            f"Failed to read {ws_config_path}: {e}"
+        ) from e
 
     workspace_table = ws_config.get("workspace", {})
     install_table = workspace_table.get("workspace_packages_install", {})
@@ -1497,6 +1553,10 @@ def resolve_workspace_packages_install_exclude(
     ``[workspace.workspace_packages_install].exclude`` keeps a package editable
     in every env and omits it from the wheelhouse. It is the explicit escape
     hatch for a package no builder can turn into a wheel.
+
+    Raises:
+        ConfigurationError: the config file cannot be read or is not valid
+            TOML, or the exclude value is not a list of package names.
     """
     if not ws_context.ws_dirs_paths:
         return []
@@ -1506,8 +1566,17 @@ def resolve_workspace_packages_install_exclude(
     if not ws_config_path.exists():
         return []
 
-    with open(ws_config_path, "rb") as f:
-        ws_config = toml_loads(f.read()).unwrap()
+    try:
+        with open(ws_config_path, "rb") as f:
+            ws_config = tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        raise config_models.ConfigurationError(
+            f"Failed to parse {ws_config_path}: {e}"
+        ) from e
+    except OSError as e:
+        raise config_models.ConfigurationError(
+            f"Failed to read {ws_config_path}: {e}"
+        ) from e
 
     install_table = ws_config.get("workspace", {}).get("workspace_packages_install", {})
     excluded = install_table.get("exclude", [])
@@ -1525,8 +1594,12 @@ def read_workspace_extra_selection(
 ) -> dict[str, list[str]]:
     """Read and validate the gitignored ``finecode-workspace-user.toml``.
 
-    The file may contain only an ``extras`` table mapping package names to the
-    extras they select. Keys are canonicalized (PEP 503), and each selected
+    The file may contain an ``extras`` table mapping package names to the
+    extras they select, plus ``environment`` and ``installations`` tables
+    that apply only in a managed workspace. ``environment`` and
+    ``installations`` are accepted without validation here; the workspace
+    environment builder validates them.
+    Keys are canonicalized (PEP 503), and each selected
     extra is checked against the package's declared
     ``[project.optional-dependencies]`` when the package is workspace-resident;
     selections for packages not in the workspace are left alone (they may be
@@ -1534,8 +1607,9 @@ def read_workspace_extra_selection(
 
     Raises:
         ConfigurationError: the file is malformed, contains a key other than
-            ``extras``, has a non-list extras value, or selects an extra a
-            workspace package does not declare.
+            ``extras``, ``environment`` or ``installations``, has a non-list
+            extras value, or selects an extra a workspace package does not
+            declare.
     """
     if ws_context.ws_extra_selection:
         return ws_context.ws_extra_selection
@@ -1549,16 +1623,16 @@ def read_workspace_extra_selection(
 
     try:
         with open(selection_path, "rb") as f:
-            raw = dict(toml_loads(f.read()).unwrap())
+            raw = dict(tomllib.load(f))
     except Exception as e:
         raise config_models.ConfigurationError(
             f"Failed to parse {selection_path}: {e}"
         ) from e
 
     for key in raw:
-        if key != "extras":
+        if key not in ("extras", "environment", "installations"):
             raise config_models.ConfigurationError(
-                f"Unknown key '{key}' in {selection_path}; only 'extras' is allowed."
+                f"Unknown key '{key}' in {selection_path}; only 'extras', 'environment' and 'installations' are allowed."
             )
 
     extras_raw = raw.get("extras", {})
@@ -1595,8 +1669,17 @@ def _validate_selection_against_declared_extras(
         project = projects_by_name.get(package)
         if project is None:
             continue
-        with open(project.def_path, "rb") as f:
-            project_toml = toml_loads(f.read()).unwrap()
+        try:
+            with open(project.def_path, "rb") as f:
+                project_toml = tomllib.load(f)
+        except tomllib.TOMLDecodeError as e:
+            raise config_models.ConfigurationError(
+                f"Failed to parse {project.def_path}: {e}"
+            ) from e
+        except OSError as e:
+            raise config_models.ConfigurationError(
+                f"Failed to read {project.def_path}: {e}"
+            ) from e
         declared = project_toml.get("project", {}).get("optional-dependencies", {})
         unknown = [extra for extra in selected_extras if extra not in declared]
         if unknown:

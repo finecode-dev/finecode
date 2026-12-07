@@ -3,7 +3,11 @@ import pathlib
 
 from fine_envs import install_deps_in_env_action
 from finecode_extension_api import code_action
-from finecode_extension_api.interfaces import icommandrunner, ilogger
+from finecode_extension_api.interfaces import (
+    icommandrunner,
+    ilogger,
+    imanagedenvlayout,
+)
 from finecode_extension_api.resource_uri import resource_uri_to_path
 
 from ._uv_common import get_uv_executable
@@ -26,10 +30,12 @@ class UvInstallDepsInEnvHandler(
         config: UvInstallDepsInEnvHandlerConfig,
         command_runner: icommandrunner.ICommandRunner,
         logger: ilogger.ILogger,
+        managed_env_layout: imanagedenvlayout.IManagedEnvLayout,
     ) -> None:
         self.config = config
         self.command_runner = command_runner
         self.logger = logger
+        self.managed_env_layout = managed_env_layout
 
     async def run(
         self,
@@ -40,12 +46,49 @@ class UvInstallDepsInEnvHandler(
         dependencies = payload.dependencies
         venv_dir_path = resource_uri_to_path(payload.venv_dir_path)
         project_dir_path = resource_uri_to_path(payload.project_dir_path)
+        try:
+            managed = self.managed_env_layout.is_managed(project_dir_path)
+        except imanagedenvlayout.LayoutDeclarationRefusedError as exc:
+            return install_deps_in_env_action.InstallDepsInEnvRunResult(
+                errors=[f"FineCode: {exc.case}: {exc.message}"]
+            )
+
+        cache_dir: pathlib.Path | None = None
+        if managed:
+            # prove hardlink reuse of the shared uv cache. The
+            # managed state comes from the resolver, never from path shape.
+            cache_dir = await self._effective_cache_dir(project_dir_path)
+            if cache_dir is None:
+                return install_deps_in_env_action.InstallDepsInEnvRunResult(
+                    errors=[
+                        (
+                            f"Install in managed env '{env_name}' ({venv_dir_path}) "
+                            "refused: cannot determine the effective uv cache "
+                            "directory (condition cache-dir-missing)"
+                        )
+                    ]
+                )
+            try:
+                await self.managed_env_layout.probe_cache_link(
+                    cache_dir=cache_dir, env_dir=venv_dir_path
+                )
+            except imanagedenvlayout.CacheReuseUnprovenError as exc:
+                return install_deps_in_env_action.InstallDepsInEnvRunResult(
+                    errors=[
+                        (
+                            f"Install in managed env '{env_name}' "
+                            f"({venv_dir_path}) refused: {exc.condition}: "
+                            f"{exc.message}"
+                        )
+                    ]
+                )
 
         uv_executable = get_uv_executable()
         cmd = self._construct_uv_install_cmd(
             uv_executable=uv_executable,
             venv_dir_path=venv_dir_path,
             dependencies=dependencies,
+            link_mode_hardlink=managed,
         )
         error = await self._run_uv_cmd(
             cmd=cmd,
@@ -57,13 +100,42 @@ class UvInstallDepsInEnvHandler(
         else:
             errors = []
 
+        if error is None and managed:
+            assert cache_dir is not None
+            try:
+                await self.managed_env_layout.verify_cache_reuse(
+                    cache_dir=cache_dir, env_dir=venv_dir_path
+                )
+            except imanagedenvlayout.CacheReuseUnprovenError as exc:
+                errors = [
+                    (
+                        f"Install in managed env '{env_name}' ({venv_dir_path}) "
+                        f"failed hardlink-reuse verification: {exc.condition}: "
+                        f"{exc.message}"
+                    )
+                ]
+
         return install_deps_in_env_action.InstallDepsInEnvRunResult(errors=errors)
+
+    async def _effective_cache_dir(
+        self, project_dir_path: pathlib.Path
+    ) -> pathlib.Path | None:
+        """Effective uv cache dir via ``uv cache dir`` (inherited env)."""
+        uv_executable = get_uv_executable()
+        process = await self.command_runner.run_to_completion(
+            [str(uv_executable), "cache", "dir"], cwd=project_dir_path
+        )
+        if process.get_exit_code() != 0:
+            self.logger.error(f"uv cache dir failed: {process.get_error_output()}")
+            return None
+        return pathlib.Path(process.get_output().strip())
 
     def _construct_uv_install_cmd(
         self,
         uv_executable: pathlib.Path,
         venv_dir_path: pathlib.Path,
         dependencies: list[install_deps_in_env_action.Dependency],
+        link_mode_hardlink: bool = False,
     ) -> list[str]:
         cmd: list[str] = [
             str(uv_executable),
@@ -75,6 +147,9 @@ class UvInstallDepsInEnvHandler(
             "--python",
             str(venv_dir_path),
         ]
+
+        if link_mode_hardlink:
+            cmd.append("--link-mode=hardlink")
 
         if self.config.find_links is not None:
             for link in self.config.find_links:

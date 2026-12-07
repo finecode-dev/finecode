@@ -13,6 +13,7 @@ receivers:
   filelog/wal:
     include:
       - /workspace/**/.venvs/*/state/finecode/wal/**/*.jsonl
+      - /workspace-envs/**/.venvs/*/state/finecode/wal/**/*.jsonl
     poll_interval: 1s
     start_at: beginning
     storage: file_storage

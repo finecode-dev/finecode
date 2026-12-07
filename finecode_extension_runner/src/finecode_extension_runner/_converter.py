@@ -80,6 +80,7 @@ converter.register_structure_hook(
         progress_token=override(rename="progressToken"),
         result_formats=override(rename="resultFormats"),
         caller_kwargs=override(rename="callerKwargs"),
+        partial_type_check=override(rename="partialTypeCheck"),
     ),
 )
 

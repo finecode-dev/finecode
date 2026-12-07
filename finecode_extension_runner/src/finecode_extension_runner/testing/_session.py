@@ -4,7 +4,7 @@ import pathlib
 import tempfile
 import tomllib
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
@@ -131,7 +131,7 @@ class Session:
             wal_run_id=str(uuid.uuid4()),
         )
         with run_action_service.public_run_errors():
-            return await run_action_service.run_action(
+            raw_result = await run_action_service.run_action(
                 action_def=action_def,
                 payload=payload,
                 meta=meta,
@@ -141,6 +141,11 @@ class Session:
                 progress_sender=self.progress,
                 partial_result_observer=self.partial_results,
             )
+            if isinstance(raw_result, run_action_service.SeparateRunOutcome):
+                return run_action_service.separate_outcome_to_value(
+                    action_name, raw_result
+                )
+            return raw_result
 
     async def run_handlers(
         self,
@@ -193,6 +198,7 @@ async def handler_test_session(
     service_config_overrides: dict[str, dict[str, Any]] | None = None,
     project_name: str = "test_project",
     wal: Literal["null", "memory"] = "null",
+    unbound_services: Collection[type] = (),
 ) -> AsyncIterator[Session]:
     """Async context manager that boots a real ER in the test process.
 
@@ -206,6 +212,10 @@ async def handler_test_session(
             result = await session.run_action("fmt", payload)
             assert result.changed
     """
+    overlap = set(service_overrides or {}) & set(unbound_services)
+    if overlap:
+        names = ", ".join(sorted(getattr(t, "__qualname__", str(t)) for t in overlap))
+        raise ValueError(f"unbound_services overlaps service_overrides: {names}")
     domain_actions = _build_actions(actions)
     project = domain.Project(
         name=project_name,
@@ -252,6 +262,10 @@ async def handler_test_session(
     for type_, instance in (service_overrides or {}).items():
         registry.register_instance(type_, instance, override=True)
 
+    for interface in unbound_services:
+        registry._container.pop(interface, None)
+        registry._factories.pop(interface, None)
+
     session = Session(
         runner_context=runner_context, service_overrides=service_overrides
     )
@@ -269,6 +283,7 @@ async def run_handler(
     project_dir: pathlib.Path | None = None,
     service_overrides: dict[type, Any] | None = None,
     handler_config: dict | None = None,
+    unbound_services: Collection[type] = (),
 ) -> code_action.RunActionResult | None:
     """One-shot helper for testing a single handler without managing a session.
 
@@ -307,6 +322,7 @@ async def run_handler(
             project_dir=project_dir,
             actions=actions,
             service_overrides=service_overrides,
+            unbound_services=unbound_services,
         ) as session:
             return await session.run_action(action_name, payload)
     else:
@@ -315,5 +331,6 @@ async def run_handler(
                 project_dir=pathlib.Path(tmp),
                 actions=actions,
                 service_overrides=service_overrides,
+                unbound_services=unbound_services,
             ) as session:
                 return await session.run_action(action_name, payload)

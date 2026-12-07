@@ -17,6 +17,7 @@ from loguru import logger
 
 from finecode.cli_app import payload_uris, resource_usage, utils
 from finecode.cli_app.log_render import render_log_records, user_message_log_level
+from finecode.cli_app.stderr_line import StderrLine
 from finecode.cli_app.terminal_questions import (
     TerminalQuestions,
     discard_pending_terminal_input,
@@ -34,6 +35,22 @@ from finecode.wm_server.runner import runner_client
 class RunFailed(Exception):
     def __init__(self, message: str) -> None:
         self.message = message
+
+
+def _stderr_line_resource_emit(
+    stderr_line: StderrLine,
+) -> typing.Callable[[str], None]:
+    """Periodic status-line emit that yields to an open marked line."""
+
+    def _emit(line: str) -> None:
+        # A periodic status line is dropped while a marked line is open; after
+        # the line ends the next one starts on a fresh line.
+        if stderr_line.is_open:
+            return
+        prefix = "\r\033[K" if sys.stderr.isatty() else ""
+        click.echo(f"{prefix}{line}", err=True)
+
+    return _emit
 
 
 def _make_progress_handler(is_tty: bool) -> typing.Callable:
@@ -156,6 +173,7 @@ async def run_actions(
         client.on_notification("server/userMessage", _on_user_message)
 
         async def _on_log_records(params: dict) -> None:
+            stderr_line.before_other_output()
             for line in render_log_records(params):
                 click.echo(line, err=True)
 
@@ -175,11 +193,14 @@ async def run_actions(
         # waits on it so streamed output does not interleave with the prompt.
         prompt_idle = asyncio.Event()
         prompt_idle.set()
+        # Open-line state shared by every stderr writer of this batch
+        stderr_line = StderrLine()
         terminal_questions: TerminalQuestions | None = None
         if can_answer_questions:
             terminal_questions = TerminalQuestions(
                 prompt_idle=prompt_idle,
                 discard_pending_input=discard_pending_terminal_input,
+                stderr_line=stderr_line,
                 # Ctrl-C reaches a raw-mode prompt as a key, not as a signal;
                 # re-delivering it takes the same path as Ctrl-C outside one.
                 on_interrupt=lambda: signal.raise_signal(signal.SIGINT),
@@ -256,9 +277,12 @@ async def run_actions(
                 _resource_poll = _unreachable_poll
                 _resource_render = resource_usage.format_line
                 _resource_summary_poll = None
+
+            _emit_status_line = _stderr_line_resource_emit(stderr_line)
             async with resource_usage.periodic(
                 _resource_poll,
                 resource_usage_interval,
+                emit=_emit_status_line,
                 render=_resource_render,
                 summary_poll=_resource_summary_poll,
                 paused=prompt_idle,
@@ -380,19 +404,16 @@ async def run_actions(
                 preview_queue: asyncio.Queue[dict[str, typing.Any]] = asyncio.Queue()
                 accepting_previews = True
                 stderr_is_tty = sys.stderr.isatty()
-                # The label and text of the last printed preview. Consecutive
-                # previews of one project, action and interpreter share a label,
-                # and a snapshot that extends the previous one prints only the
-                # new part (snapshots are cumulative until #927).
-                last_preview_label: str | None = None
-                last_preview_text: str = ""
+                # Every unmarked preview prints its label and whole text as
+                # one block. Marked previews append their
+                # text to the open line instead. The label itself
+                # lives on the shared stderr line, marked or unmarked alike.
 
                 def clear_progress_line() -> None:
                     if stderr_is_tty:
                         click.echo("\r\033[K", nl=False, err=True)
 
                 def _print_preview(params: dict[str, typing.Any]) -> None:
-                    nonlocal last_preview_label, last_preview_text
                     value = typing.cast(
                         dict[str, typing.Any], params.get("value", {}) if params else {}
                     )
@@ -420,16 +441,18 @@ async def run_actions(
                         if interpreter:
                             label += f" [{interpreter}]"
                         label += f" ({project_str}) --\n"
-                        if label == last_preview_label and text.startswith(
-                            last_preview_text
-                        ):
-                            block = text[len(last_preview_text) :]
-                            if not block:
-                                continue
-                        else:
-                            block = label + text
-                        last_preview_label = label
-                        last_preview_text = text
+                        if action_data.get("separatePartialType") is True:
+                            # A marked partial appends its text to the open
+                            # line; the label prints only when it changes.
+                            stderr_line.write_marked(label, text)
+                            continue
+                        if stderr_line.is_open:
+                            # An unmarked preview after an open marked line
+                            # starts on exactly one fresh line, then prints its
+                            # label and whole text as one block.
+                            stderr_line.end_line()
+                        block = label + text
+                        stderr_line.last_label = label
                         if not block.endswith("\n"):
                             block += "\n"
                         clear_progress_line()
@@ -475,6 +498,7 @@ async def run_actions(
                     _ = preview_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await preview_task
+                    stderr_line.end_line()
                     clear_progress_line()
 
                 stdout_is_tty = sys.stdout.isatty()

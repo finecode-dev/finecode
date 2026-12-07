@@ -27,6 +27,8 @@ class _FakeStreamingCtx:
     ) -> None:
         self._partials = partials
         self.responses = responses
+        # A result-typed slot decides no separate final.
+        self.slot_final: None = None
 
     def __aiter__(self) -> typing.AsyncIterator[dict]:
         async def _gen() -> typing.AsyncIterator[dict]:
@@ -80,6 +82,8 @@ def _fake_response(
             self.status = status
             self.result_by_format = {"json": json_result or {}}
             self.return_code = return_code
+            self.separate_partial_type = False
+            self.final_outcome = None
 
     return _Resp()
 

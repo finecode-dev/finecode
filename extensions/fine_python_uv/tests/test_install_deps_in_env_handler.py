@@ -193,6 +193,7 @@ def _handler(editable_mode: str | None = None) -> UvInstallDepsInEnvHandler:
         config=UvInstallDepsInEnvHandlerConfig(editable_mode=editable_mode),
         command_runner=None,  # type: ignore[arg-type]
         logger=None,  # type: ignore[arg-type]
+        managed_env_layout=None,  # type: ignore[arg-type]
     )
 
 

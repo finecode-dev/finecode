@@ -1,10 +1,12 @@
 # docs: docs/cli.md
 import os
 import pathlib
+import sys
 
 import click
 
 from finecode import logger_utils
+from finecode_common import env_layout
 
 
 @click.command()
@@ -33,6 +35,13 @@ def start_mcp(workdir: str | None, log_level: str, wm_port_file: str | None):
     from finecode.wm_server.config import read_configs
 
     workdir_path = pathlib.Path(workdir) if workdir else pathlib.Path(os.getcwd())
+    try:
+        env_layout.refuse_other_workspace(workdir_path, pathlib.Path(sys.prefix))
+    except env_layout.DeclarationRefused as exc:
+        if exc.case == "other-workspace":
+            click.echo(f"FineCode: {exc.case}: {exc.message}", err=True)
+            raise SystemExit(1) from None
+        raise
     wm_telemetry = read_configs.read_wm_telemetry_config(workdir_path)
     logger_utils.init_logger(
         log_name="mcp_server",

@@ -1655,6 +1655,9 @@ class RunActionInProjectParams:
     progress_token: int | str | None = None
     caller_kwargs: dict | None = None
     traceparent: str | None = None
+    # The parent's expectation for the child's partial type:
+    # forwarded unchanged into the child run's options.
+    partial_type_check: dict[str, typing.Any] | None = None
     # The calling run. The nested run the WM starts from this inherits its
     # originating client, so a question asked from inside it reaches the same
     # person (ADR-0082 rule 1).
@@ -1672,6 +1675,7 @@ class RunActionInProjectResult(BaseResult):
     return_code: int
     subtree_stopped: bool
     result: dict | None = None
+    separate_partial_type: bool = False
 
 
 @dataclasses.dataclass
@@ -2035,6 +2039,9 @@ class ErRunActionResult(BaseResult):
     result_by_format: dict | None = None
     status: str | None = None
     subtree_stopped: bool | None = None
+    # Set for a separate-partial-type run: the decided outcome.
+    separate_partial_type: bool = False
+    final_outcome: typing.Literal["stop", "returned", "none"] | None = None
 
 
 @dataclasses.dataclass
@@ -2067,6 +2074,9 @@ class ErRunHandlersResult(BaseResult):
     return_code: int | None = None
     context: dict | None = None
     subtree_stopped: bool | None = None
+    # Set for a separate-partial-type run (D4.missing): the decided outcome.
+    separate_partial_type: bool = False
+    final_outcome: typing.Literal["stop", "returned", "none"] | None = None
 
 
 @dataclasses.dataclass

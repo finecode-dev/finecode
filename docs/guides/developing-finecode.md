@@ -108,6 +108,189 @@ the devcontainer's autostart script is a no-op and there is no server to connect
 the workspace is prepared, add the flag to re-prepare runs as well — see
 [Running checks](#running-checks).
 
+### Managed devcontainer setup
+
+The FineCode devcontainer checkout is a managed workspace: FineCode creates
+and uses every environment outside the source root, at
+`<envs-root>/<project-rel>/.venvs/<env>`, and the uv cache is the shared bind
+mount at `<mount-path>/.shared/uv-cache`, on the same device as the
+environments. Without a managed declaration nothing changes: environments
+live at `<project>/.venvs/<env>`, as described in
+[Preparing Environments](preparing-environments.md).
+
+#### Declaration
+
+A checkout declares itself managed with two files:
+
+- the layout file `<L>/finecode/<ws>/finecode-layout.toml`, owned by the
+  storage wrapper outside every checkout:
+  ```toml
+  format_version = 1
+  source_root = "source"  # relative to this file's directory
+  envs_root = "envs"      # relative to this file's directory
+  mounted_at = "/workspaces/finecode-layout/finecode/main"  # container path
+  ```
+- the managed flag `<source>/.git/finecode/managed-workspace.toml`, inside
+  the checkout:
+  ```toml
+  format_version = 1
+  layout_file = "../finecode-layout.toml"  # relative to the source root
+  ```
+
+Both files are closed: unknown keys, a missing key, or
+`format_version != 1` refuses every FineCode process with `layout-malformed`.
+Without both files nothing changes.
+
+#### Reaching environments
+
+In-source scripts reach environments through the stdlib launcher
+`scripts/fc-env` instead of hardcoding `.venvs` paths:
+
+```sh
+scripts/fc-env run <project-rel> <env> [args...]  # exec the env's python
+scripts/fc-env env-path <project-rel> <env>        # print the address if the env exists
+scripts/fc-env address <project-rel> <env>         # print the address either way
+```
+
+`<project-rel>` is relative to the source root containing the launcher, and
+resolution is the same from any working directory. For example, to activate
+the `dev_workspace` env:
+
+```bash
+_FC_ENV="$(scripts/fc-env env-path . dev_workspace 2>/dev/null)" && . "$_FC_ENV/bin/activate"; unset _FC_ENV
+```
+
+The launcher needs at least Python 3.11 whenever a managed declaration is
+present — older interpreters refuse with `python-too-old` — and behaves as
+today without one.
+
+#### Refusals
+
+Every other process either uses the managed address or refuses with a named
+error. Every command first checks the declaration (and, for
+`run --workdir=`, the given workdir) and the running interpreter; a broken
+or foreign declaration refuses before any subcommand body runs — no log
+file, discovery file or environment action happens — exiting 1 with
+`FineCode: <case>: <message>`:
+
+| Case | When it fires |
+| --- | --- |
+| `flag-without-layout` | Flag present, no layout file found |
+| `layout-without-flag` | Layout file present, no flag |
+| `declaration-mismatch` | Flag and layout file disagree, or the layout's source root is not the flagged directory |
+| `git-not-directory` | The claimed source root has no `.git` directory |
+| `envs-root-out-of-bounds` | The envs root escapes the layout directory, or equals/contains/lies inside the source root |
+| `layout-malformed` | Unparseable file, bad keys, or `format_version != 1` |
+| `seen-at-other-path` | Valid declaration seen at another path than `mounted_at` (e.g. the host); names both paths |
+| `in-source-environments` | A `<project>/.venvs` directory exists in a managed workspace; names the project and the path |
+| `in-source-interpreter` | The running interpreter sits inside a managed source root |
+| `python-too-old` | A declaration is present and Python is older than 3.11 |
+| `other-workspace` | The served directory belongs to another workspace of the same layout, or contains one's source root; names both workspaces |
+| `removal-in-progress` | A removal marker names this workspace (or is unreadable); the WM start refuses fail-closed, naming the workspace and removal |
+| `workspace-environment` | A managed workspace setting names its variable and reason (`<VAR>: <reason>`); the WM, clients and ERs refuse before starting with the inherited environment |
+| `environment-missing` | The launcher found no interpreter at the managed address |
+
+In particular, a host process that sees the checkout at any path other than
+the recorded one refuses with `seen-at-other-path` before doing anything:
+opening the managed checkout through a different bind is an error, not a
+second layout. Mounting the layout root at the container path on the host is
+not promised to work — develop inside the container.
+
+A WM started before the same-workspace enforcement landed does not enforce it
+until it is restarted: after upgrading, run `stop-wm` (from inside the target
+workspace, or with `--workdir`) and let the next command start a fresh server.
+A restarted WM refuses directories of another workspace as above.
+
+#### Multiple workspaces
+
+A layout holds one workspace per agent: `<L>/finecode/<ws>/` siblings, each
+with its own source, environments, assistant home and WM. A FineCode process
+serves exactly one workspace — run it from inside that workspace's source or
+pass `--workdir`; a directory of another workspace (or above the workspaces)
+refuses with `other-workspace`, and a WM start refuses with
+`removal-in-progress` while a removal marker exists.
+
+Creating, syncing and removing workspaces is private owner tooling that runs
+from the owning workspace, never from the one being removed; removal refuses
+while uncarried work or workspace processes exist and deletes `home` and
+`cache` with the workspace. The lifecycle tooling's README under `.agents`
+lists the exact invocations. Publish or sideload the VS Code extension build
+that maps each folder to its interpreter before running the new client setup
+in a container window.
+
+#### Defined workspace environment
+
+In a managed workspace the WM and everything it starts run with a defined
+workspace environment built from the wrapper and the workspace's user-layer
+configuration, whichever client started the WM ([ADR-0218](../../finecode_internal_docs/adr/0218-in-a-managed-workspace-the-wm-and-its-runners-run-with-a-defined-workspace-environment.md)).
+The serving WM re-executes itself with exactly this mapping before any file
+is created; a build failure stops the start with
+`FineCode: workspace-environment: <VAR>: <reason>` and no process ever
+runs with the inherited environment. Unmanaged workspaces are unchanged.
+
+The mapping holds exactly these keys, in this `PATH` order:
+
+| Key | Value |
+| --- | --- |
+| `HOME` | `<wrapper>/home` |
+| `PATH` | recorded installation directories (record order), then `<envs>/.venvs/dev_workspace/bin`, then `/usr/local/sbin`, `/usr/local/bin`, `/usr/sbin`, `/usr/bin`, `/sbin`, `/bin` (first occurrence kept) |
+| `TMPDIR` | the workspace temporary directory (below) |
+| `UV_CACHE_DIR` | `<L>/.shared/uv-cache` |
+| `UV_PYTHON_INSTALL_DIR` | `<L>/.shared/uv-python` |
+| `GIT_TERMINAL_PROMPT` | `0` |
+| `GIT_SSH_COMMAND` | `ssh -o BatchMode=yes` |
+| `LANG` | `C.UTF-8` unless configured |
+| configured names | every valid `[environment]` entry (below) |
+
+Nothing else comes from the starting client: shell variables, forwarded
+credentials and extra `PATH` entries are absent by construction. The
+`[environment]` table of `finecode-workspace-user.toml` holds only
+configurable names — `LANG`, `LC_<A-Z>+`, `TZ`, the upper- and lowercase
+proxy names, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`,
+`CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO`,
+`FINECODE_OTLP_ENDPOINT`, `FINECODE_WAL_ENABLED`,
+`FINECODE_MAX_CONCURRENT_PROCESSES`, `FINECODE_ER_LOG_LEVEL`,
+`FINECODE_ER_ENV_*_LOG_LEVEL` and every `FINECODE_*_LOG_GROUP_*` name —
+with per-key value validation; anything else is refused naming the key.
+The `[installations]` table is written by setup
+(`scripts/record_installations.py`), never by hand.
+See [configuration](configuration.md).
+
+`TMPDIR` is a per-workspace directory under `/tmp`
+([ADR-0222](../../finecode_internal_docs/adr/0222-a-managed-workspaces-temporary-directory-lies-outside-the-managed-layout.md)):
+`fc-` followed by the first 16 hex digits of SHA-256 over the UTF-8 bytes
+of the wrapper's real path, distinct per wrapper, created owner-only
+(`0o700`) when missing, refused when the path would exceed 40 bytes, lie
+under `<L>`, or be a symlink, a non-directory, foreign-owned or
+group/other-accessible. A project created in `TMPDIR` is served as
+unmanaged; `<ws>/home`, `<ws>/cache/...` and `<ws>/envs` refuse
+`layout-without-flag` at every entry instead of being served as projects.
+
+Accepted costs: no variable from the user's shell or the starting client
+reaches tools (D8.cost); user-level tool configuration and per-workspace
+cold caches (D9.cost-config); assistant-home dotfiles reaching handler
+tools and vice versa (D9.cost-shared); client-only `FINECODE_*` settings
+not applying until configured (D9.cost-settings); the debug-mode and
+same-runner variables an assistant may additionally carry (D5.cost-allowlist);
+the temporary directory surviving workspace removal and tools failing until
+the next start re-creates it after a deletion (D12.cost-removal,
+D12.cost-cleaner). Assistant installations live outside every home and
+outside `<L>` ([ADR-0220](../../finecode_internal_docs/adr/0220-assistant-installations-live-outside-every-workspace-home.md));
+assistants inherit the runner environment plus only their fixed variables
+([ADR-0221](../../finecode_internal_docs/adr/0221-assistants-inherit-the-runner-environment-and-there-is-no-launch-environment-interface.md)).
+
+#### Installs prove hardlink reuse
+
+Every install in a managed workspace must prove hardlink reuse of the shared
+uv cache (ADR-0112): the installer probes the link before installing, passes
+`--link-mode=hardlink`, and verifies shared inodes afterwards. A cache on
+another device fails naming the condition (`link-probe-failed`, usually
+`EXDEV`) instead of silently copying; a copied payload fails as
+`payload-copied`; a missing cache entry fails closed as
+`cache-entry-not-found`. `pip` and `virtualenv` handlers cannot prove reuse
+and refuse in a managed workspace; use the uv installer. The wheel-mode
+wheelhouse lives in the resolved `dev_workspace` venv's `cache/wheelhouse`. Extension environment writers run these checks through [`IManagedEnvLayout`](../reference/services.md#managed-environment-layout-with-imanagedenvlayout).
+
 ## Continuous Integration
 
 CI must exercise the current branch's source, so it has the same requirement as any contributor's dev environment: `finecode`, `finecode_dev_common_preset`, and the other monorepo packages need to be installed **editable, from local source** — not from a released version.
@@ -123,7 +306,7 @@ The canonical, maintained implementation of "install all local packages editable
 ci = "wheel"
 ```
 
-`prepare-envs` builds each [workspace package](../glossary.md#workspace-package)'s wheel with `build_python_artifact` — each on its own project's runner, so per-project builder overrides and config apply — into `<workspace-root>/.venvs/dev_workspace/cache/wheelhouse`, then installs every non-`dev_workspace` [execution environment](../glossary.md#execution-environment) from those wheels. A cold install is measured in minutes instead of the ~2h an all-editable install cost. Local dev-envs default to `editable`; `prepare-envs --workspace-packages=wheel|editable` overrides the mode for one run. The wheelhouse is a snapshot: an edit to a workspace package is not visible to a wheel-mode env until the next `prepare-envs`.
+`prepare-envs` builds each [workspace package](../glossary.md#workspace-package)'s wheel with `build_python_artifact` — each on its own project's runner, so per-project builder overrides and config apply — into `<workspace-root>/.venvs/dev_workspace/cache/wheelhouse` (in-source spelling; managed checkouts resolve the address outside the source root), then installs every non-`dev_workspace` [execution environment](../glossary.md#execution-environment) from those wheels. A cold install is measured in minutes instead of the ~2h an all-editable install cost. Local dev-envs default to `editable`; `prepare-envs --workspace-packages=wheel|editable` overrides the mode for one run. The wheelhouse is a snapshot: an edit to a workspace package is not visible to a wheel-mode env until the next `prepare-envs`.
 
 **uv cache placement in CI.** Every CI job that runs `prepare-envs` points `UV_CACHE_DIR` at `$RUNNER_TEMP/uv-cache`, on the same filesystem as the venvs, so uv can hardlink package files instead of copying them. `RUNNER_TEMP` is wiped between jobs, so the cache is persisted with `actions/cache/restore`/`save`, restored (never blocking) only when the venvs cache misses, and trimmed of workspace-package entries before it is saved. Each saved entry is a new multi-GB artifact, so four of them (three public OS legs plus the private job) compete for the repository's cache quota; if the total does not fit, the least-valuable leg is dropped. Full details and the local verification recipe: [`uv` cache placement in containers](preparing-environments.md#uv-cache-placement-in-containers).
 
@@ -720,6 +903,11 @@ Each `yield`ed value is treated as a partial result. The framework:
 
 The final accumulated result becomes the action's return value. If no value is accumulated (generator yields nothing), the result is `None`.
 
+An action that declares a separate partial-result type (`PARTIAL_RESULT_TYPE`)
+refuses async-generator handlers: the generator is closed before its first item
+and the run fails naming the action and the handler. Stream explicit sends from a
+coroutine handler instead, and give the partial type its own `update()`.
+
 ### Pattern: yield before blocking
 
 For handlers that start a server or watcher and then block indefinitely, yield the result as soon as the resource is ready, then enter the blocking loop:
@@ -767,6 +955,19 @@ Both checks happen in the same place in `execute_action_handler` (`finecode_exte
 ### Sub-action partial results
 
 Calling `run_action(sub_action, ...)` discards all intermediate yields — only the final accumulated result is returned. To receive intermediate yields from a sub-action, use `run_action_iter(sub_action, ...)` instead. The queue path above is what makes this work.
+
+### Separate partial-result types
+
+An action with a declared `PARTIAL_RESULT_TYPE` (a dataclass based on
+`RunActionPartialResult`) streams a side channel: sends are checked against the
+declared type at the `send` call, never folded into the final result, and never
+carrying coverage. Same-type sends in one window fold with the type's own
+`update()`; a send of a different concrete type flushes the window first. A
+`RunActionWithPartialResultsContext` run context is refused for these actions at
+load. The ER reply carries the final value with its outcome (`stop`, `returned`
+or `none`); the WM takes that reply as the final result, marks each partial
+notification with `"separatePartialType": true`, and never merges partials into
+the final result.
 
 ### MCP real-time streaming
 

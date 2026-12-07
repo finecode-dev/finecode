@@ -76,6 +76,28 @@ def _delegated_call_key(
     return (id(runner.client), parent_partial_token)
 
 
+async def _delegated_child_is_separate(
+    runner: ExtensionRunnerInfo,
+    params: _internal_client_types.RunActionInProjectParams,
+    ws_context: context.WorkspaceContext,
+    executor: ProjectExecutor,
+) -> bool:
+    """Whether the delegated child action carries a separate partial type."""
+    project = ws_context.ws_projects.get(runner.working_dir_path)
+    if not isinstance(project, domain.CollectedProject):
+        return False
+    try:
+        action_name = await executor._resolve_action_name(params.action_source, project)
+    except Exception:  # noqa: BLE001 - unresolvable source reads as result-typed
+        return False
+    action = next((a for a in project.actions if a.name == action_name), None)
+    if action is None:
+        return False
+    if action.canonical_source is None:
+        await proxy_utils.ensure_action_metadata(action, project, ws_context)
+    return action.separate_partial_type
+
+
 async def _discard_delegated_output(
     ctx: proxy_utils.RunWithPartialResultsContext,
 ) -> None:
@@ -274,11 +296,14 @@ class _BridgeHandlers:
             orchestration_depth=params.meta.orchestration_depth,
             caller_kwargs=params.caller_kwargs,
             origin=origin,
+            partial_type_check=params.partial_type_check,
         )
+        final_json = result.result_by_format.get("json", {})
         return _internal_client_types.RunActionInProjectResult(
-            result=result.result_by_format.get("json", {}),
+            result=final_json if isinstance(final_json, dict) else {},
             return_code=result.return_code,
             subtree_stopped=_verdict_of(origin),
+            separate_partial_type=result.separate_partial_type,
         )
 
     async def _run_streaming_action(
@@ -296,6 +321,21 @@ class _BridgeHandlers:
         child_progress_token: str | None = None
         if params.progress_token is not None:
             child_progress_token = str(uuid.uuid4())
+        child_separate = await _delegated_child_is_separate(
+            runner, params, executor.ws_context, executor
+        )
+
+        def _relay_value(partial_raw: dict) -> str:
+            partial_json: dict[str, typing.Any] = partial_raw.get("json", {})
+            if child_separate:
+                return json.dumps(
+                    {
+                        "separatePartialType": True,
+                        "json": partial_json,
+                    }
+                )
+            return json.dumps(partial_json)
+
         async with executor.run_action_with_partial_results(
             action_source=params.action_source,
             params=params.payload,
@@ -307,6 +347,7 @@ class _BridgeHandlers:
             orchestration_depth=params.meta.orchestration_depth,
             caller_kwargs=params.caller_kwargs,
             origin=origin,
+            partial_type_check=params.partial_type_check,
             delegated_progress_limit=(
                 DELEGATED_PROGRESS_PENDING_LIMIT
                 if params.progress_token is not None
@@ -333,7 +374,7 @@ class _BridgeHandlers:
                             _internal_client_types.PROGRESS,
                             _internal_client_types.ProgressParams(
                                 token=parent_partial_token,
-                                value=json.dumps(partial_raw.get("json", {})),
+                                value=_relay_value(partial_raw),
                             ),
                         )
 
@@ -410,12 +451,30 @@ class _BridgeHandlers:
                         _internal_client_types.PROGRESS,
                         _internal_client_types.ProgressParams(
                             token=parent_partial_token,
-                            value=json.dumps(partial_raw.get("json", {})),
+                            value=_relay_value(partial_raw),
                         ),
                     )
+            if ctx.slot_final is not None:
+                slot = ctx.slot_final
+                final_json = slot.result_by_format.get("json", {})
+                return _internal_client_types.RunActionInProjectResult(
+                    result=final_json if isinstance(final_json, dict) else {},
+                    return_code=slot.return_code,
+                    subtree_stopped=_verdict_of(origin),
+                    separate_partial_type=True,
+                )
             if ctx.responses:
                 final = ctx.responses[0]
-                if call_entry.state != "released" and final.status != "streamed":
+                # A separate-type child's final never travels as a bare
+                # partial: its slot decides the reply above, and
+                # a failed slot raises at the context exit. Re-emitting the
+                # first env reply here would hand the parent an unmarked value
+                # that masks the real outcome.
+                if (
+                    call_entry.state != "released"
+                    and final.status != "streamed"
+                    and not child_separate
+                ):
                     final_json = final.result_by_format.get("json", {})
                     if partial_count == 0 and final_json:
                         assert runner.client is not None

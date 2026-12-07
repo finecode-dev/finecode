@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import unittest.mock
 from typing import Any
 
 import pytest
@@ -874,3 +875,199 @@ async def test_two_specs_of_one_npm_package_fail_the_later_one(
     assert [cmd for cmd in _commands(runner) if cmd[0:2] == ["pi", "install"]] == [
         ["pi", "install", A, "-l", "--approve"]
     ]
+
+
+def _user_listing(user_dir: pathlib.Path) -> str:
+    path = user_dir / "npm" / "node_modules" / "a"
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "package.json").write_text(json.dumps({"version": "1.0.0"}))
+    return f"User packages:\n  {A}\n    {path}"
+
+
+@pytest.mark.asyncio
+async def test_pi_install_managed_uses_recorded_env_and_no_local_flag(
+    pi_on_path: None, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A managed install runs with the recorded environment at user scope.
+
+    The install inherits the runner's own environment plus the Pi fixed
+    variables and the npm scripts guard, and must not pass `-l`, so the
+    package lands in the workspace home's agent directory instead of the
+    shared project.
+    """
+    from finecode_extension_api.interfaces import isetupinstallations
+
+    home = tmp_path / "L" / "finecode" / "ws" / "home"
+    home.mkdir(parents=True)
+    install_bin = tmp_path / "inst" / "bin"
+    install_bin.mkdir(parents=True)
+    exe = install_bin / "pi"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(exe, 0o755)
+    scratch_tmp = tmp_path / "tmp"
+    scratch_tmp.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("PI_CODING_AGENT_SESSION_DIR", raising=False)
+    monkeypatch.setenv("TMPDIR", str(scratch_tmp))
+    monkeypatch.setenv(
+        "PATH", str(install_bin) + os.pathsep + os.environ.get("PATH", "")
+    )
+    user_dir = home / ".pi" / "agent"
+    runner = _FakeCommandRunner(
+        [
+            (0, "No packages installed.", ""),
+            (0, "", ""),
+            (0, _user_listing(user_dir), ""),
+        ]
+    )
+    fake = _FakeInstallations((install_bin,), tmp_path / "inst")
+
+    result = await run_handler(
+        InstallPiPackagesHandler,
+        SetupSystemRunPayload(),
+        action_cls=SetupSystemAction,
+        project_dir=tmp_path,
+        service_overrides={
+            ICommandRunner: runner,
+            isetupinstallations.ISetupInstallations: fake,
+        },
+        handler_config={"packages": [A]},
+    )
+
+    assert isinstance(result, SetupSystemRunResult)
+    assert result.installed == [f"pi package {A}"]
+    assert result.failed == []
+    assert _commands(runner)[1] == [str(exe), "install", A, "--approve"]
+    _cmd, _cwd, env = runner.calls[1]
+    assert env is not None
+    assert env["HOME"] == str(home)
+    assert env["PI_CODING_AGENT_DIR"] == str(home / ".pi" / "agent")
+    assert env["npm_config_ignore_scripts"] == "true"
+
+
+@pytest.mark.asyncio
+async def test_pi_install_unmanaged_unchanged(
+    pi_on_path: None, tmp_path: pathlib.Path
+) -> None:
+    """Without a managed workspace the handler installs project-locally as today."""
+    runner = _FakeCommandRunner(
+        [
+            (0, "No packages installed.", ""),
+            (0, "", ""),
+            (0, _listing(tmp_path, A), ""),
+        ]
+    )
+
+    result = await _run(runner, [A], project_dir=tmp_path)
+
+    assert result.installed == [f"pi package {A}"]
+    assert _commands(runner)[1] == ["pi", "install", A, "-l", "--approve"]
+
+
+class _FakeInstallations:
+    """An installations service rooted at scratch directories."""
+
+    def __init__(
+        self,
+        directories: tuple[pathlib.Path, ...] | None,
+        home: pathlib.Path,
+    ) -> None:
+        self._directories = directories
+        self._home = home
+
+    def paths(self) -> Any:
+        if self._directories is None:
+            return None
+        from finecode_extension_api.interfaces import isetupinstallations
+
+        return isetupinstallations.InstallationPaths(
+            directories=self._directories,
+            installation_home=self._home,
+        )
+
+
+@pytest.mark.asyncio
+async def test_managed_packages_env_is_kind_b(
+    pi_on_path: None, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A managed install runs with the runner env plus the Pi set at user scope.
+
+    The mapping is the runner's own environment plus exactly the Pi fixed
+    variables and the npm scripts guard, never the project-local flag, so the
+    package lands in the workspace home's agent directory.
+    """
+    from finecode_extension_api.interfaces import isetupinstallations
+
+    home = tmp_path / "L" / "finecode" / "ws" / "home"
+    home.mkdir(parents=True)
+    install_bin = tmp_path / "inst" / "bin"
+    install_bin.mkdir(parents=True)
+    exe = install_bin / "pi"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(exe, 0o755)
+    scratch_tmp = tmp_path / "tmp"
+    scratch_tmp.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("PI_CODING_AGENT_SESSION_DIR", raising=False)
+    monkeypatch.setenv("TMPDIR", str(scratch_tmp))
+    monkeypatch.setenv(
+        "PATH", str(install_bin) + os.pathsep + os.environ.get("PATH", "")
+    )
+    expected = dict(os.environ)
+    user_dir = home / ".pi" / "agent"
+    runner = _FakeCommandRunner(
+        [
+            (0, "No packages installed.", ""),
+            (0, "", ""),
+            (0, _user_listing(user_dir), ""),
+        ]
+    )
+    fake = _FakeInstallations((install_bin,), tmp_path / "inst")
+    _ = install_pi_packages_handler.InstallPiPackagesHandler(
+        install_pi_packages_handler.InstallPiPackagesHandlerConfig(packages=[A]),
+        unittest.mock.MagicMock(),
+        unittest.mock.MagicMock(),
+        unittest.mock.MagicMock(),
+        installations=fake,
+    )
+
+    result = await run_handler(
+        InstallPiPackagesHandler,
+        SetupSystemRunPayload(),
+        action_cls=SetupSystemAction,
+        project_dir=tmp_path,
+        service_overrides={
+            ICommandRunner: runner,
+            isetupinstallations.ISetupInstallations: fake,
+        },
+        handler_config={"packages": [A]},
+    )
+
+    assert isinstance(result, SetupSystemRunResult)
+    assert result.installed == [f"pi package {A}"]
+    assert result.failed == []
+    assert _commands(runner)[1] == [str(exe), "install", A, "--approve"]
+    _cmd, _cwd, env = runner.calls[1]
+    assert env == {
+        **expected,
+        "PI_CODING_AGENT_DIR": str(home / ".pi" / "agent"),
+        "PI_SKIP_VERSION_CHECK": "1",
+        "npm_config_ignore_scripts": "true",
+    }
+
+
+@pytest.mark.asyncio
+async def test_unmanaged_unchanged(pi_on_path: None, tmp_path: pathlib.Path) -> None:
+    """Without a record the handler installs project-locally as today."""
+    runner = _FakeCommandRunner(
+        [
+            (0, "No packages installed.", ""),
+            (0, "", ""),
+            (0, _listing(tmp_path, A), ""),
+        ]
+    )
+
+    result = await _run(runner, [A], project_dir=tmp_path)
+
+    assert result.installed == [f"pi package {A}"]
+    assert _commands(runner)[1] == ["pi", "install", A, "-l", "--approve"]

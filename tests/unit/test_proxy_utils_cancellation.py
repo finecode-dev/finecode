@@ -15,6 +15,8 @@ def _build_session(tmp_path: pathlib.Path):
     project = wm_testing.make_single_action_project(
         dir_path=tmp_path, action_name="test_action"
     )
+    # A resolved project: the entry does not re-resolve metadata.
+    project.actions[0].canonical_source = "test.actions.TestAction"
     ws_context = wm_testing.make_workspace_context(project=project, runner=runner)
     return client, project, ws_context
 

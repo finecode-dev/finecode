@@ -1,4 +1,9 @@
+import pathlib
+import sys
+
 import click
+
+from finecode_common import env_layout
 
 from finecode.cli_app.cli import (
     bootstrap,
@@ -18,8 +23,24 @@ from finecode.mcp_server.cli import start_mcp
 from finecode.wm_server.cli import start_wm_server
 
 
-@click.group()
-def cli(): ...
+@click.group(invoke_without_command=True)
+@click.pass_context
+def cli(ctx: click.Context) -> None:
+    # in a broken or foreign managed declaration every
+    # FineCode process refuses before any subcommand body runs, so no log
+    # file, discovery file or env action happens. Unmanaged: no output.
+    try:
+        env_layout.find_layout(pathlib.Path.cwd())
+    except env_layout.DeclarationRefused as exc:
+        click.echo(f"FineCode: {exc.case}: {exc.message}", err=True)
+        raise SystemExit(1) from None
+    try:
+        env_layout.refuse_in_source_interpreter(pathlib.Path(sys.prefix))
+    except env_layout.DeclarationRefused as exc:
+        click.echo(f"FineCode: {exc.case}: {exc.message}", err=True)
+        raise SystemExit(1) from None
+    if ctx.invoked_subcommand is None:
+        click.echo(ctx.get_help())
 
 
 cli.add_command(run)

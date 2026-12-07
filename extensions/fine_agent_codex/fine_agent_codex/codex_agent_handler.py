@@ -9,7 +9,7 @@ import tempfile
 import time
 import typing
 
-from fine_agent import backend_support
+from fine_agent import assistant_launch, backend_support
 from fine_agent.history_types import (
     AgentBackend,
     AgentRunObservation,
@@ -35,12 +35,13 @@ from fine_agent.session_support import (
     session_project_error,
     with_session,
 )
-from fine_agent.snapshot_stream import SnapshotStream
+from fine_agent.text_delta_stream import TextDeltaStream
 from finecode_extension_api import code_action
 from finecode_extension_api.interfaces import (
     icommandrunner,
     ilogger,
     iprojectinfoprovider,
+    isetupinstallations,
     iuser_messenger,
 )
 from finecode_extension_api.resource_uri import resource_uri_to_path
@@ -77,6 +78,10 @@ class CodexAgentHandlerConfig(code_action.ActionHandlerConfig):
     skip_git_repo_check: bool = False
     settle_timeout_sec: float = 900.0
     profiles: dict[str, CodexAgentProfile] = dataclasses.field(default_factory=dict)
+
+
+class _SpawnSetupError(Exception):
+    """The installations record refused a run; the message is the failure text."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -156,11 +161,10 @@ class CodexAgentHandler(
 ):
     """Run Codex and stream the latest completed agent message.
 
-    Snapshots flush once per completed agent message, with no time-driven
+    Deltas flush once per completed agent message, with no time-driven
     flush (i = infinity). For M agent messages over T seconds, at most
-    M + ceil(T / i) + 1, or M + 1, partials are sent. Snapshot text across
-    those hops is bounded by that count times the longest message; terminal
-    fields are not part of this bound.
+    M + 1 partials are sent. Each partial carries only new text; the final
+    result stays the return value.
     """
 
     def __init__(
@@ -170,34 +174,55 @@ class CodexAgentHandler(
         command_runner: icommandrunner.ICommandRunner,
         user_messenger: iuser_messenger.IUserMessenger,
         project_info_provider: iprojectinfoprovider.IProjectInfoProvider,
+        installations: isetupinstallations.ISetupInstallations,
     ) -> None:
         self.config = config
         self.logger = logger
         self.command_runner = command_runner
         self.user_messenger = user_messenger
         self.project_info_provider = project_info_provider
+        self.installations = installations
+
+    def _spawn_options(self, project_dir: pathlib.Path) -> backend_support.SpawnOptions:
+        """Build the spawn options from the installations record.
+
+        Raises :class:`_SpawnSetupError` with the display text when the run
+        cannot start (an escaping home, a missing executable, a stale
+        record, or an unreadable record).
+        """
+        try:
+            return backend_support.assistant_spawn_options(
+                "codex", self.installations, self.command_runner, project_dir
+            )
+        except (
+            assistant_launch.AssistantStartRefused,
+            assistant_launch.AssistantNotInstalled,
+            assistant_launch.InstallationsRecordChanged,
+            isetupinstallations.InstallationsRecordError,
+        ) as error:
+            raise _SpawnSetupError(str(error)) from error
 
     async def run(
         self,
         payload: RunAgentTaskRunPayload,
         run_context: RunAgentTaskRunContext,
     ) -> RunAgentTaskRunResult:
-        snapshots = SnapshotStream(
+        stream = TextDeltaStream(
             run_context.partial_result_sender,
             min_interval_sec=None,
-            logger=self.logger,
         )
-        result = await self._run_with_snapshots(payload, run_context, snapshots)
-        return await snapshots.finish(result)
+        result = await self._run_with_snapshots(payload, run_context, stream)
+        await stream.flush()
+        return result
 
     async def _run_with_snapshots(
         self,
         payload: RunAgentTaskRunPayload,
         run_context: RunAgentTaskRunContext,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
     ) -> RunAgentTaskRunResult:
         if payload.continue_session is not None:
-            return await self._run_continuation(payload, run_context, snapshots)
+            return await self._run_continuation(payload, run_context, stream)
         settings = self._resolve(payload.profile)
         if isinstance(settings, str):
             failed = RunAgentTaskRunResult(
@@ -247,14 +272,44 @@ class CodexAgentHandler(
                         )
                         failed = dataclasses.replace(failed, observation=observation)
                     return failed
-            command = self._build_command(settings, answer_path, schema_path)
             project_dir = self.project_info_provider.get_current_project_dir_path()
+            try:
+                options = self._spawn_options(project_dir)
+            except _SpawnSetupError as error:
+                failed = RunAgentTaskRunResult(
+                    status=AgentRunStatus.FAILED,
+                    error=str(error),
+                    duration_sec=time.monotonic() - started,
+                )
+                if payload.capture_history:
+                    observation = _pre_session_observation(
+                        ["no native session was available"]
+                    )
+                    version, version_gap = await self._probe_backend_version()
+                    gaps = [*observation.gaps]
+                    if version_gap is not None:
+                        gaps.append(version_gap)
+                    observation = dataclasses.replace(
+                        observation, backend_version=version, gaps=gaps
+                    )
+                    failed = dataclasses.replace(failed, observation=observation)
+                return failed
+            for warning in options.warnings:
+                self.logger.warning(warning)
+            command = self._build_command(
+                settings,
+                answer_path,
+                schema_path,
+                executable=options.executable,
+                extra_args=options.extra_args,
+            )
             self.logger.debug(f"Starting codex: {command!r} in {project_dir}")
-
+            spawn_env = dict(options.env) if options.env is not None else None
             try:
                 process = await self.command_runner.start_long_running(
                     command,
                     cwd=project_dir,
+                    env=spawn_env,
                     new_process_group=True,
                 )
             except icommandrunner.CommandStartError as error:
@@ -286,7 +341,7 @@ class CodexAgentHandler(
                 answer_path,
                 project_dir,
                 started,
-                snapshots,
+                stream,
             )
         finally:
             tmpdir.cleanup()
@@ -318,7 +373,7 @@ class CodexAgentHandler(
         self,
         payload: RunAgentTaskRunPayload,
         run_context: RunAgentTaskRunContext,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
     ) -> RunAgentTaskRunResult:
         ref = payload.continue_session
         assert ref is not None
@@ -351,10 +406,11 @@ class CodexAgentHandler(
             usage_provenance=_unknown_provenance(),
             gaps=[],
         )
+        lookup_root = codex_history.codex_home()
         observation = await asyncio.to_thread(
             codex_history.locate_codex_history,
             lookup_state,
-            codex_history.codex_home(),
+            lookup_root,
         )
         main = next(
             (f for f in observation.files if f.role is NativeHistoryRole.MAIN), None
@@ -404,15 +460,27 @@ class CodexAgentHandler(
                         f"could not write codex schema file: {error}",
                         started,
                     )
+            try:
+                options = self._spawn_options(project_dir)
+            except _SpawnSetupError as error:
+                return self._continuation_failure(payload, str(error), started)
+            for warning in options.warnings:
+                self.logger.warning(warning)
             command = self._build_command(
-                settings, answer_path, schema_path, continue_session=ref
+                settings,
+                answer_path,
+                schema_path,
+                executable=options.executable,
+                continue_session=ref,
+                extra_args=options.extra_args,
             )
             self.logger.debug(f"Continuing codex: {command!r} in {project_dir}")
-
+            spawn_env = dict(options.env) if options.env is not None else None
             try:
                 process = await self.command_runner.start_long_running(
                     command,
                     cwd=project_dir,
+                    env=spawn_env,
                     new_process_group=True,
                 )
             except icommandrunner.CommandStartError as error:
@@ -431,7 +499,7 @@ class CodexAgentHandler(
                 answer_path,
                 project_dir,
                 started,
-                snapshots,
+                stream,
             )
         finally:
             tmpdir.cleanup()
@@ -446,7 +514,7 @@ class CodexAgentHandler(
         answer_path: pathlib.Path,
         project_dir: pathlib.Path,
         started: float,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
     ) -> RunAgentTaskRunResult:
         state = _CodexRunState()
         result: RunAgentTaskRunResult | None = None
@@ -459,7 +527,7 @@ class CodexAgentHandler(
                 settings,
                 answer_path,
                 state,
-                snapshots,
+                stream,
             )
         finally:
             teardown_error = await self._teardown(process)
@@ -513,12 +581,12 @@ class CodexAgentHandler(
         settings: _CodexRunSettings,
         answer_path: pathlib.Path,
         state: _CodexRunState,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
     ) -> RunAgentTaskRunResult:
         async with run_context.progress("Agent task", cancellable=True) as progress:
             try:
                 await asyncio.wait_for(
-                    self._drive(process, payload.prompt, progress, state, snapshots),
+                    self._drive(process, payload.prompt, progress, state, stream),
                     timeout=settings.settle_timeout_sec,
                 )
             except asyncio.CancelledError:
@@ -541,7 +609,7 @@ class CodexAgentHandler(
         prompt: str,
         progress: code_action.ProgressContext,
         state: _CodexRunState,
-        snapshots: SnapshotStream,
+        stream: TextDeltaStream,
     ) -> None:
         lines = process.stdout_lines()
         try:
@@ -579,9 +647,9 @@ class CodexAgentHandler(
                 if event.assistant_text is not None:
                     state.last_assistant_text = event.assistant_text
                     if event.kind is codex_stream.CodexEventKind.ITEM_COMPLETED:
-                        await snapshots.update(
-                            state.last_assistant_text, message_end=True
-                        )
+                        if event.assistant_text:
+                            await stream.append(event.assistant_text)
+                            await stream.end_message()
                 continue
 
             if event.kind is codex_stream.CodexEventKind.ERROR:
@@ -764,7 +832,9 @@ class CodexAgentHandler(
             model=model, thinking=thinking, settle_timeout_sec=float(timeout)
         )
 
-    def _executable(self) -> list[str]:
+    def _executable(self, executable: pathlib.Path | None = None) -> list[str]:
+        if executable is not None:
+            return [str(executable)]
         return ["codex"]
 
     def _build_command(
@@ -773,11 +843,13 @@ class CodexAgentHandler(
         answer_path: pathlib.Path,
         schema_path: pathlib.Path | None,
         *,
+        executable: pathlib.Path | None = None,
         continue_session: AgentSessionRef | None = None,
+        extra_args: typing.Sequence[str] = (),
     ) -> list[str]:
         if continue_session is None:
             parts = [
-                *self._executable(),
+                *self._executable(executable),
                 "--ask-for-approval",
                 "never",
                 "exec",
@@ -796,10 +868,11 @@ class CodexAgentHandler(
                 parts += ["--skip-git-repo-check"]
             if schema_path is not None:
                 parts += ["--output-schema", str(schema_path)]
+            parts += list(extra_args)
             parts += ["-"]
             return parts
         parts = [
-            *self._executable(),
+            *self._executable(executable),
             "--ask-for-approval",
             "never",
             "exec",
@@ -819,6 +892,7 @@ class CodexAgentHandler(
             parts += ["--skip-git-repo-check"]
         if schema_path is not None:
             parts += ["--output-schema", str(schema_path)]
+        parts += list(extra_args)
         parts += [continue_session.session_id, "-"]
         return parts
 
@@ -853,9 +927,8 @@ class CodexAgentHandler(
             usage_provenance=_codex_provenance(state.usage),
             gaps=[],
         )
-        observation = codex_history.locate_codex_history(
-            obs_state, codex_history.codex_home()
-        )
+        native_root = codex_history.codex_home()
+        observation = codex_history.locate_codex_history(obs_state, native_root)
         if observation.backend_version is None:
             version, version_gap = await self._probe_backend_version()
             gaps = [*observation.gaps]

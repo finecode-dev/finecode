@@ -355,8 +355,18 @@ config reason still leaves the old configuration in effect.
 When an ER crashes or is restarted:
 
 1. `runner_manager` detects the process exit and sets `ExtensionRunnerInfo.status = EXITED`.
-2. On the next request that needs that ER, `runner_start_service.get_or_start_runners_with_presets`
-   detects the non-RUNNING status and restarts it.
+2. The next request that needs that ER restarts it, depending on the path it takes:
+   - Lazy path (delegated calls and the run path, through
+     `runner_start_service.get_or_start_runner_with_auto_prepare`):
+     `runner_manager.get_or_start_runner` restarts an `EXITED` runner, within the
+     unexpected-exit budget. A runner in another terminal status raises.
+   - Pre-start of a top-level run (`proxy_utils._start_runner_or_update_config`): any runner
+     that is not `RUNNING` is restarted.
+   - File-routed requests into a project that is not yet resolved
+     (`find_project` → `runner_start_service.get_or_start_runners_with_presets`): the
+     dev_workspace runner is started only when the project has none. An `EXITED` or
+     `FAILED` one is not restarted, and the request fails until a batch start or a config
+     reload replaces it.
 3. After restart, `document_sync.py` re-sends open-document state from
    `WorkspaceContext.opened_documents` so the ER has the current file contents.
 

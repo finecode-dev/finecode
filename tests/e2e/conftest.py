@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import collections.abc
 import contextlib
+import importlib.util
 import os
-import shutil
 import signal
 import socket
 import subprocess
@@ -14,6 +15,15 @@ import time
 from pathlib import Path
 
 import pytest
+
+from tests.managed_fixtures import make_managed_tree
+from tests.venv_copies import (
+    copy_venv_for_test,
+    exit_on_shortfall,
+    measure_free_space,
+    per_test_venv_copies,
+    source_env,
+)
 
 # ---------------------------------------------------------------------------
 # Process helpers
@@ -49,7 +59,9 @@ def wait_for_port(host: str, port: int, timeout: float = 15.0) -> bool:
     return False
 
 
-def start_server(args: list[str], cwd: Path) -> subprocess.Popen:
+def start_server(
+    args: list[str], cwd: Path, *, python: Path | str | None = None
+) -> subprocess.Popen:
     """Launch ``python -m finecode <args>`` in an isolated process group.
 
     Using ``start_new_session=True`` ensures the server and any subprocesses
@@ -58,9 +70,16 @@ def start_server(args: list[str], cwd: Path) -> subprocess.Popen:
 
     Stderr is forwarded to the parent process (captured by pytest and shown on
     failure) via a background thread so the pipe buffer never blocks the child.
+
+    ``python`` selects the interpreter; the default is the test runner's own.
+    A managed interpreter re-executes a serving WM with the defined workspace
+    environment, dropping ambient variables, while an unmanaged one inherits
+    them unchanged — pass an unmanaged venv's python when the test needs the
+    child to see the ambient environment.
     """
+    executable = str(python) if python is not None else sys.executable
     proc = subprocess.Popen(
-        [sys.executable, "-m", "finecode", *args],
+        [executable, "-m", "finecode", *args],
         cwd=cwd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
@@ -148,26 +167,17 @@ def workspace_dir(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _repair_copied_venv_path(venv_dir: Path, old_venv_dir: Path) -> None:
-    """Rewrite the recorded self-path in a copied venv's activate script.
+@pytest.fixture(scope="session", autouse=True)
+def _require_free_space_for_venv_copies(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    exit_on_shortfall(measure_free_space(tmp_path_factory.getbasetemp(), source_env()))
 
-    `shutil.copytree` preserves the source venv's absolute path baked into
-    `bin/activate` (or `Scripts/activate.bat` on Windows) at creation time.
-    ``finecode.wm_server.runner.finecode_cmd`` reads that recorded path to
-    detect venvs that were moved/renamed on disk; on a mismatch it wipes and
-    reinstalls the env from the project's raw ``dependency-groups`` (see
-    ``VenvRelocatedError``), which would strip the pre-seeded
-    ``finecode_extension_runner`` install this fixture relies on. The ER is
-    started via ``<venv>/bin/python -m finecode_extension_runner...`` — never
-    through a console script — so only this recorded path, not any script's
-    shebang, needs to match the copy's new location.
-    """
-    if sys.platform == "win32":
-        activate_path = venv_dir / "Scripts" / "activate.bat"
-    else:
-        activate_path = venv_dir / "bin" / "activate"
-    content = activate_path.read_text()
-    activate_path.write_text(content.replace(str(old_venv_dir), str(venv_dir)))
+
+@pytest.fixture(autouse=True)
+def _release_venv_copies() -> collections.abc.Iterator[None]:
+    with per_test_venv_copies():
+        yield
 
 
 def _build_workspace_with_er_venv(tmp_path: Path) -> Path:
@@ -189,10 +199,8 @@ def _build_workspace_with_er_venv(tmp_path: Path) -> Path:
     )
     venvs_dir = tmp_path / ".venvs"
     venvs_dir.mkdir()
-    current_venv = Path(sys.executable).parent.parent
     new_venv_dir = venvs_dir / "dev_workspace"
-    shutil.copytree(current_venv, new_venv_dir, symlinks=True)
-    _repair_copied_venv_path(new_venv_dir, current_venv)
+    copy_venv_for_test(Path(sys.executable).parent.parent, new_venv_dir)
     return tmp_path
 
 
@@ -206,6 +214,61 @@ def workspace_dir_with_er(tmp_path: Path) -> Path:
     the WM can start a real ER immediately without running prepare-envs.
     """
     return _build_workspace_with_er_venv(tmp_path)
+
+
+@pytest.fixture
+def managed_workspace_dir_with_er(tmp_path: Path) -> Path:
+    """Managed (S1) workspace with a dev_workspace env at its managed address.
+
+    Same shape as ``workspace_dir_with_er`` but declared managed: the project
+    lives at ``<L>/finecode/ws/source`` and its env at
+    ``<L>/finecode/ws/envs/.venvs/dev_workspace``. Returns the source dir.
+    """
+    return _build_managed_workspace_with_er_venv(tmp_path)
+
+
+def _build_managed_workspace_with_er_venv(tmp_path: Path) -> Path:
+    """Managed variant of ``_build_workspace_with_er_venv`` (P3.6)."""
+    from finecode_common import env_layout
+
+    tree = make_managed_tree(tmp_path)
+    (tree.source / "pyproject.toml").write_text(
+        "[project]\n"
+        'name = "test-project"\n'
+        'version = "0.1.0"\n'
+        "\n"
+        "[dependency-groups]\n"
+        'dev_workspace = ["finecode"]\n'
+        "\n"
+        "[tool.finecode]\n\n"
+        "[[tool.finecode.actions]]\n"
+        'name = "test_action"\n\n'
+        "[[tool.finecode.actions.handlers]]\n"
+        'handler = "fine_envs.DumpConfigHandler"\n'
+        'env = "dev_workspace"\n'
+    )
+    venv_dir = env_layout.env_address(tree.source, "dev_workspace")
+    venv_dir.parent.mkdir(parents=True)
+    copy_venv_for_test(Path(sys.executable).parent.parent, venv_dir)
+    return tree.source
+
+
+def resolve_finecode_closure() -> dict[str, Path]:
+    """Local monorepo packages `finecode` transitively depends on, by name.
+
+    Shared by the bootstrap e2e (which must point every first-party package
+    at local source via `file://` so the test is independent of PyPI's
+    publish state) and the managed prepare-envs e2e.
+    """
+    repo_root = Path(__file__).resolve().parents[2]
+    script_path = repo_root / "scripts" / "list_dev_workspace_editables.py"
+    spec = importlib.util.spec_from_file_location(
+        "list_dev_workspace_editables", script_path
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.resolve_workspace_packages(repo_root, roots=["finecode"])
 
 
 @pytest.fixture

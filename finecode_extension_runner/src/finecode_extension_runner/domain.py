@@ -64,6 +64,7 @@ class ActionExecInfo:
         run_context_type: type[code_action.RunActionContext] | None,
         result_type: type[code_action.RunActionResult] | None = None,
         handler_execution: code_action.HandlerExecution = code_action.HandlerExecution.SEQUENTIAL,
+        partial_result_type: type[code_action.RunActionPartialResult] | None = None,
     ) -> None:
         self.payload_type: type[code_action.RunActionPayload] | None = payload_type
         self.run_context_type: type[code_action.RunActionContext] | None = (
@@ -71,6 +72,9 @@ class ActionExecInfo:
         )
         self.result_type: type[code_action.RunActionResult] | None = result_type
         self.handler_execution: code_action.HandlerExecution = handler_execution
+        self.partial_result_type: type[code_action.RunActionPartialResult] | None = (
+            partial_result_type
+        )
         # instantiation of process executor impl is cheap. To avoid analyzing all
         # action handlers and checking whether they need process executor, just
         # instantiate here. It will be started only if handlers need it.

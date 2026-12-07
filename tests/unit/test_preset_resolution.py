@@ -1,4 +1,5 @@
 import pathlib
+from typing import Any
 
 import pytest
 
@@ -97,3 +98,69 @@ async def test_non_gated_preset_keeps_legacy_message() -> None:
         "Add 'fine_lint_fix' to the pip dependencies of 'finecode_dev_common_preset'"
         in str(exc.value)
     )
+
+
+def _write_preset(root: pathlib.Path, name: str, extends: list[str]) -> None:
+    preset_dir = root / name
+    preset_dir.mkdir()
+    presets = ", ".join(f'{{ source = "{source}" }}' for source in extends)
+    _ = (preset_dir / "preset.toml").write_text(
+        f"[tool.finecode]\npresets = [{presets}]\n"
+        f'[tool.finecode.action.{name}_action]\nsource = "{name}.Action"\n'
+    )
+
+
+async def test_preset_declared_by_several_parents_is_processed_once(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A preset reached through several parents is resolved, read and merged once
+    per project, whatever order the worklist yields its entries in."""
+    parents = [f"parent_{index}" for index in range(30)]
+    for parent in parents:
+        _write_preset(tmp_path, parent, extends=["shared"])
+    _write_preset(tmp_path, "shared", extends=[])
+
+    resolved: list[str] = []
+
+    async def fake_resolve_package_path(
+        runner: object, package_name: str
+    ) -> dict[str, str]:
+        _ = runner
+        resolved.append(package_name)
+        return {"packagePath": str(tmp_path / package_name)}
+
+    read: list[str] = []
+    real_read_preset_config = preset_resolution.read_configs.read_preset_config
+
+    def counting_read_preset_config(
+        config_path: pathlib.Path,
+        preset_id: str,
+        selected_extras: tuple[str, ...] = (),
+    ) -> tuple[dict[str, Any], config_models.PresetDefinition]:
+        read.append(preset_id)
+        return real_read_preset_config(config_path, preset_id, selected_extras)
+
+    monkeypatch.setattr(
+        preset_resolution.runner_client,
+        "resolve_package_path",
+        fake_resolve_package_path,
+    )
+    monkeypatch.setattr(
+        preset_resolution.read_configs,
+        "read_preset_config",
+        counting_read_preset_config,
+    )
+
+    config = await preset_resolution.collect_config_from_py_presets(
+        presets_sources=parents,
+        def_path=tmp_path / "project" / "pyproject.toml",
+        runner=_FakeRunner(),
+        ws_context=context.WorkspaceContext(ws_dirs_paths=[]),
+        selected_extras_by_package={},
+    )
+
+    assert read.count("shared") == 1
+    assert resolved.count("shared") == 1
+    assert sorted(read) == sorted([*parents, "shared"])
+    assert config is not None
+    assert "shared_action" in config["tool"]["finecode"]["action"]

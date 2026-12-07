@@ -1,6 +1,9 @@
-from finecode_extension_runner.impls.workspace_action_registry import (
+from finecode_extension_api.interfaces.iworkspaceactionregistry import (
     ActionInfo,
     HandlerInfo,
+)
+
+from finecode_extension_runner.impls.workspace_action_registry import (
     parse_workspace_actions,
 )
 

@@ -14,26 +14,31 @@ from typing import Self
 import pytest
 from finecode_extension_api import code_action
 from finecode_extension_api.interfaces.iprojectactionrunner import ActionRunCancelled
-from finecode_extension_api.interfaces.iuserprompt import PromptAvailability
+from finecode_extension_api.interfaces.iuserprompt import (
+    QUESTION_MAX_DEADLINE_SEC,
+    PromptAvailability,
+)
 from finecode_extension_api.interfaces.iworkslots import WorkSlotScopeError
 from finecode_extension_runner.testing._stubs import FakeUserPrompt
 
 from fine_agent import (
+    AgentBackend,
+    AgentRunStatus,
+    RouteAgentTaskHandler,
+    RunAgentTaskRunPayload,
+    RunAgentTaskRunResult,
+)
+from fine_agent.question_support import (
     AGENT_QUESTION_OPT_IN_KEY,
     BACKEND_TIMEOUT_MARGIN_SEC,
     QUESTION_DECLINED_REPLY,
     QUESTION_GRACE_SEC,
-    QUESTION_MAX_DEADLINE_SEC,
     QUESTION_MIN_DEADLINE_SEC,
-    AgentBackend,
+    QUESTION_NOT_SUPPORTED_REPLY,
+    START_REFUSAL_ERROR,
     AgentQuestionMode,
-    AgentRunStatus,
     QuestionShape,
     QuestionStart,
-    RouteAgentTaskHandler,
-    RouteAgentTaskHandlerConfig,
-    RunAgentTaskRunPayload,
-    RunAgentTaskRunResult,
     missing_shapes_refusal_error,
     question_deadline_sec,
     question_not_asked_error,
@@ -43,10 +48,7 @@ from fine_agent import (
     settle_budget_question_error,
     unanswered_question_error,
 )
-from fine_agent.question_support import (
-    QUESTION_NOT_SUPPORTED_REPLY,
-    START_REFUSAL_ERROR,
-)
+from fine_agent.route_agent_task_handler import RouteAgentTaskHandlerConfig
 
 
 def _prompt(can_ask: bool, checks: list[int] | None = None) -> typing.Any:
@@ -186,12 +188,24 @@ async def test_the_router_forwards_the_override_unchanged() -> None:
             caller_kwargs: object = None,
             *,
             progress: object = None,
-        ) -> typing.AsyncIterator[RunAgentTaskRunResult]:
-            async def _gen() -> typing.AsyncIterator[RunAgentTaskRunResult]:
-                yield RunAgentTaskRunResult(status=AgentRunStatus.SETTLED)
+        ) -> typing.Any:
+            from finecode_extension_api.interfaces import iprojectactionrunner as _r
+
+            class _It:
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self):
+                    raise StopAsyncIteration
+
+                async def aclose(self):
+                    return None
+
+                def final_result(self):
+                    return RunAgentTaskRunResult(status=AgentRunStatus.SETTLED)
 
             received.append({"payload": payload, "meta": meta})
-            return _gen()
+            return _It()
 
     handler = RouteAgentTaskHandler(
         RouteAgentTaskHandlerConfig(default_backend=AgentBackend.PI, profiles={}),
@@ -220,12 +234,11 @@ async def test_the_router_forwards_the_override_unchanged() -> None:
             return False
 
     handler_ctx = typing.cast(typing.Any, _Ctx())
-    await _drain(
-        handler.run(
-            RunAgentTaskRunPayload(prompt="x", start_without_questions=True),
-            handler_ctx,
-        )
+    result = await handler.run(
+        RunAgentTaskRunPayload(prompt="x", start_without_questions=True),
+        handler_ctx,
     )
+    assert isinstance(result, RunAgentTaskRunResult)
 
     assert len(received) == 1
     assert received[0]["payload"].start_without_questions is True

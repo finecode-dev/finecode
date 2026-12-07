@@ -14,6 +14,7 @@ import pytest
 from fine_agent.history_types import AgentBackend
 from fine_agent.route_agent_task_handler import RouteAgentTaskHandler
 from fine_agent.run_agent_task_action import (
+    AgentOutputDelta,
     AgentRunStatus,
     RunAgentTaskAction,
     RunAgentTaskRunPayload,
@@ -35,7 +36,7 @@ _RECORD_NAME = "driver-codex.json"
 
 
 class _FakeCodexHandler(CodexAgentHandler):
-    def _executable(self) -> list[str]:
+    def _executable(self, executable: pathlib.Path | None = None) -> list[str]:
         project_dir = self.project_info_provider.get_current_project_dir_path()
         return [
             sys.executable,
@@ -64,21 +65,59 @@ class HarnessDispatchCall:
     meta: code_action.RunActionMeta
 
 
+class _HarnessIterator:
+    def __init__(
+        self,
+        runner: _HarnessActionRunner,
+        target: HarnessTarget,
+        payload: RunAgentTaskRunPayload,
+    ) -> None:
+        self._runner_target = target
+        self._payload = payload
+        self._deltas: list[AgentOutputDelta] = []
+        self._final: RunAgentTaskRunResult | None = None
+        self._exhausted = False
+        self._index = 0
+
+    def __aiter__(self) -> _HarnessIterator:
+        return self
+
+    async def __anext__(self) -> AgentOutputDelta:
+        if self._final is None:
+            result = await self._runner_target.session.run_action(
+                self._runner_target.action_name, self._payload
+            )
+            assert isinstance(result, RunAgentTaskRunResult)
+            self._final = result
+            self._exhausted = True
+            raise StopAsyncIteration
+        raise StopAsyncIteration
+
+    async def aclose(self) -> None:
+        return None
+
+    def final_result(self) -> RunAgentTaskRunResult:
+        if not self._exhausted or self._final is None:
+            raise iprojectactionrunner.FinalResultUnavailable("not exhausted")
+        return self._final
+
+
 class _HarnessActionRunner:
     def __init__(self, targets: dict[str, HarnessTarget]) -> None:
         self.targets = targets
         self.calls: list[HarnessDispatchCall] = []
 
-    async def run_action_iter(
+    def run_action_iter(
         self,
         action_type: iprojectactionrunner.ActionRef,
         payload: RunAgentTaskRunPayload,
         meta: code_action.RunActionMeta,
         caller_kwargs: code_action.CallerRunContextKwargs | None = None,
         **prototype_options: object,
-    ) -> collections.abc.AsyncIterator[RunAgentTaskRunResult]:
+    ) -> _HarnessIterator:
         assert action_type.action_type is None
         assert action_type.result_type is RunAgentTaskRunResult
+        assert action_type.partial_result_type is AgentOutputDelta
         assert caller_kwargs is None
         self.calls.append(
             HarnessDispatchCall(
@@ -92,9 +131,7 @@ class _HarnessActionRunner:
             raise iprojectactionrunner.ActionNotFound(
                 f"no harness target for {action_type.source!r}"
             )
-        result = await target.session.run_action(target.action_name, payload)
-        assert isinstance(result, RunAgentTaskRunResult)
-        yield result
+        return _HarnessIterator(self, target, payload)
 
 
 def _read(path: pathlib.Path) -> bytes | None:

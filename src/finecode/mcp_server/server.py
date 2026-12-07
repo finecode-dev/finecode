@@ -12,12 +12,14 @@ import contextlib
 import pathlib
 import sys
 
+import click
 from loguru import logger
 
 import finecode_jsonrpc
 from finecode.mcp_server.core import ToolService, prepare_wm
 from finecode.mcp_server.legacy import LegacyFront
 from finecode.wm_client import ApiClient
+from finecode_common import workspace_environment
 
 
 def start(workdir: pathlib.Path, port_file: pathlib.Path | None = None) -> None:
@@ -32,6 +34,12 @@ def start(workdir: pathlib.Path, port_file: pathlib.Path | None = None) -> None:
     """
     try:
         wm_port = prepare_wm(workdir, port_file)
+    except workspace_environment.WorkspaceEnvironmentRefused as exc:
+        click.echo(
+            f"FineCode: workspace-environment: {exc.variable}: {exc.reason}",
+            err=True,
+        )
+        sys.exit(1)
     except TimeoutError as exc:
         logger.error(str(exc))
         sys.exit(1)

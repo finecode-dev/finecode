@@ -506,6 +506,35 @@ class LspService(service.DisposableService):
             detail=f"Last failure: {last_cause.value}",
         )
 
+    def _live_session(self) -> ilspclient.ILspSession:
+        """The current session, re-read at the point of use.
+
+        A check made before waiting on a request slot or a uri lock says nothing
+        about the session afterwards: the watchdog may have killed it meanwhile.
+        """
+        session = self._session
+        if session is None:
+            raise self._session_unavailable()
+        return session
+
+    def _session_unavailable(self) -> Exception:
+        """The error for a demand that finds no live session.
+
+        A session is gone because the server exited, was hang-killed by the
+        watchdog, or the breaker is open — or because the service was never
+        started. A request that was queued or in flight while the kill happened
+        reaches this point too, and has to name the recorded cause: reporting
+        only "not started" hides the kill that caused it.
+        """
+        if self._breaker_open:
+            try:
+                self._raise_if_breaker_open()
+            except LspDiagnosticsUnavailable as exc:
+                return exc
+        if self._session_failure is not None:
+            return LspDiagnosticsUnavailable(self._session_failure)
+        return RuntimeError("LspService not started")
+
     def _fail_waiters(self, cause: LspDiagnosticsUnavailableCause) -> None:
         """Record *cause* and wake every diagnostics waiter to observe it."""
         self._session_failure = cause
@@ -602,7 +631,8 @@ class LspService(service.DisposableService):
 
     async def send_settings(self) -> None:
         """Send current settings to the running LSP server."""
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
         await self._session.send_notification(
             "workspace/didChangeConfiguration",
             {"settings": self._settings},
@@ -624,7 +654,8 @@ class LspService(service.DisposableService):
         Appends to the same list `workspace/workspaceFolders` is answered
         from, so the pull stays true after a dynamic change.
         """
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
         folder = {"uri": folder_uri, "name": name}
         self._workspace_folders.append(folder)
         await self._session.send_notification(
@@ -685,9 +716,12 @@ class LspService(service.DisposableService):
         Feature methods above take the lease for that reason; add one rather than
         reaching for this. Kept for requests that address no document at all.
         """
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
         async with self._outstanding_request(), self._request_slot():
-            return await self._session.send_request(method, params, timeout=timeout)
+            return await self._live_session().send_request(
+                method, params, timeout=timeout
+            )
 
     async def _sync_document(self, uri: str, content: str) -> bool:
         """Send didOpen/didChange only if content differs from what the server last saw.
@@ -715,7 +749,8 @@ class LspService(service.DisposableService):
         can't interleave with `_handle_file_event`'s own check-then-send for the
         same uri (see `_uri_locks`).
         """
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         content_hash = str(hash(content))
         async with self._get_uri_lock(uri):
@@ -727,7 +762,7 @@ class LspService(service.DisposableService):
 
             lsp_version = self._next_version(uri)
             if uri not in self._open_documents:
-                await self._session.send_notification(
+                await self._live_session().send_notification(
                     "textDocument/didOpen",
                     {
                         "textDocument": {
@@ -740,7 +775,7 @@ class LspService(service.DisposableService):
                 )
                 self._open_documents.add(uri)
             else:
-                await self._session.send_notification(
+                await self._live_session().send_notification(
                     "textDocument/didChange",
                     {
                         "textDocument": {"uri": uri, "version": lsp_version},
@@ -867,10 +902,13 @@ class LspService(service.DisposableService):
         ``isinstance`` because this module must not depend on the concrete
         JSON-RPC transport package.
         """
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
         try:
             async with self._outstanding_request(), self._request_slot():
-                return await self._session.send_request(method, params, timeout=timeout)
+                return await self._live_session().send_request(
+                    method, params, timeout=timeout
+                )
         except Exception as exc:
             if getattr(exc, "code", None) == _REQUEST_CANCELLED_CODE:
                 raise ilspclient.LspRequestCancelledError(
@@ -1111,7 +1149,8 @@ class LspService(service.DisposableService):
         session's editor does not; a document already open here wins over it,
         because the open buffer is the authoritative text (D3).
         """
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
 
@@ -1136,7 +1175,8 @@ class LspService(service.DisposableService):
     ) -> set[Path]:
         """Tell a watched-files server these paths may have changed on disk, then
         wait for its recheck to land. Returns the paths that no longer exist."""
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         changed: list[tuple[str, _FileChangeType]] = []
         deleted: list[tuple[str, _FileChangeType]] = []
@@ -1261,7 +1301,8 @@ class LspService(service.DisposableService):
         document lease, so a concurrent interaction on the same file cannot
         close the document out from under the request.
         """
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
 
@@ -1299,7 +1340,8 @@ class LspService(service.DisposableService):
         so that the LSP server sees the same content the caller is working with
         (e.g. from the run context after a previous handler already modified it).
         """
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
 
@@ -1315,7 +1357,7 @@ class LspService(service.DisposableService):
         ):
             formatting_options = options or {"tabSize": 4, "insertSpaces": True}
             async with self._outstanding_request():
-                result = await self._session.send_request(
+                result = await self._live_session().send_request(
                     "textDocument/formatting",
                     {
                         "textDocument": {"uri": uri},
@@ -1334,7 +1376,8 @@ class LspService(service.DisposableService):
         timeout: float = 30.0,
     ) -> dict[str, Any] | None:
         """Request semantic tokens for a file and return the raw LSP result."""
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
 
@@ -1363,7 +1406,8 @@ class LspService(service.DisposableService):
         timeout: float = 30.0,
     ) -> list[dict[str, Any]] | None:
         """Request inlay hints for a range and return the raw LSP result."""
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
         async with self._document_open(file_path, uri, content):
@@ -1381,7 +1425,8 @@ class LspService(service.DisposableService):
         timeout: float = 30.0,
     ) -> dict[str, Any] | None:
         """Request hover information for a position and return the raw LSP result."""
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
         async with self._document_open(file_path, uri, content):
@@ -1399,7 +1444,8 @@ class LspService(service.DisposableService):
         timeout: float = 30.0,
     ) -> list[dict[str, Any]] | dict[str, Any] | None:
         """Request definition location(s) for a position and return the raw LSP result."""
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
         async with self._document_open(file_path, uri, content):
@@ -1418,7 +1464,8 @@ class LspService(service.DisposableService):
         timeout: float = 30.0,
     ) -> list[dict[str, Any]] | None:
         """Request reference locations for a position and return the raw LSP result."""
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
         async with self._document_open(file_path, uri, content):
@@ -1440,7 +1487,8 @@ class LspService(service.DisposableService):
         timeout: float = 30.0,
     ) -> list[dict[str, Any]] | dict[str, Any] | None:
         """Request type definition location(s) for a position and return the raw LSP result."""
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
         async with self._document_open(file_path, uri, content):
@@ -1458,7 +1506,8 @@ class LspService(service.DisposableService):
         timeout: float = 30.0,
     ) -> list[dict[str, Any]] | dict[str, Any] | None:
         """Request implementation location(s) for a position and return the raw LSP result."""
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
         async with self._document_open(file_path, uri, content):
@@ -1476,7 +1525,8 @@ class LspService(service.DisposableService):
         timeout: float = 30.0,
     ) -> list[dict[str, Any]] | None:
         """Request document highlights for a position and return the raw LSP result."""
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
         async with self._document_open(file_path, uri, content):
@@ -1494,7 +1544,8 @@ class LspService(service.DisposableService):
         timeout: float = 30.0,
     ) -> list[dict[str, Any]] | None:
         """Request call hierarchy preparation and return the raw LSP result."""
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
         async with self._document_open(file_path, uri, content):
@@ -1512,7 +1563,8 @@ class LspService(service.DisposableService):
         timeout: float = 30.0,
     ) -> list[dict[str, Any]] | None:
         """Request incoming calls for a call hierarchy item and return the raw LSP result."""
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
         async with self._document_open(file_path, uri, content):
@@ -1530,7 +1582,8 @@ class LspService(service.DisposableService):
         timeout: float = 30.0,
     ) -> list[dict[str, Any]] | None:
         """Request outgoing calls for a call hierarchy item and return the raw LSP result."""
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
         async with self._document_open(file_path, uri, content):
@@ -1548,7 +1601,8 @@ class LspService(service.DisposableService):
         timeout: float = 30.0,
     ) -> list[dict[str, Any]] | None:
         """Request type hierarchy preparation and return the raw LSP result."""
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
         async with self._document_open(file_path, uri, content):
@@ -1566,7 +1620,8 @@ class LspService(service.DisposableService):
         timeout: float = 30.0,
     ) -> list[dict[str, Any]] | None:
         """Request supertypes for a type hierarchy item and return the raw LSP result."""
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
         async with self._document_open(file_path, uri, content):
@@ -1584,7 +1639,8 @@ class LspService(service.DisposableService):
         timeout: float = 30.0,
     ) -> list[dict[str, Any]] | None:
         """Request subtypes for a type hierarchy item and return the raw LSP result."""
-        assert self._session is not None, "LspService not started"
+        if self._session is None:
+            raise self._session_unavailable()
 
         uri = file_path.as_uri()
         async with self._document_open(file_path, uri, content):

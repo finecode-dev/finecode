@@ -28,6 +28,7 @@ from fine_agent.history_types import (
     UsageSource,
 )
 from fine_agent.run_agent_task_action import (
+    AgentOutputDelta,
     AgentRunStatus,
     RunAgentTaskRunPayload,
     RunAgentTaskRunResult,
@@ -290,17 +291,17 @@ async def test_run_structured_task_keeps_observation_on_agent() -> None:
 
 
 class _StreamingStubRunner(_StubRunner):
-    """`run_action_iter` yields the snapshots, then the final result."""
+    """`run_action_iter` yields deltas; `final_result()` returns the result."""
 
     def __init__(
         self,
         result: RunAgentTaskRunResult,
-        snapshots: list[RunAgentTaskRunResult],
+        snapshots: list[AgentOutputDelta],
     ) -> None:
         super().__init__(result)
         self.snapshots = snapshots
 
-    async def run_action_iter(
+    def run_action_iter(
         self,
         action_type: object,
         payload: object,
@@ -310,9 +311,30 @@ class _StreamingStubRunner(_StubRunner):
         progress: object | None = None,
     ):
         _ = (action_type, payload, meta, caller_kwargs, progress)
-        for snapshot in self.snapshots:
-            yield snapshot
-        yield self.result
+        result = self.result
+        deltas = list(self.snapshots)
+
+        class _It:
+            def __aiter__(self):
+                return self
+
+            def __init__(self):
+                self._i = 0
+
+            async def __anext__(self):
+                if self._i < len(deltas):
+                    item = deltas[self._i]
+                    self._i += 1
+                    return item
+                raise StopAsyncIteration
+
+            async def aclose(self):
+                return None
+
+            def final_result(self):
+                return result
+
+        return _It()
 
 
 async def test_run_structured_task_streams_snapshots_and_returns_the_same_outcome() -> (
@@ -326,14 +348,14 @@ async def test_run_structured_task_streams_snapshots_and_returns_the_same_outcom
     runner = _StreamingStubRunner(
         final,
         [
-            RunAgentTaskRunResult(status=AgentRunStatus.RUNNING, output="the"),
-            RunAgentTaskRunResult(status=AgentRunStatus.RUNNING, output="the raw"),
+            AgentOutputDelta(text="the "),
+            AgentOutputDelta(text="raw text"),
         ],
     )
     seen: list[str] = []
 
-    async def on_snapshot(snapshot: RunAgentTaskRunResult) -> None:
-        seen.append(snapshot.output)
+    async def on_delta(delta: AgentOutputDelta) -> None:
+        seen.append(delta.text)
 
     outcome = await task_support.run_structured_task(
         action_runner=runner,
@@ -342,23 +364,34 @@ async def test_run_structured_task_streams_snapshots_and_returns_the_same_outcom
         prompt="do it",
         profile=None,
         report_type=_Report,
-        on_snapshot=on_snapshot,
+        on_delta=on_delta,
     )
 
-    assert seen == ["the", "the raw"]
+    assert seen == ["the ", "raw text"]
     assert outcome.report == _Report(answer="42")
     assert outcome.agent is final
 
 
 async def test_run_agent_task_streaming_rejects_an_empty_stream() -> None:
     class EmptyStreamRunner:
-        async def run_action_iter(self, *args: object, **kwargs: object):
-            snapshots: list[RunAgentTaskRunResult] = []
-            for snapshot in snapshots:
-                yield snapshot
+        def run_action_iter(self, *args: object, **kwargs: object):
+            class _It:
+                def __aiter__(self):
+                    return self
 
-    async def on_snapshot(snapshot: RunAgentTaskRunResult) -> None:
-        pytest.fail("an empty stream must not invoke the snapshot callback")
+                async def __anext__(self):
+                    raise StopAsyncIteration
+
+                async def aclose(self):
+                    return None
+
+                def final_result(self):
+                    raise iprojectactionrunner.FinalResultUnavailable("empty")
+
+            return _It()
+
+    async def on_delta(delta: AgentOutputDelta) -> None:
+        pytest.fail("an empty stream must not invoke the delta callback")
 
     with pytest.raises(
         iprojectactionrunner.ActionRunFailed,
@@ -368,5 +401,5 @@ async def test_run_agent_task_streaming_rejects_an_empty_stream() -> None:
             action_runner=EmptyStreamRunner(),
             payload=RunAgentTaskRunPayload(prompt="do it"),
             meta=_meta(),
-            on_snapshot=on_snapshot,
+            on_delta=on_delta,
         )

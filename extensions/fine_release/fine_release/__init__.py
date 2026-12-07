@@ -10,12 +10,14 @@ from fine_release.release_package_action import (
     RegistryPublishOutcome,
     RegistryPublishResult,
     ReleasePackageAction,
+    ReleasePackageRunContext,
     ReleasePackageRunPayload,
     ReleasePackageRunResult,
 )
 from fine_release.release_workspace_packages_action import (
     PackageReleaseResult,
     ReleaseWorkspacePackagesAction,
+    ReleaseWorkspacePackagesRunContext,
     ReleaseWorkspacePackagesRunPayload,
     ReleaseWorkspacePackagesRunResult,
 )
@@ -32,9 +34,11 @@ __all__ = [
     "RegistryPublishOutcome",
     "RegistryPublishResult",
     "ReleasePackageAction",
+    "ReleasePackageRunContext",
     "ReleasePackageRunPayload",
     "ReleasePackageRunResult",
     "ReleaseWorkspacePackagesAction",
+    "ReleaseWorkspacePackagesRunContext",
     "ReleaseWorkspacePackagesRunPayload",
     "ReleaseWorkspacePackagesRunResult",
     "SweepReleasePackagesHandler",

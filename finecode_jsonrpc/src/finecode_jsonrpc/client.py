@@ -218,6 +218,19 @@ def task_done_log_callback(future: asyncio.Future[typing.Any], task_id: str = ""
             logger.trace(f"{task_id} done")
 
 
+def _consume_late_spawn_result(future: asyncio.Future[typing.Any]) -> None:
+    """Retrieve a shielded spawn await's late outcome after a cancel.
+
+    The IO-thread spawn keeps running after the main-loop waiter is
+    cancelled; without a reader its outcome would log "exception was never
+    retrieved". Failures are already reported through the spawn future's own
+    done-callback, so this only consumes the wrapper's reference.
+    """
+    if not future.cancelled():
+        with contextlib.suppress(Exception):
+            future.exception()
+
+
 @dataclasses.dataclass
 class _InboundRequest:
     """An incoming request being served, tracked for ``$/cancelRequest``."""
@@ -285,6 +298,13 @@ class JsonRpcClient:
         # Set by a force_kill() that arrives before the spawned pid is known;
         # the spawn side checks it and kills the process itself then.
         self._kill_requested: bool = False
+        # Spawn-lifecycle signal for server_process_gone (both set-once):
+        # requested is set when _start_server is entered; settled is set when
+        # the IO-thread spawn coroutine finishes (success or failure). While
+        # requested is set and settled is not, the spawn can still record a
+        # pid, so the client may still own a live process.
+        self._spawn_requested = threading.Event()
+        self._spawn_settled = threading.Event()
         # WM-side ER clients kill descendant groups too: an ER's owned
         # commands and start_long_running children run in sessions of their
         # own. Every other client keeps the default.
@@ -618,6 +638,7 @@ class JsonRpcClient:
         io_thread: _io_thread.AsyncIOThread,
         debug_port_future: concurrent.futures.Future[int] | None,
         connect: bool = True,
+        env: collections.abc.Mapping[str, str] | None = None,
     ) -> None:
         # The working directory and environment are passed to the subprocess
         # explicitly rather than by mutating this process's cwd/environ around the
@@ -626,8 +647,15 @@ class JsonRpcClient:
         # inherit whichever directory another client left current. Anything the
         # server derives from its cwd (isort's first-party detection, for one)
         # would then vary from run to run.
-        # VIRTUAL_ENV is dropped so that the server does not start in the wrong venv
-        env = {key: value for key, value in os.environ.items() if key != "VIRTUAL_ENV"}
+        # VIRTUAL_ENV is dropped so that the server does not start in the wrong venv.
+        # An explicit mapping (a managed workspace's defined environment)
+        # replaces the inheritance entirely.
+        if env is None:
+            env = {
+                key: value for key, value in os.environ.items() if key != "VIRTUAL_ENV"
+            }
+        else:
+            env = dict(env)
 
         await self._start_server(
             full_cmd=server_cmd,
@@ -649,11 +677,35 @@ class JsonRpcClient:
         has a process to kill. A kill requested before the pid existed is
         applied here, once it does.
         """
-        result = await start_server(**start_server_kwargs)
-        self.pid = result[3]
-        if self._kill_requested:
-            self.force_kill()
-        return result
+        try:
+            result = await start_server(**start_server_kwargs)
+            self.pid = result[3]
+            if self._kill_requested:
+                self.force_kill()
+            return result
+        finally:
+            self._spawn_settled.set()
+
+    @property
+    def server_process_gone(self) -> bool:
+        """True when no process this client spawned can still be alive.
+
+        True when no spawn was ever requested, when the IO-thread spawn has
+        settled without recording a pid, or when ``server_process_stopped``
+        is set. False while the IO-thread spawn can still create a process —
+        including a start cancelled on the main loop while the spawn is in
+        flight, since the spawn runs to completion regardless. Once True for
+        a requested spawn it never reverts: the caller of a cancelled start
+        owns the kill (``force_kill``), which is what flips the signal via
+        the process exit.
+        """
+        if not self._spawn_requested.is_set():
+            return True
+        if self.server_process_stopped.is_set():
+            return True
+        if self._spawn_settled.is_set() and self.pid is None:
+            return True
+        return False
 
     async def _start_server(
         self,
@@ -665,6 +717,7 @@ class JsonRpcClient:
         stderr_buffer: list[str] | None = None,
         stdout_buffer: list[str] | None = None,
     ) -> None:
+        self._spawn_requested.set()
         server_future = io_thread.run_coroutine(
             self._spawn_and_record(
                 cmd=full_cmd,
@@ -690,7 +743,18 @@ class JsonRpcClient:
             )
         )
 
-        await asyncio.wrap_future(server_future)
+        # Shielded so a main-loop cancel no longer cancels the IO-thread
+        # spawn: it runs to completion, records its pid and honours the kill
+        # latch, and _spawn_and_record's finally marks it settled. Without
+        # the shield, server_future.done() would read done at once while the
+        # spawn is still running, and a cancel reaching the IO task before
+        # its first step would leave the spawn unrecorded forever.
+        inner = asyncio.wrap_future(server_future)
+        try:
+            await asyncio.shield(inner)
+        except asyncio.CancelledError:
+            inner.add_done_callback(_consume_late_spawn_result)
+            raise
         server_start_exception = server_future.exception()
         if server_start_exception is not None:
             # there are no active tasks yet, no need to stop, just interrupt starting

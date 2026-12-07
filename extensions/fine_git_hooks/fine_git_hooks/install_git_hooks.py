@@ -4,7 +4,11 @@ import stat
 import sys
 
 from finecode_extension_api import code_action
-from finecode_extension_api.interfaces import ilogger, iprojectinfoprovider
+from finecode_extension_api.interfaces import (
+    iextensionrunnerinfoprovider,
+    ilogger,
+    iprojectinfoprovider,
+)
 
 from fine_git_hooks import install_git_hooks_action
 from fine_git_hooks.git_hooks_common import (
@@ -13,32 +17,29 @@ from fine_git_hooks.git_hooks_common import (
 )
 
 _HOOK_TEMPLATE = """\
-#!/usr/bin/env python3
+#!/bin/sh
 {hook_marker}
-\"\"\"Git {hook_type} hook installed by FineCode.
-
-To uninstall: python -m finecode run uninstall_git_hooks
-To reinstall: python -m finecode run install_git_hooks
-\"\"\"
-import subprocess
-import sys
-from pathlib import Path
-
-_python = Path(".venvs") / "dev_workspace" / (
-    "Scripts\\\\python.exe" if sys.platform == "win32" else "bin/python"
-)
-if not _python.exists():
-    print(
-        f"FineCode: dev_workspace environment not found ({{_python}}).\\n"
-        "Run 'python -m finecode prepare-envs' to set up environments.",
-        file=sys.stderr,
-    )
-    sys.exit(1)
-result = subprocess.run(
-    [str(_python), "-m", "finecode", "run", "--dev-env=git_hook", "precommit"],
-)
-sys.exit(result.returncode)
+# Git {hook_type} hook installed by FineCode.
+# To uninstall: python -m finecode run uninstall_git_hooks
+# To reinstall: python -m finecode run install_git_hooks --force=true
+_FC_ENV_DIR={env_dir}
+if [ \"$OS\" = \"Windows_NT\" ]; then
+    _FC_PYTHON=\"$_FC_ENV_DIR/Scripts/python.exe\"
+else
+    _FC_PYTHON=\"$_FC_ENV_DIR/bin/python\"
+fi
+if [ ! -x \"$_FC_PYTHON\" ]; then
+    echo \"FineCode: dev_workspace interpreter $_FC_PYTHON is missing.\" >&2
+    echo \"Run 'python -m finecode prepare-envs' to set up environments, or commit where the workspace's environments are mounted.\" >&2
+    exit 1
+fi
+exec \"$_FC_PYTHON\" -m finecode run --dev-env=git_hook precommit
 """
+
+
+def _sh_quote(value: str) -> str:
+    """Quote a path for POSIX sh single-quoted use."""
+    return "'" + value.replace("'", "'\\''") + "'"
 
 
 @dataclasses.dataclass
@@ -56,9 +57,11 @@ class InstallGitHooksHandler(
         self,
         logger: ilogger.ILogger,
         project_info_provider: iprojectinfoprovider.IProjectInfoProvider,
+        runner_info_provider: iextensionrunnerinfoprovider.IExtensionRunnerInfoProvider,
     ) -> None:
         self.logger = logger
         self.project_info_provider = project_info_provider
+        self.runner_info_provider = runner_info_provider
 
     async def run(
         self,
@@ -90,11 +93,21 @@ class InstallGitHooksHandler(
                 skipped.append(hook_type)
                 continue
 
+            venv_dir = self.runner_info_provider.get_venv_dir_path_of_env(
+                "dev_workspace"
+            )
+            try:
+                env_rel = venv_dir.resolve().relative_to(project_dir.resolve())
+            except ValueError:
+                env_dir_text = venv_dir.as_posix()
+            else:
+                env_dir_text = env_rel.as_posix()
             hook_content = _HOOK_TEMPLATE.format(
                 hook_type=hook_type,
                 hook_marker=FINECODE_HOOK_MARKER,
+                env_dir=_sh_quote(env_dir_text),
             )
-            hook_path.write_text(hook_content, encoding="utf-8")
+            _ = hook_path.write_text(hook_content, encoding="utf-8", newline="\n")
 
             # Make executable on POSIX (git on Windows handles permissions separately)
             if sys.platform != "win32":

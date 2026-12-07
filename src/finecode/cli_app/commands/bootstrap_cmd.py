@@ -6,6 +6,7 @@ import tomllib
 
 from loguru import logger
 
+from finecode_common import env_layout
 from finecode.cli_app.commands._env_setup import EnvSetupFailed, create_and_install_envs
 from finecode.wm_client import (  # ApiError used for start_runners check
     ApiClient,
@@ -85,7 +86,7 @@ async def _run(
     workdir_path: pathlib.Path,
     recreate: bool,
 ) -> None:
-    venv_dir = workdir_path / ".venvs" / "dev_workspace"
+    venv_dir = env_layout.env_address(workdir_path, "dev_workspace")
     workdir_str = str(workdir_path)
 
     if venv_dir.exists() and not recreate:
@@ -139,9 +140,10 @@ async def _run(
     except ApiError as exc:
         raise BootstrapFailed(f"Failed to start runner: {exc}") from exc
 
-    # The runner process creates .venvs/dev_workspace/logs/ for its own log
-    # files. If that stub directory exists but is not a proper venv (no Python
-    # binary), remove it so the env creator can build a real venv there.
+    # The runner process creates the resolved venv's ``logs/`` directory for
+    # its own log files. If that stub directory exists but is not a proper
+    # venv (no Python binary), remove it so the env creator can build a real
+    # venv there.
     if venv_dir.exists():
         venv_python = venv_dir / (
             "Scripts/python.exe" if sys.platform == "win32" else "bin/python"

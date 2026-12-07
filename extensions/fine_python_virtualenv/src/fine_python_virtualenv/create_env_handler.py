@@ -4,7 +4,11 @@ import virtualenv
 from fine_envs import create_env_action
 from fine_envs.create_envs_action import CreateEnvsRunResult
 from finecode_extension_api import code_action
-from finecode_extension_api.interfaces import ifilemanager, ilogger
+from finecode_extension_api.interfaces import (
+    ifilemanager,
+    ilogger,
+    imanagedenvlayout,
+)
 from finecode_extension_api.resource_uri import resource_uri_to_path
 
 
@@ -22,10 +26,12 @@ class VirtualenvCreateEnvHandler(
         config: VirtualenvCreateEnvHandlerConfig,
         logger: ilogger.ILogger,
         file_manager: ifilemanager.IFileManager,
+        managed_env_layout: imanagedenvlayout.IManagedEnvLayout,
     ) -> None:
         self.config = config
         self.logger = logger
         self.file_manager = file_manager
+        self.managed_env_layout = managed_env_layout
 
     async def run(
         self,
@@ -34,6 +40,21 @@ class VirtualenvCreateEnvHandler(
     ) -> CreateEnvsRunResult:
         env_info = payload.env
         venv_dir_path = resource_uri_to_path(env_info.venv_dir_path)
+        project_dir_path = resource_uri_to_path(env_info.project_def_path).parent
+        try:
+            managed = self.managed_env_layout.is_managed(project_dir_path)
+        except imanagedenvlayout.LayoutDeclarationRefusedError as exc:
+            return CreateEnvsRunResult(errors=[f"FineCode: {exc.case}: {exc.message}"])
+        if managed:
+            return CreateEnvsRunResult(
+                errors=[
+                    (
+                        "Managed workspace: virtualenv cannot "
+                        "prove hardlink reuse of the shared uv cache for env "
+                        f"'{env_info.name}' ({venv_dir_path}); use the uv creator"
+                    )
+                ]
+            )
         if payload.recreate and venv_dir_path.exists():
             self.logger.debug(f"Remove virtualenv dir {venv_dir_path}")
             await self.file_manager.remove_dir(venv_dir_path, tolerant=True)

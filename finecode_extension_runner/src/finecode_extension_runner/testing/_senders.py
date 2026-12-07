@@ -14,9 +14,13 @@ class CollectingPartialResultSender(code_action.PartialResultSender):
     """
 
     def __init__(self) -> None:
-        self.events: list[code_action.RunActionResult] = []
+        self.events: list[
+            code_action.RunActionResult | code_action.RunActionPartialResult
+        ] = []
 
-    async def send(self, result: code_action.RunActionResult) -> None:
+    async def send(
+        self, result: code_action.RunActionResult | code_action.RunActionPartialResult
+    ) -> None:
         self.events.append(result)
 
 

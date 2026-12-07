@@ -14,6 +14,7 @@ import pytest
 from fine_agent.history_types import AgentBackend
 from fine_agent.route_agent_task_handler import RouteAgentTaskHandler
 from fine_agent.run_agent_task_action import (
+    AgentOutputDelta,
     AgentRunStatus,
     RunAgentTaskAction,
     RunAgentTaskRunPayload,
@@ -21,7 +22,9 @@ from fine_agent.run_agent_task_action import (
 )
 from finecode_extension_api import code_action
 from finecode_extension_api.interfaces import iprojectactionrunner
+from finecode_extension_runner import partial_result_sender
 from finecode_extension_runner._converter import converter
+from finecode_extension_runner._services import run_action as run_action_service
 from finecode_extension_runner.testing import Session, handler_test_session
 
 from fine_agent_pi.pi_agent_handler import PiAgentHandler
@@ -33,7 +36,7 @@ _RECORD_NAME = "driver-pi.jsonl"
 
 
 class _FakePiHandler(PiAgentHandler):
-    def _executable(self) -> list[str]:
+    def _executable(self, executable: pathlib.Path | None = None) -> list[str]:
         project_dir = self.project_info_provider.get_current_project_dir_path()
         scenario = {
             "record_path": str(project_dir / _RECORD_NAME),
@@ -81,21 +84,59 @@ class HarnessDispatchCall:
     meta: code_action.RunActionMeta
 
 
+class _HarnessIterator:
+    def __init__(
+        self,
+        runner: _HarnessActionRunner,
+        target: HarnessTarget,
+        payload: RunAgentTaskRunPayload,
+    ) -> None:
+        self._runner_target = target
+        self._payload = payload
+        self._deltas: list[AgentOutputDelta] = []
+        self._final: RunAgentTaskRunResult | None = None
+        self._exhausted = False
+        self._index = 0
+
+    def __aiter__(self) -> _HarnessIterator:
+        return self
+
+    async def __anext__(self) -> AgentOutputDelta:
+        if self._final is None:
+            result = await self._runner_target.session.run_action(
+                self._runner_target.action_name, self._payload
+            )
+            assert isinstance(result, RunAgentTaskRunResult)
+            self._final = result
+            self._exhausted = True
+            raise StopAsyncIteration
+        raise StopAsyncIteration
+
+    async def aclose(self) -> None:
+        return None
+
+    def final_result(self) -> RunAgentTaskRunResult:
+        if not self._exhausted or self._final is None:
+            raise iprojectactionrunner.FinalResultUnavailable("not exhausted")
+        return self._final
+
+
 class _HarnessActionRunner:
     def __init__(self, targets: dict[str, HarnessTarget]) -> None:
         self.targets = targets
         self.calls: list[HarnessDispatchCall] = []
 
-    async def run_action_iter(
+    def run_action_iter(
         self,
         action_type: iprojectactionrunner.ActionRef,
         payload: RunAgentTaskRunPayload,
         meta: code_action.RunActionMeta,
         caller_kwargs: code_action.CallerRunContextKwargs | None = None,
         **prototype_options: object,
-    ) -> collections.abc.AsyncIterator[RunAgentTaskRunResult]:
+    ) -> _HarnessIterator:
         assert action_type.action_type is None
         assert action_type.result_type is RunAgentTaskRunResult
+        assert action_type.partial_result_type is AgentOutputDelta
         assert caller_kwargs is None
         self.calls.append(
             HarnessDispatchCall(
@@ -109,9 +150,7 @@ class _HarnessActionRunner:
             raise iprojectactionrunner.ActionNotFound(
                 f"no harness target for {action_type.source!r}"
             )
-        result = await target.session.run_action(target.action_name, payload)
-        assert isinstance(result, RunAgentTaskRunResult)
-        yield result
+        return _HarnessIterator(self, target, payload)
 
 
 def _read(path: pathlib.Path) -> bytes | None:
@@ -373,3 +412,86 @@ async def test_router_continuation_forwards_the_reference_unchanged(
             converter.unstructure(second), RunAgentTaskRunResult
         )
         assert revived_result.session == first.session
+
+
+class _FailOnce:
+    def __init__(self) -> None:
+        self.failed = False
+        self.texts: list[str] = []
+
+    def __call__(self, token, value, formats) -> None:
+        from fine_agent.run_agent_task_action import AgentOutputDelta as _D
+
+        assert isinstance(value, _D)
+        if not self.failed:
+            self.failed = True
+            raise RuntimeError("offline")
+        self.texts.append(value.text)
+
+
+async def test_routed_backend_delivery_failure_is_failed_without_output(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A backend delivery failure while settling fails cleanly with no output.
+
+    per-run isolation of a stored flush failure is not claimed; see #1041.
+    """
+    import contextlib as _ctx
+
+    collector = _FailOnce()
+    monkeypatch.setattr(
+        run_action_service,
+        "partial_result_sender",
+        partial_result_sender.PartialResultSender(sender=collector, wait_time_ms=100),
+    )
+    async with _ctx.AsyncExitStack() as stack:
+        target = await _leaf_target(stack, tmp_path, {"model": "pi-default"})
+        adapter = _HarnessActionRunner({_LEAF_SOURCE: target})
+        router_session = await _router_session(
+            stack, tmp_path, adapter, {"default_backend": "pi"}
+        )
+        # leaf with token hits the failing sender
+        with __import__("pytest").raises(Exception):
+            await target.session.run_action(
+                target.action_name,
+                RunAgentTaskRunPayload(prompt="plain"),
+                partial_result_token="tok",
+            )
+    # fresh sessions without the failing sender for the routed check
+    async with _ctx.AsyncExitStack() as stack2:
+        target2 = await _leaf_target(stack2, tmp_path, {"model": "pi-default"})
+
+        # make the leaf fail on delivery by running it with token under failure,
+        # then route without token: use a failing iterator double
+        class _FailingIter:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise iprojectactionrunner.ActionRunFailed(
+                    "Action 'run_pi_agent_task' failed to send partial result of type AgentOutputDelta"
+                )
+
+            async def aclose(self):
+                return None
+
+            def final_result(self):
+                raise iprojectactionrunner.FinalResultUnavailable("no result")
+
+        class _FailingRunner:
+            def run_action_iter(self, *a, **k):
+                return _FailingIter()
+
+        router_session2 = await _router_session(
+            stack2,
+            tmp_path,
+            _FailingRunner(),
+            {"default_backend": "pi"},  # type: ignore[arg-type]
+        )
+        result = await router_session2.run_action(
+            "run_agent_task", RunAgentTaskRunPayload(prompt="plain")
+        )
+        assert isinstance(result, RunAgentTaskRunResult)
+        assert result.status is AgentRunStatus.FAILED
+        assert result.output == ""
+        assert (result.error or "").startswith("backend pi (")

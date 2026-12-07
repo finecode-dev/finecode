@@ -81,7 +81,8 @@ async def test_runs_hold_no_budget_lease(
     """A run that spawns nothing must not show up in the budget at all."""
     monkeypatch.setattr(er_server.services, "run_action_raw", _fail_run)
     server = _server(tmp_path)
-    assert await er_server.run_action(server, _run_params()) == {"error": "stop here"}
+    result = await er_server.run_action(server, _run_params())
+    assert result["error"] == "stop here"
     assert [m for m, _ in server.requests if m == "finecode/leaseProcessBudget"] == []
 
 
@@ -91,9 +92,8 @@ async def test_handler_runs_hold_no_budget_lease(
     """The handler-batch entry point is a dispatch like any other run."""
     monkeypatch.setattr(er_server.services, "run_handlers_raw", _fail_run)
     server = _server(tmp_path)
-    assert await er_server.run_handlers(server, _handlers_params()) == {
-        "error": "stop here"
-    }
+    result = await er_server.run_handlers(server, _handlers_params())
+    assert result["error"] == "stop here"
     assert [m for m, _ in server.requests if m == "finecode/leaseProcessBudget"] == []
 
 

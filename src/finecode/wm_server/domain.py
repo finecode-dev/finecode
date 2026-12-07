@@ -296,6 +296,7 @@ class Action:
         # None until the ER that hosts the action class resolves it.
         self.file_loc: str | None = None
         self.meta_from_cache: bool = False
+        self.separate_partial_type: bool = False
         self.handlers: list[ActionHandler] = handlers
         self.config = config
 

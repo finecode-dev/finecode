@@ -24,6 +24,7 @@ import pytest
 
 from finecode.wm_server import domain
 from finecode.wm_server.services import in_flight_runs, shutdown_service
+from tests.venv_copies import copy_venv_for_test
 
 FIXTURE_MODULE = "delegated_cancellation_probe"
 B = 5.0
@@ -31,32 +32,6 @@ B = 5.0
 
 def _repo_fixture_module() -> pathlib.Path:
     return pathlib.Path(__file__).parent / "fixtures" / f"{FIXTURE_MODULE}.py"
-
-
-def _repair_copied_venv_path(
-    venv_dir: pathlib.Path, old_venv_dir: pathlib.Path
-) -> None:
-    import sys as _sys
-
-    if _sys.platform == "win32":
-        activate_path = venv_dir / "Scripts" / "activate.bat"
-    else:
-        activate_path = venv_dir / "bin" / "activate"
-    content = activate_path.read_text(encoding="utf-8")
-    activate_path.write_text(
-        content.replace(str(old_venv_dir), str(venv_dir)), encoding="utf-8"
-    )
-
-
-def _copy_env(src: pathlib.Path, dst: pathlib.Path) -> None:
-    def _ignore(_dir: str, names: list[str]) -> list[str]:
-        ignored: list[str] = []
-        for name in names:
-            if name == "__pycache__" or name.endswith(".pyc"):
-                ignored.append(name)
-        return ignored
-
-    shutil.copytree(src, dst, symlinks=True, ignore=_ignore)
 
 
 def _prepare_project(
@@ -81,11 +56,9 @@ def _prepare_project(
     shutil.copy(_repo_fixture_module(), fixture_modules / f"{FIXTURE_MODULE}.py")
     venvs_dir = project_dir / ".venvs"
     venvs_dir.mkdir(exist_ok=True)
-    _copy_env(source_env, venvs_dir / "dev_workspace")
-    _repair_copied_venv_path(venvs_dir / "dev_workspace", source_env)
+    copy_venv_for_test(source_env, venvs_dir / "dev_workspace")
     if leaf_env != "dev_workspace":
-        _copy_env(source_env, venvs_dir / leaf_env)
-        _repair_copied_venv_path(venvs_dir / leaf_env, source_env)
+        copy_venv_for_test(source_env, venvs_dir / leaf_env)
     purelib_relative = pathlib.Path(sysconfig.get_paths()["purelib"]).relative_to(
         source_env
     )

@@ -120,7 +120,7 @@ handlers = [
 handlers_mode = "replace"
 handlers = [
   { name = "codex_agent", source = "fine_agent_codex.CodexAgentHandler", env = "dev_no_runtime", dependencies = [
-    "fine_agent_codex~=0.1.0",
+    "fine_agent_codex~=0.2.0",
   ] },
 ]
 

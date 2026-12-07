@@ -1,9 +1,5 @@
-from .format_python_file_handler import (
-    BlackFormatFileHandler,
-    BlackFormatFileHandlerConfig,
-)
+from .format_python_file_handler import BlackFormatFileHandler
 
 __all__ = [
     "BlackFormatFileHandler",
-    "BlackFormatFileHandlerConfig",
 ]

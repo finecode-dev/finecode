@@ -851,7 +851,7 @@ When composing a finite step with an indefinitely-running step, use `run_action_
 
 `run_action(sub_action, ...)` returns only the **final result** — it blocks until the sub-action completes. For a sub-action that runs indefinitely, this means the parent handler never gets any data until the action is cancelled.
 
-`run_action_iter(sub_action, ...)` returns an async iterator that yields **each partial result** as it is produced by the sub-action. Use this when you need data from a sub-action before it finishes:
+`run_action_iter(sub_action, ...)` returns an async iterator that yields **each partial result** as it is produced by the sub-action. Use this when you need data from a sub-action before it finishes. Once the iterator is exhausted, `final_result()` returns the child's final result — for a separate-partial-type child that is the value the child's handlers returned, not a merge of its partials:
 
 ```python
 async def run(self, payload, run_context):
@@ -1036,13 +1036,14 @@ A streaming-capable handler always emits its partials. It does not check whether
 top-level caller supplied a partial-result token or whether a parent uses
 `run_action_iter()`; the framework controls who observes them. When partials have
 the action's result type, every caller receives their `update()` merge as the final
-result. See [R-312](designing-actions-rules.md#r-312-streaming-capable-handlers-must-give-every-caller-the-same-final-result).
+result. When the action declares a separate partial-result type, partials are a side
+stream and the final result is what its handlers return. See [R-312](designing-actions-rules.md#r-312-streaming-capable-handlers-must-give-every-caller-the-same-final-result).
 
 They solve different problems:
 
 | Mechanism | What it carries | Typical use |
 | --- | --- | --- |
-| Partial results | Incremental **result data** in the action's result shape | diagnostics per file, discovered tests, per-file formatting results |
+| Partial results | Incremental **result data** in the action's result shape, or in its declared partial-result type | diagnostics per file, discovered tests, per-file formatting results |
 | Progress | Execution **metadata** about the current run | "resolving dependencies", "12/50 files linted", "running tests" |
 
 ### When to use which
@@ -1092,6 +1093,37 @@ When one action delegates to another, neither partial results nor progress shoul
 - A parent action that wants client-visible **progress** owns that narrative at its own boundary. Child handlers report progress for their own action scope; the parent should report parent-level stages itself.
 
 This keeps the parent action in control of its client-facing contract. It also matches FineCode's WM behavior: multi-project requests aggregate progress at the WM level, while handler code remains action-scoped.
+
+### Declaring a separate partial-result type
+
+When the final result is a summary of one run rather than a collection of items,
+streaming it through the result shape forces fabricated defaults into mid-run
+partials. Declare a separate partial type instead:
+
+```python
+class RunTaskDelta(code_action.RunActionPartialResult):
+    text_so_far: str = ""
+
+    def update(self, other: code_action.RunActionPartialResult) -> None:
+        if isinstance(other, RunTaskDelta):
+            self.text_so_far += other.text_so_far
+
+
+class RunTaskAction(code_action.Action[...]):
+    RESULT_TYPE = RunTaskResult
+    PARTIAL_RESULT_TYPE = RunTaskDelta
+```
+
+The partial type MUST be a dataclass based on `RunActionPartialResult`, MUST
+define `update()` in its own class body or an ancestor's below the base, and MUST
+NOT subclass `RunActionResult`. A partial carries only what is new; its `update()`
+concatenates. A separate-type action's handlers send partials explicitly and return
+the final result; its partials are never merged into that result, and its final
+result is the same for token and no-token callers. Async-generator handlers and
+`RunActionWithPartialResultsContext` run contexts are refused for these actions:
+use `partial_result_sender.send()` from a coroutine handler. A parent observes a
+separate-type child's partials with `run_action_iter()` and reads its final result
+with `final_result()` once the iterator is exhausted.
 
 ### How to implement partial results
 
@@ -1535,8 +1567,7 @@ The 5.0 s bound covers delegated calls and `uv` through `ICommandRunner`'s stop
 ladder only: after it the await ends whether the child stopped or not. A same-env
 child handler that ignores cancellation delays the parent's `TaskGroup` as it does
 today — the bound does not cut it short. The built-in example of rule 2 is
-`create_envs`: it lends one shared config-dump file to every `create_env`
-child and removes its directory after the fan-out, warning once when the read is unconfirmed.
+`create_envs`: it lends one dump file per project through the `create_env` payload field `resolved_project_def_path`, a required input: its children prepare none of their own. It removes the run directory after the fan-out, warning once when the read is unconfirmed.
 
 ## Choosing between project scope and workspace scope
 

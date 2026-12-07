@@ -115,11 +115,11 @@ async def update_config(
         return runner_context.project.def_path
 
     def cache_dir_path_getter() -> Path:
-        project_cache_dir = (
-            runner_context.project.dir_path / ".venvs" / global_state.env_name / "cache"
-        )
+        venv_dir = global_state.venv_dir_path
+        assert venv_dir is not None  # set by cli `start` from --venv-dir
+        project_cache_dir = venv_dir / "cache"
         if not project_cache_dir.exists():
-            project_cache_dir.mkdir()
+            project_cache_dir.mkdir(parents=True)
         return project_cache_dir
 
     def current_project_raw_config_version_getter() -> int:

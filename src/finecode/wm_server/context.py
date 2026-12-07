@@ -315,6 +315,18 @@ class WorkspaceContext:
     # inside the repair, so sharing that dict would self-deadlock.
     env_repair_locks: dict[tuple[Path, str], asyncio.Lock] = field(default_factory=dict)
 
+    # Batch-start holds.  project dir → {root batch id → nesting count}.
+    # A batch start (start_runners_with_presets / start_runners_with_auto_prepare)
+    # holds every project it covers until it returns, raises or is cancelled;
+    # a nested batch start joins its outer batch's hold instead of opening its
+    # own.  An entry is removed when its count reaches 0, and a project when
+    # its dict empties.  Builtin types only: the context layer may not import
+    # new runner types.
+    batch_holds: dict[Path, dict[int, int]] = field(default_factory=dict)
+
+    # Monotonically increasing id source for batch holds.
+    next_batch_id: int = 0
+
     # Both budgets below are sized from ONE combined machine budget in
     # __post_init__ (ADR-0093): their sum stays at or below
     # machine_subprocess_budget(), so the WM's event loop keeps a free core.

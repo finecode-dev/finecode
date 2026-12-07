@@ -212,15 +212,16 @@ def test_dump_subcommand_is_lean_and_print_safe(tmp_path) -> None:
     """Import-time prints cannot corrupt the document, and the dump stays out of the server stack."""
     script = (
         "import sys\n"
+        "sys.argv = ['cli', 'dump-action-meta', '--project-path', sys.argv[1]]\n"
         "from finecode_extension_runner import cli\n"
-        f"cli.main(['dump-action-meta', '--project-path={tmp_path}'], standalone_mode=False)\n"
+        "cli.main()\n"
         "print('DUMP_RETURNED')\n"
         "print('LOGURU_ABSENT' if 'loguru' not in sys.modules else 'LOGURU_PRESENT')\n"
         "print('ERSERVER_ABSENT' if 'finecode_extension_runner.er_server' not in sys.modules else 'ERSERVER_PRESENT')\n"
     )
     payload = json.dumps({"sources": ["action_meta_fixtures.noisy.NoisyAction"]})
     completed = subprocess.run(
-        [sys.executable, "-c", script],
+        [sys.executable, "-c", script, str(tmp_path)],
         input=payload,
         capture_output=True,
         text=True,
@@ -245,17 +246,61 @@ def test_dump_subcommand_is_lean_and_print_safe(tmp_path) -> None:
         assert "DUMP_RETURNED" not in text
 
 
+def test_separate_partial_type_key(tmp_path, fixtures_on_path) -> None:
+    """Cold import and cached dump agree on the separate-type marker."""
+    from finecode_extension_runner import action_meta
+
+    project_dir = FIXTURES_DIR
+    doc = action_meta.dump(
+        ["action_meta_fixtures.simple.SimpleAction"],
+        project_dir=project_dir,
+    )
+    meta = doc["entries"]["action_meta_fixtures.simple.SimpleAction"]["meta"]
+    cls = action_meta._import_member("action_meta_fixtures.simple.SimpleAction")
+    assert meta == action_meta.action_meta(cls, project_dir)
+    assert meta["separatePartialType"] is False
+
+    import dataclasses as _dataclasses
+
+    from finecode_extension_api import code_action as _ca
+
+    @_dataclasses.dataclass
+    class _ProbeDelta(_ca.RunActionPartialResult):
+        text: str = ""
+
+        def update(self, other) -> None:
+            self.text += other.text
+
+    class _ProbeAction(_ca.Action):
+        PARTIAL_RESULT_TYPE = _ProbeDelta
+
+    assert (
+        action_meta.action_meta(_ProbeAction, project_dir)["separatePartialType"]
+        is True
+    )
+    # Editing PARTIAL_RESULT_TYPE invalidates the narrow cache: the attribute is
+    # part of the stamped attribute set, so a narrow entry covers it.
+    import inspect as _inspect
+
+    assert "PARTIAL_RESULT_TYPE" in _inspect.getsource(action_meta._narrow_files)
+
+
 def test_cli_version_and_start_help_regression() -> None:
-    """The lean-import move keeps the existing commands working."""
-    from click.testing import CliRunner
-
-    from finecode_extension_runner import cli
-
-    runner = CliRunner()
-    version = runner.invoke(cli.main, ["version"])
-    assert version.exit_code == 0
-    assert "FineCode Extension Runner " in version.output
-    help_result = runner.invoke(cli.main, ["start", "--help"])
-    assert help_result.exit_code == 0
-    assert "--project-path" in help_result.output
-    assert "--env-name" in help_result.output
+    """The stdlib parser keeps the existing commands working."""
+    version = subprocess.run(
+        [sys.executable, "-m", "finecode_extension_runner.cli", "version"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert version.returncode == 0, version.stderr
+    assert "FineCode Extension Runner " in version.stdout
+    help_result = subprocess.run(
+        [sys.executable, "-m", "finecode_extension_runner.cli", "start", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert help_result.returncode == 0, help_result.stderr
+    assert "--project-path" in help_result.stdout
+    assert "--env-name" in help_result.stdout

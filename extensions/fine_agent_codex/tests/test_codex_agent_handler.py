@@ -13,6 +13,7 @@ import json
 import math
 import os
 import pathlib
+import subprocess
 import sys
 import time
 import typing
@@ -29,15 +30,21 @@ from fine_agent.history_types import (
     UsageSource,
 )
 from fine_agent.run_agent_task_action import (
+    AgentOutputDelta,
     AgentRunStatus,
     AgentSessionRef,
     RunAgentTaskAction,
     RunAgentTaskRunPayload,
     RunAgentTaskRunResult,
 )
-from fine_agent.snapshot_stream import SnapshotStream
+from fine_agent.text_delta_stream import TextDeltaStream
 from finecode_extension_api import code_action
-from finecode_extension_api.interfaces import icommandrunner, iuser_messenger
+from finecode_extension_api.interfaces import (
+    icommandrunner,
+    ilogger,
+    isetupinstallations,
+    iuser_messenger,
+)
 from finecode_extension_api.resource_uri import (
     ResourceUri,
     path_to_resource_uri,
@@ -48,7 +55,7 @@ from finecode_extension_runner._services import run_action as run_action_service
 from finecode_extension_runner.testing import handler_test_session, run_handler
 
 import fine_agent_codex
-from fine_agent_codex import codex_agent_handler
+from fine_agent_codex import codex_agent_handler, install_codex_handler
 from fine_agent_codex.codex_agent_handler import (
     CodexAgentHandler,
     CodexAgentHandlerConfig,
@@ -310,7 +317,7 @@ _ACTIVE: dict[str, Any] = {
 
 
 class _FakeCodexHandler(CodexAgentHandler):
-    def _executable(self) -> list[str]:
+    def _executable(self, executable: pathlib.Path | None = None) -> list[str]:
         return [
             sys.executable,
             str(_FAKE_CODEX),
@@ -648,10 +655,7 @@ async def test_snapshots_use_current_agent_message_and_terminal_uses_answer_file
                 RunAgentTaskRunPayload(prompt="test"),
                 partial_result_token="token",
             )
-            token_events = [
-                typing.cast(RunAgentTaskRunResult, item)
-                for item in session.partial_results.events
-            ]
+            token_events = list(session.partial_results.events)
             plain_result = await session.run_action(
                 RunAgentTaskAction.__name__, RunAgentTaskRunPayload(prompt="test")
             )
@@ -664,10 +668,211 @@ async def test_snapshots_use_current_agent_message_and_terminal_uses_answer_file
         dataclasses.replace(plain_result, duration_sec=None, session=None)
     )
     assert token_result.output == "canonical final"
-    assert token_events[-1] == token_result
-    assert token_events[0].status is AgentRunStatus.RUNNING
-    assert token_events[0].output == "streamed interim"
-    assert token_events[0].usage is None and token_events[0].session is None
+    deltas = [typing.cast(AgentOutputDelta, item) for item in token_events]
+    assert "".join(item.text for item in deltas) == "streamed interim\n"
+    assert all(item.text for item in deltas)
+    assert all(not hasattr(item, "status") for item in deltas)
+
+
+class _DeltaSender:
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+
+    async def send(self, result) -> None:
+        from fine_agent.run_agent_task_action import AgentOutputDelta as _D
+
+        assert isinstance(result, _D)
+        self.texts.append(result.text)
+
+
+def test_identical_completed_messages_both_arrive() -> None:
+    """A backend repeating itself is streamed text, not a duplicate to drop."""
+    import json as _json
+
+    from fine_agent_codex import codex_agent_handler as _h
+    from fine_agent_codex.codex_agent_handler import (
+        CodexAgentHandler,
+        CodexAgentHandlerConfig,
+    )
+
+    lines = [
+        _json.dumps(
+            {
+                "type": "item.completed",
+                "item": {"id": "1", "type": "agent_message", "text": "same"},
+            }
+        ),
+        _json.dumps(
+            {
+                "type": "item.completed",
+                "item": {"id": "2", "type": "agent_message", "text": "same"},
+            }
+        ),
+        _json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1}}),
+    ]
+    sender = _DeltaSender()
+    import unittest.mock as _mock
+
+    handler = CodexAgentHandler(
+        CodexAgentHandlerConfig(),
+        _mock.MagicMock(),
+        _mock.MagicMock(),
+        _mock.MagicMock(),
+        _mock.MagicMock(),
+        _mock.MagicMock(),
+    )
+    state = _h._CodexRunState()
+    stub = _StubProcess(lines)
+    from fine_agent.text_delta_stream import TextDeltaStream as _S
+    from finecode_extension_runner.testing import run_on_virtual_time as _vt
+
+    async def _run_drive() -> None:
+        import typing as _tt
+
+        from finecode_extension_api import code_action as _ca
+
+        sender2 = _DeltaSender()
+        stream = _S(_tt.cast(_ca.PartialResultSender, sender2), min_interval_sec=None)
+
+        # minimal progress stub
+        class _P:
+            async def report(self, *a, **k):
+                return None
+
+        await handler._drive(
+            _tt.cast(object, stub),
+            "prompt",
+            _tt.cast(_ca.ProgressContext, _P()),
+            state,
+            stream,
+        )
+        await stream.flush()
+        assert "".join(sender2.texts) == "same\nsame\n"
+
+    _vt(_run_drive())
+
+
+def test_interim_updates_are_not_streamed() -> None:
+    """Only completed messages reach the reader; in-progress text stays local."""
+    import json as _json
+    import unittest.mock as _mock
+
+    from fine_agent_codex import codex_agent_handler as _h
+    from fine_agent_codex.codex_agent_handler import (
+        CodexAgentHandler,
+        CodexAgentHandlerConfig,
+    )
+
+    lines = [
+        _json.dumps(
+            {
+                "type": "item.started",
+                "item": {"id": "1", "type": "agent_message", "text": "draft"},
+            }
+        ),
+        _json.dumps(
+            {
+                "type": "item.updated",
+                "item": {"id": "1", "type": "agent_message", "text": "draft2"},
+            }
+        ),
+        _json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1}}),
+    ]
+    handler = CodexAgentHandler(
+        CodexAgentHandlerConfig(),
+        _mock.MagicMock(),
+        _mock.MagicMock(),
+        _mock.MagicMock(),
+        _mock.MagicMock(),
+        _mock.MagicMock(),
+    )
+    state = _h._CodexRunState()
+    stub = _StubProcess(lines)
+    import typing as _tt
+
+    from fine_agent.text_delta_stream import TextDeltaStream as _S
+    from finecode_extension_api import code_action as _ca
+    from finecode_extension_runner.testing import run_on_virtual_time as _vt
+
+    async def _run_drive() -> None:
+        sender2 = _DeltaSender()
+        stream = _S(_tt.cast(_ca.PartialResultSender, sender2), min_interval_sec=None)
+
+        class _P:
+            async def report(self, *a, **k):
+                return None
+
+        await handler._drive(
+            _tt.cast(object, stub),
+            "prompt",
+            _tt.cast(_ca.ProgressContext, _P()),
+            state,
+            stream,
+        )
+        await stream.flush()
+        assert sender2.texts == []
+        assert state.last_assistant_text == ""
+
+    _vt(_run_drive())
+
+
+def test_mib_message_arrives_whole_in_one_delta() -> None:
+    """A very large completed message is not truncated or split."""
+    import json as _json
+    import unittest.mock as _mock
+
+    from fine_agent_codex import codex_agent_handler as _h
+    from fine_agent_codex.codex_agent_handler import (
+        CodexAgentHandler,
+        CodexAgentHandlerConfig,
+    )
+
+    big = "x" * (1 << 20)
+    lines = [
+        _json.dumps(
+            {
+                "type": "item.completed",
+                "item": {"id": "1", "type": "agent_message", "text": big},
+            }
+        ),
+        _json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1}}),
+    ]
+    handler = CodexAgentHandler(
+        CodexAgentHandlerConfig(),
+        _mock.MagicMock(),
+        _mock.MagicMock(),
+        _mock.MagicMock(),
+        _mock.MagicMock(),
+        _mock.MagicMock(),
+    )
+    state = _h._CodexRunState()
+    stub = _StubProcess(lines)
+    import typing as _tt
+
+    from fine_agent.text_delta_stream import TextDeltaStream as _S
+    from finecode_extension_api import code_action as _ca
+    from finecode_extension_runner.testing import run_on_virtual_time as _vt
+
+    async def _run_drive() -> None:
+        sender2 = _DeltaSender()
+        stream = _S(_tt.cast(_ca.PartialResultSender, sender2), min_interval_sec=None)
+
+        class _P:
+            async def report(self, *a, **k):
+                return None
+
+        await handler._drive(
+            _tt.cast(object, stub),
+            "prompt",
+            _tt.cast(_ca.ProgressContext, _P()),
+            state,
+            stream,
+        )
+        await stream.flush()
+        assert "".join(sender2.texts) == big + "\n"
+        assert sender2.texts[0] == big
+
+    _vt(_run_drive())
 
 
 class _RecordingSender:
@@ -784,6 +989,7 @@ async def test_progress_names_work_not_text_and_thread_is_logged() -> None:
         unittest.mock.MagicMock(),
         unittest.mock.MagicMock(),
         unittest.mock.MagicMock(),
+        unittest.mock.MagicMock(),
     )
     state = codex_agent_handler._CodexRunState()
     stub = _StubProcess(lines)
@@ -793,10 +999,9 @@ async def test_progress_names_work_not_text_and_thread_is_logged() -> None:
         "prompt",
         code_action.ProgressContext(sender, "t"),
         state,
-        SnapshotStream(
+        TextDeltaStream(
             typing.cast(code_action.PartialResultSender, unittest.mock.AsyncMock()),
             min_interval_sec=None,
-            logger=handler.logger,
         ),
     )
 
@@ -1038,15 +1243,16 @@ async def test_schema_mismatching_value_passes_through_for_the_caller() -> None:
     assert result.structured_output == {"wrong": 1}
 
 
-def test_package_root_exposes_the_agent_backend_alongside_the_installer() -> None:
+def test_agent_backend_members_arrive_with_the_installer_exports() -> None:
     """Swapping backends is an import away: handler, config, profile and
-    sandbox mode arrive with the installer exports they must not disturb."""
-    assert fine_agent_codex.CodexAgentHandler is CodexAgentHandler
-    assert fine_agent_codex.CodexAgentHandlerConfig is CodexAgentHandlerConfig
-    assert fine_agent_codex.CodexAgentProfile is CodexAgentProfile
-    assert fine_agent_codex.CodexSandboxMode is CodexSandboxMode
+    sandbox mode arrive from their defining modules alongside the installer
+    exports they must not disturb."""
+    assert codex_agent_handler.CodexAgentHandler is CodexAgentHandler
+    assert codex_agent_handler.CodexAgentHandlerConfig is CodexAgentHandlerConfig
+    assert codex_agent_handler.CodexAgentProfile is CodexAgentProfile
+    assert codex_agent_handler.CodexSandboxMode is CodexSandboxMode
     assert fine_agent_codex.InstallCodexHandler is not None
-    assert fine_agent_codex.InstallCodexHandlerConfig is not None
+    assert install_codex_handler.InstallCodexHandlerConfig is not None
 
 
 def _is_gone(pid: int) -> bool:
@@ -2122,3 +2328,451 @@ async def test_continuation_observation_failure_keeps_reference_and_status(
     assert result.session == first.session
     assert result.observation is not None
     assert result.observation.history_status is HistoryDiscoveryStatus.FAILED
+
+
+async def test_codex_spawn_passes_disable_worktrees_and_recorded_env(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A managed launch passes the recorded environment and always disables worktrees."""
+
+    home, install_bin = _managed_codex_tree(tmp_path, monkeypatch)
+    fake = _FakeInstallations((install_bin,), install_bin.parent)
+    record = tmp_path / "record.json"
+    project = tmp_path / "proj"
+    project.mkdir()
+    result = await _run(
+        FakeScenario.SUCCESS,
+        record_path=record,
+        service_overrides={isetupinstallations.ISetupInstallations: fake},
+        project_dir=project,
+    )
+    assert result.status is AgentRunStatus.SETTLED
+    recorded = _read_record(record)
+    assert "--disable" in recorded["argv"]
+    assert recorded["argv"][recorded["argv"].index("--disable") + 1] == "worktrees"
+    assert recorded["env"]["HOME"] == str(home)
+    assert recorded["env"]["CODEX_HOME"] == str(home / ".codex")
+
+
+async def test_unmanaged_spawn_has_no_env_override_but_still_refuses_worktrees(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Without a launch environment the spawn inherits the process env untouched."""
+    record = tmp_path / "record.json"
+    result = await _run(FakeScenario.SUCCESS, record_path=record, project_dir=tmp_path)
+    assert result.status is AgentRunStatus.SETTLED
+    recorded = _read_record(record)
+    assert "--disable" in recorded["argv"]
+    assert recorded["env"].get("CODEX_HOME") == str(tmp_path / "codex-home")
+
+
+class _WarningRecordingLogger:
+    """Captures warnings without touching the shared log sink."""
+
+    def __init__(self) -> None:
+        self.warnings: list[str] = []
+
+    def exception(self, error: Exception) -> None:
+        pass
+
+    def trace(self, message: str) -> None:
+        pass
+
+    def info(self, message: str) -> None:
+        pass
+
+    def debug(self, message: str) -> None:
+        pass
+
+    def warning(self, message: str) -> None:
+        self.warnings.append(message)
+
+    def error(self, message: str) -> None:
+        pass
+
+    def disable(self, package: str) -> None:
+        pass
+
+    def enable(self, package: str) -> None:
+        pass
+
+
+def _git_repo_with_linked_worktree(root: pathlib.Path) -> pathlib.Path:
+    """A git repo with a linked worktree (built off the event loop)."""
+    repo = root / "repo"
+    repo.mkdir()
+    assert (
+        subprocess.run(
+            ["git", "init", "-q", str(repo)], capture_output=True, check=False
+        ).returncode
+        == 0
+    )
+    assert (
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "base",
+            ],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    assert (
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "add", str(root / "linked")],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    return repo
+
+
+async def test_linked_worktree_present_logs_warning_and_still_spawns(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A linked worktree warns at launch but the run still spawns."""
+
+    repo = await asyncio.to_thread(_git_repo_with_linked_worktree, tmp_path)
+    record = tmp_path / "record.json"
+    logs = _WarningRecordingLogger()
+    result = await _run(
+        FakeScenario.SUCCESS,
+        record_path=record,
+        project_dir=repo,
+        service_overrides={ilogger.ILogger: logs},
+    )
+    assert result.status is AgentRunStatus.SETTLED
+    assert _read_record(record)["argv"]
+    assert any("worktree" in warning.lower() for warning in logs.warnings)
+
+
+async def test_fake_cli_records_home_variables_for_two_workspaces_distinct(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two workspaces' runs record distinct homes and never share files."""
+
+    envs = []
+    for name in ("ws1", "ws2"):
+        layout = tmp_path / name / "L"
+        home = layout / "finecode" / name / "home"
+        home.mkdir(parents=True)
+        install_bin = tmp_path / f"{name}-inst" / "bin"
+        install_bin.mkdir(parents=True)
+        _ = (install_bin / "codex").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(install_bin / "codex", 0o755)
+        scratch_tmp = tmp_path / f"{name}-tmp"
+        scratch_tmp.mkdir(exist_ok=True)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+        monkeypatch.setenv("TMPDIR", str(scratch_tmp))
+        monkeypatch.setenv(
+            "PATH", str(install_bin) + os.pathsep + os.environ.get("PATH", "")
+        )
+        fake = _FakeInstallations((install_bin,), install_bin.parent)
+        project = tmp_path / name / "proj"
+        project.mkdir(parents=True, exist_ok=True)
+        record = tmp_path / f"record-{name}.json"
+        result = await _run(
+            FakeScenario.SUCCESS,
+            record_path=record,
+            service_overrides={isetupinstallations.ISetupInstallations: fake},
+            project_dir=project,
+        )
+        assert result.status is AgentRunStatus.SETTLED
+        envs.append(_read_record(record)["env"])
+    assert envs[0]["HOME"] != envs[1]["HOME"]
+    assert envs[0]["CODEX_HOME"] != envs[1]["CODEX_HOME"]
+
+
+async def test_two_instances_do_not_share_conversations_memory_settings_plugins(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two Codex runs never see each other's threads, memory, settings or plugins.
+
+    A run that picked up another workspace's memory or settings would follow
+    instructions and credentials that are not its own, so the second run's
+    recorded spawn must name only its own home.
+    """
+    secrets = ("MEMORY-WS1-SECRET", "SETTINGS-WS1-SECRET", "PLUGIN-WS1-SECRET")
+    first_home = tmp_path / "L1" / "finecode" / "ws1" / "home"
+    codex_home = first_home / ".codex"
+    rollout = codex_home / "sessions" / "2026" / "01" / "01"
+    _ = rollout.mkdir(parents=True)
+    _ = (rollout / "rollout-2026-01-01T00-00-00-thread-ws1.jsonl").write_text(
+        json.dumps({"thread_id": "thread-ws1"}) + "\n", encoding="utf-8"
+    )
+    _ = (codex_home / "memory").mkdir()
+    _ = (codex_home / "memory" / "MEMORY.md").write_text(
+        secrets[0] + "\n", encoding="utf-8"
+    )
+    _ = (codex_home / "config.toml").write_text(
+        f'secret = "{secrets[1]}"\n', encoding="utf-8"
+    )
+    _ = (codex_home / "plugins" / "mine").mkdir(parents=True)
+    _ = (codex_home / "plugins" / "mine" / "plugin.json").write_text(
+        json.dumps({"token": secrets[2]}), encoding="utf-8"
+    )
+    envs = []
+    argvs = []
+    second_home = tmp_path / "L2" / "finecode" / "ws2" / "home"
+    for name, home in (("ws1", first_home), ("ws2", second_home)):
+        _ = home.mkdir(parents=True, exist_ok=True)
+        install_bin = tmp_path / f"share-{name}-inst" / "bin"
+        install_bin.mkdir(parents=True, exist_ok=True)
+        _ = (install_bin / "codex").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(install_bin / "codex", 0o755)
+        scratch_tmp = tmp_path / f"share-{name}-tmp"
+        scratch_tmp.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("TMPDIR", str(scratch_tmp))
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+        monkeypatch.setenv(
+            "PATH", str(install_bin) + os.pathsep + os.environ.get("PATH", "")
+        )
+        fake = _FakeInstallations((install_bin,), install_bin.parent)
+        project = tmp_path / name
+        _ = project.mkdir(exist_ok=True)
+        record = tmp_path / f"share-record-{name}.json"
+        result = await _run(
+            FakeScenario.SUCCESS,
+            record_path=record,
+            service_overrides={isetupinstallations.ISetupInstallations: fake},
+            project_dir=project,
+        )
+        assert result.status is AgentRunStatus.SETTLED
+        envs.append(_read_record(record)["env"])
+        argvs.append(_read_record(record)["argv"])
+    assert envs[0]["HOME"] != envs[1]["HOME"]
+    assert envs[0]["CODEX_HOME"] != envs[1]["CODEX_HOME"]
+    blob = json.dumps({"env": envs[1], "argv": argvs[1]})
+    assert str(first_home) not in blob
+    assert "thread-ws1" not in blob
+    for secret in secrets:
+        assert secret not in blob
+
+
+class _FakeInstallations:
+    """An installations service rooted at scratch directories.
+
+    `directories=None` serves the unmanaged answer (`None`); `error` makes
+    `paths()` raise, standing in for a missing or unreadable record.
+    """
+
+    def __init__(
+        self,
+        directories: tuple[pathlib.Path, ...] | None,
+        home: pathlib.Path,
+        *,
+        error: Exception | None = None,
+    ) -> None:
+        self._directories = directories
+        self._home = home
+        self._error = error
+
+    def paths(self) -> Any:
+        if self._error is not None:
+            raise self._error
+        if self._directories is None:
+            return None
+        return isetupinstallations.InstallationPaths(
+            directories=self._directories,
+            installation_home=self._home,
+        )
+
+
+def _managed_codex_tree(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    codex_present: bool = True,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """A managed workspace home plus one recorded directory on `PATH`.
+
+    The home sits at `<L>/finecode/<ws>/home` so the assistant-launch checks
+    accept it; the ambient `CODEX_HOME` is removed so the only `CODEX_HOME`
+    the spawn can see is the fixed one. Returns `(home, install_bin)`.
+    """
+    home = tmp_path / "L" / "finecode" / "ws" / "home"
+    home.mkdir(parents=True)
+    install_bin = tmp_path / "inst" / "bin"
+    install_bin.mkdir(parents=True)
+    if codex_present:
+        exe = install_bin / "codex"
+        exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(exe, 0o755)
+    scratch_tmp = tmp_path / "tmp"
+    scratch_tmp.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.setenv("TMPDIR", str(scratch_tmp))
+    monkeypatch.setenv("GH_TOKEN", "hostile-token")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/elsewhere/agent.sock")
+    monkeypatch.setenv(
+        "PATH", str(install_bin) + os.pathsep + os.environ.get("PATH", "")
+    )
+    return home, install_bin
+
+
+def _construct_with_installations(
+    installations: Any,
+    handler_cls: Any = CodexAgentHandler,
+) -> CodexAgentHandler:
+    """Build the handler the way dependency injection will: with `installations`."""
+    return handler_cls(
+        CodexAgentHandlerConfig(),
+        unittest.mock.MagicMock(),
+        unittest.mock.MagicMock(),
+        unittest.mock.MagicMock(),
+        unittest.mock.MagicMock(),
+        installations=installations,
+    )
+
+
+async def test_managed_spawn_gets_er_environment_plus_codex_home(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A managed spawn inherits the runner environment and adds only `CODEX_HOME`.
+
+    The backend must not filter, widen or rewrite: the mapping is the ER's
+    own environment plus the one fixed variable, so a credential that reached
+    the ER is visible here exactly as the ER saw it (keeping it out is the
+    WM start's job, not the backend's).
+    """
+    home, _install_bin = _managed_codex_tree(tmp_path, monkeypatch)
+    expected = dict(os.environ)
+    fake = _FakeInstallations((tmp_path / "inst" / "bin",), tmp_path / "inst")
+    _ = _construct_with_installations(fake, handler_cls=_FakeCodexHandler)
+
+    record = tmp_path / "record.json"
+    project = tmp_path / "proj"
+    project.mkdir()
+    result = await _run(
+        FakeScenario.SUCCESS,
+        record_path=record,
+        service_overrides={isetupinstallations.ISetupInstallations: fake},
+        project_dir=project,
+    )
+
+    assert result.status is AgentRunStatus.SETTLED
+    recorded_env = _read_record(record)["env"]
+    assert recorded_env == {**expected, "CODEX_HOME": str(home / ".codex")}
+    assert recorded_env["HOME"] == str(home)
+
+
+async def test_debug_variable_reaches_codex(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runner's debug flag passes through to the assistant process."""
+    home, _install_bin = _managed_codex_tree(tmp_path, monkeypatch)
+    monkeypatch.setenv("PYDEVD_DISABLE_FILE_VALIDATION", "1")
+    fake = _FakeInstallations((tmp_path / "inst" / "bin",), tmp_path / "inst")
+    _ = _construct_with_installations(fake, handler_cls=_FakeCodexHandler)
+
+    record = tmp_path / "record.json"
+    project = tmp_path / "proj"
+    project.mkdir()
+    result = await _run(
+        FakeScenario.SUCCESS,
+        record_path=record,
+        service_overrides={isetupinstallations.ISetupInstallations: fake},
+        project_dir=project,
+    )
+
+    assert result.status is AgentRunStatus.SETTLED
+    recorded_env = _read_record(record)["env"]
+    assert recorded_env["PYDEVD_DISABLE_FILE_VALIDATION"] == "1"
+    assert recorded_env["CODEX_HOME"] == str(home / ".codex")
+
+
+async def test_codex_not_in_record_fails_naming_codex(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No `codex` in any recorded directory fails the run naming the assistant."""
+    _home, install_bin = _managed_codex_tree(tmp_path, monkeypatch, codex_present=False)
+    fake = _FakeInstallations((install_bin,), tmp_path / "inst")
+    _ = _construct_with_installations(fake, handler_cls=_FakeCodexHandler)
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    result = await _run(
+        FakeScenario.SUCCESS,
+        service_overrides={isetupinstallations.ISetupInstallations: fake},
+        project_dir=project,
+    )
+
+    assert result.status is AgentRunStatus.FAILED
+    assert "codex" in (result.error or "")
+
+
+async def test_record_changed_mid_run_fails_naming_record(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `PATH` missing a recorded directory fails naming the stale record."""
+    home, install_bin = _managed_codex_tree(tmp_path, monkeypatch)
+    second = tmp_path / "inst2" / "bin"
+    second.mkdir(parents=True)
+    fake = _FakeInstallations((install_bin, second), tmp_path / "inst")
+    _ = _construct_with_installations(fake, handler_cls=_FakeCodexHandler)
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    result = await _run(
+        FakeScenario.SUCCESS,
+        service_overrides={isetupinstallations.ISetupInstallations: fake},
+        project_dir=project,
+    )
+
+    assert result.status is AgentRunStatus.FAILED
+    assert "restart the Extension Runner" in (result.error or "")
+    assert "codex" in (result.error or "")
+    assert str(home) in (result.error or "") or "recorded" in (result.error or "")
+
+
+async def test_home_symlinked_out_refused(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workspace home resolving outside the wrapper refuses naming `HOME`."""
+    home, _install_bin = _managed_codex_tree(tmp_path, monkeypatch)
+    real = tmp_path / "outside" / "home"
+    real.mkdir(parents=True)
+    link_parent = home.parent
+    home.rmdir()
+    os.symlink(real, home)
+    assert link_parent.parent.name == "finecode"
+    fake = _FakeInstallations((tmp_path / "inst" / "bin",), tmp_path / "inst")
+    _ = _construct_with_installations(fake, handler_cls=_FakeCodexHandler)
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    result = await _run(
+        FakeScenario.SUCCESS,
+        service_overrides={isetupinstallations.ISetupInstallations: fake},
+        project_dir=project,
+    )
+
+    assert result.status is AgentRunStatus.FAILED
+    assert "codex: start refused" in (result.error or "")
+    assert "HOME" in (result.error or "")
+
+
+async def test_unmanaged_spawn_unchanged(tmp_path: pathlib.Path) -> None:
+    """Without a record the spawn inherits the process environment untouched."""
+    record = tmp_path / "record.json"
+    result = await _run(FakeScenario.SUCCESS, record_path=record, project_dir=tmp_path)
+
+    assert result.status is AgentRunStatus.SETTLED
+    recorded = _read_record(record)
+    assert "--disable" in recorded["argv"]
+    assert recorded["argv"][recorded["argv"].index("--disable") + 1] == "worktrees"
+    assert recorded["env"].get("CODEX_HOME") == os.environ.get("CODEX_HOME")

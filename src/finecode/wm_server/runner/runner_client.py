@@ -98,6 +98,11 @@ class ExtensionRunnerInfo(domain.ExtensionRunner):
     # not asked for is an unexpected one and counts against the restart budget
     # (ADR-0109 rule 4); a WM stop never does.
     stopped_by_wm: bool = False
+    # Set by `_abandon_start` once the abandon's lease reclaim has completed,
+    # when the abandoned start is restartable: status FAILED, no exit watcher
+    # attached, and the abandon's exception was not a crash before port.
+    # Never cleared: it lives and dies with its runner object.
+    restartable_after_abandon: bool = False
     # Per-signal telemetry setup reported by the ER's `initialize` result.
     # None until `initialize` answers.
     telemetry_setup: TelemetrySetupResultRecord | None = None
@@ -119,6 +124,8 @@ class RunActionResponse:
     result_by_format: dict[str, RunActionRawResult]
     return_code: int
     status: str = "success"
+    separate_partial_type: bool = False
+    final_outcome: typing.Literal["stop", "returned", "none"] | None = None
 
     def json(self) -> dict[str, Any]:
         result = self.result_by_format.get("json")
@@ -151,6 +158,9 @@ class RunHandlersResponse:
     return_code: int
     status: str = "success"
     context: dict | None = None
+    # Set for a separate-partial-type run: the decided outcome.
+    separate_partial_type: bool = False
+    final_outcome: typing.Literal["stop", "returned", "none"] | None = None
 
     def json(self) -> dict[str, Any]:
         result = self.result_by_format.get("json")
@@ -499,11 +509,15 @@ async def run_action(
 
     status = run_result.status
 
-    if status == "stopped":
+    if status == "stopped" and run_result.final_outcome is None:
         raise ActionRunStopped(message=result_by_format)
 
     return RunActionResponse(
-        result_by_format=result_by_format, return_code=return_code, status=status
+        result_by_format=result_by_format,
+        return_code=return_code,
+        status=status,
+        separate_partial_type=bool(run_result.separate_partial_type),
+        final_outcome=run_result.final_outcome,
     )
 
 
@@ -622,7 +636,7 @@ async def run_handlers(
     if run_result.error is not None:
         raise ActionRunFailed(run_result.error)
 
-    if run_result.status == "stopped":
+    if run_result.status == "stopped" and run_result.final_outcome is None:
         raise ActionRunStopped(message=str(run_result.result_by_format))
 
     return RunHandlersResponse(
@@ -631,6 +645,8 @@ async def run_handlers(
         return_code=run_result.return_code or 0,
         status=run_result.status or "success",
         context=run_result.context,
+        separate_partial_type=bool(run_result.separate_partial_type),
+        final_outcome=run_result.final_outcome,
     )
 
 

@@ -17,36 +17,11 @@ from finecode_knowledge.query.backend import Backend, Mode
 from finecode_knowledge.query.freshness import Freshness, Reservation, ReservationKind
 from finecode_knowledge.query.predicate import DerivedPredicate, PredicateShape, derived
 from finecode_knowledge.query.query import Query, QueryNotExecutedError, Result, query
-from finecode_knowledge.query.records import (
-    RecordSource,
-    records_from_json,
-    records_to_json,
-    refs_from_json,
-    refs_to_json,
-)
-from finecode_knowledge.query.remote import (
-    QueryTransport,
-    RemoteBackend,
-    RemoteQueryError,
-)
-from finecode_knowledge.query.rule import (
-    Rule,
-    Violation,
-    ViolationBuilder,
-    rule,
-    template,
-)
+from finecode_knowledge.query.rule import Rule, Violation, rule
 from finecode_knowledge.query.serialize import (
     QueryWireError,
     query_from_json,
     query_to_json,
-    result_from_json,
-    result_to_json,
-)
-from finecode_knowledge.query.snapshot import (
-    SnapshotError,
-    registry_from_json,
-    registry_to_json,
 )
 from finecode_knowledge.query.terms import Prov, Var
 
@@ -62,35 +37,20 @@ __all__ = [
     "Prov",
     "Query",
     "QueryNotExecutedError",
-    "QueryTransport",
     "QueryWireError",
-    "RecordSource",
-    "RemoteBackend",
-    "RemoteQueryError",
     "Reservation",
     "ReservationKind",
     "Result",
     "Rule",
-    "SnapshotError",
     "Var",
     "Violation",
-    "ViolationBuilder",
     "all_",
     "derived",
     "not_",
     "query",
     "query_from_json",
     "query_to_json",
-    "records_from_json",
-    "records_to_json",
-    "refs_from_json",
-    "refs_to_json",
-    "registry_from_json",
-    "registry_to_json",
-    "result_from_json",
-    "result_to_json",
     "rule",
-    "template",
     "var",
 ]
 
