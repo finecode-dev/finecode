@@ -26,6 +26,7 @@ import json
 import os
 import secrets
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -207,6 +208,53 @@ def _is_editable(dist_info: Path) -> bool:
     return isinstance(dir_info, dict) and dir_info.get("editable", False) is True
 
 
+class _ArchiveIndex:
+    """Which dist-info names each entry of one ``archive-v0`` holds.
+
+    Opening every entry costs seconds per hundred thousand, and a long-lived
+    cache holds hundreds of thousands, while listing the top level alone is
+    cheap. uv never changes an archive entry after unpacking it, so an entry
+    is opened once per process; each refresh lists the top level, opens only
+    entries not seen before and forgets entries no longer listed.
+    """
+
+    def __init__(self) -> None:
+        self._dist_infos: dict[str, tuple[str, ...]] = {}
+
+    def refresh(self, archive_root: Path) -> None:
+        with os.scandir(archive_root) as entries:
+            listed = {entry.name: entry.path for entry in entries}
+        for name in self._dist_infos.keys() - listed.keys():
+            del self._dist_infos[name]
+        for name, path in listed.items():
+            if name in self._dist_infos:
+                continue
+            try:
+                children = os.scandir(path)
+            except OSError:
+                continue
+            with children:
+                self._dist_infos[name] = tuple(
+                    child.name
+                    for child in children
+                    if child.name.endswith(".dist-info")
+                )
+
+    def entries_holding(
+        self, archive_root: Path, dist_info_names: set[str]
+    ) -> dict[str, list[Path]]:
+        index: dict[str, list[Path]] = {}
+        for name, dist_infos in self._dist_infos.items():
+            for dist_info in dist_infos:
+                if dist_info in dist_info_names:
+                    index.setdefault(dist_info, []).append(archive_root / name)
+        return index
+
+
+_ARCHIVE_INDEXES: dict[str, _ArchiveIndex] = {}
+_ARCHIVE_INDEXES_LOCK = threading.Lock()
+
+
 def _index_archive_entries(
     cache_dir: Path, dist_info_names: set[str]
 ) -> dict[str, list[Path]]:
@@ -216,28 +264,22 @@ def _index_archive_entries(
     site-packages, so the entries are found by scanning one level. The same
     distribution can be unpacked more than once (re-downloads, other
     indexes, a cache shared across envs), and an env is linked to exactly
-    one of them, so callers must accept a match against any. A long-lived
-    cache holds hundreds of thousands of entries, so this is one pass for
-    all distributions rather than one per distribution. A name with no
-    entry fails closed at the call site.
+    one of them, so callers must accept a match against any. The scan is
+    kept per process (see `_ArchiveIndex`). A name with no entry fails
+    closed at the call site.
     """
-    index: dict[str, list[Path]] = {}
     if not dist_info_names:
-        return index
-    try:
-        entries = os.scandir(cache_dir / "archive-v0")
-    except OSError:
-        return index
-    with entries:
-        for entry in entries:
-            try:
-                children = os.scandir(entry.path)
-            except OSError:
-                continue
-            with children:
-                for child in children:
-                    if child.name in dist_info_names:
-                        index.setdefault(child.name, []).append(Path(entry.path))
+        return {}
+    archive_root = cache_dir / "archive-v0"
+    with _ARCHIVE_INDEXES_LOCK:
+        archive_index = _ARCHIVE_INDEXES.setdefault(
+            os.path.realpath(archive_root), _ArchiveIndex()
+        )
+        try:
+            archive_index.refresh(archive_root)
+        except OSError:
+            return {}
+        index = archive_index.entries_holding(archive_root, dist_info_names)
     for found in index.values():
         found.sort()
     return index

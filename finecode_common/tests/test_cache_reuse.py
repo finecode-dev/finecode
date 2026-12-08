@@ -136,6 +136,71 @@ def test_verify_passes_when_dist_has_several_cache_entries(tmp_path: Path) -> No
     assert report.checked_files == 1
 
 
+def _link_second_dist(tmp_path: Path, cache: Path, entry: str, dist: str) -> Path:
+    """Add archive entry `entry` holding `dist` and an env linked to it."""
+    package = dist.split("-", 1)[0]
+    archive_file = cache / "archive-v0" / entry / package / "__init__.py"
+    _write(archive_file, b"other payload")
+    record = f"{package}/__init__.py,,\n"
+    (cache / "archive-v0" / entry / dist).mkdir(parents=True)
+    _ = (cache / "archive-v0" / entry / dist / "RECORD").write_text(
+        record, encoding="utf-8"
+    )
+    env = tmp_path / f"env-{package}"
+    site = env / "lib" / "python3.11" / "site-packages"
+    (site / package).mkdir(parents=True)
+    os.link(archive_file, site / package / "__init__.py")
+    (site / dist).mkdir(parents=True)
+    _ = (site / dist / "RECORD").write_text(record, encoding="utf-8")
+    return env
+
+
+def test_verify_opens_only_archive_entries_not_seen_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A long-lived cache holds hundreds of thousands of archive entries;
+    re-opening each one for every env made preparing a workspace's envs
+    exceed its timeout. A later verify in the same process opens only the
+    entries added since, and still finds them."""
+    cache, env = _make_fake_install(tmp_path, link=True)
+    for n in range(20):
+        _write(cache / "archive-v0" / f"decoy{n:02d}" / "x" / "y.py")
+    _ = verify_installed_payloads(cache, env)
+    second_env = _link_second_dist(tmp_path, cache, "cd34", "other-2.0.dist-info")
+    archive_root = os.path.realpath(cache / "archive-v0")
+    opened: list[str] = []
+    real_scandir = os.scandir
+
+    def counting_scandir(path: object = ".") -> object:
+        text = os.path.realpath(os.fspath(path))  # type: ignore[arg-type]
+        if os.path.dirname(text) == archive_root:
+            opened.append(os.path.basename(text))
+        return real_scandir(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cache_reuse.os, "scandir", counting_scandir)
+
+    report = verify_installed_payloads(cache, second_env)
+
+    assert report.checked_files == 1
+    assert opened == ["cd34"]
+
+
+def test_verify_sees_archive_entries_removed_after_an_earlier_verify(
+    tmp_path: Path,
+) -> None:
+    """An entry deleted from the cache (`uv cache prune`) after an earlier
+    verify is not reported as a match: its env fails closed."""
+    cache, env = _make_fake_install(tmp_path, link=True)
+    _ = verify_installed_payloads(cache, env)
+    shutil.rmtree(cache / "archive-v0" / "ab12")
+
+    with pytest.raises(CacheReuseFailed) as exc_info:
+        _ = verify_installed_payloads(cache, env)
+
+    assert exc_info.value.condition == "cache-entry-not-found"
+    assert "has no entry in uv cache" in exc_info.value.message
+
+
 def test_verify_skips_files_outside_site_packages(tmp_path: Path) -> None:
     """Console scripts recorded as ``../../../bin/x`` are installer-written
     copies, not cache payloads, and are not checked."""
