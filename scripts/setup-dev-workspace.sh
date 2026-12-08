@@ -52,8 +52,14 @@ recreate_venv() {
         python -m venv "$VENV_DIR"
     fi
 
-    # Ensure expected uv version is present in pipx-managed tools.
-    pipx install --force "uv==0.11.*"
+    # Ensure expected uv version is present in pipx-managed tools. Ask pipx,
+    # not `uv --version`: an activated venv can put a different uv first on
+    # PATH. Reinstall only when missing: pipx's uv backend rebuilds the venv
+    # with `uv venv`, which refuses an existing venv without --clear, so
+    # `--force` over an installed uv fails.
+    if ! pipx list --short 2>/dev/null | grep -q '^uv 0\.11\.'; then
+        pipx install --force "uv==0.11.*"
+    fi
 
     # bootstrap cannot be used here because finecode has to be installed from local sources.
     # The editable package list is generated (not hand-maintained) so it can't go stale —

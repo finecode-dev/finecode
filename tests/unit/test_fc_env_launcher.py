@@ -357,6 +357,71 @@ def test_seed_skips_valid_env(tmp_path: Path) -> None:
     assert "valid; skipping" in completed.stdout
 
 
+def _run_seed_recreate(tmp_path: Path, *, pipx_list: str) -> tuple[Path, Path]:
+    """Run the seed's recreate path with a fake pipx; stop before the install.
+
+    Returns the pipx call log and the marker the stub editables lister writes
+    when the seed gets past the uv step.
+    """
+    src, _env_dir, seed = _write_seed_fixture(tmp_path, mounted_at=None)
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    pipx_log = tmp_path / "pipx-calls.txt"
+    reached = tmp_path / "reached-editables.txt"
+    pipx = fakebin / "pipx"
+    _ = pipx.write_text(
+        "#!/bin/sh\n"
+        f'echo "$*" >> "{pipx_log}"\n'
+        'if [ "$1" = list ]; then\n'
+        f"    printf '%s' '{pipx_list}'\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    pipx.chmod(0o755)
+    (fakebin / "python").symlink_to(sys.executable)
+    _ = (src / "scripts" / "list_dev_workspace_editables.py").write_text(
+        f"from pathlib import Path\nPath({str(reached)!r}).touch()\nraise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+
+    _ = subprocess.run(
+        ["sh", str(seed)],
+        cwd=src,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        env={"PATH": f"{fakebin}:/usr/bin:/bin", "HOME": str(tmp_path)},
+    )
+    return pipx_log, reached
+
+
+def test_seed_skips_pipx_when_pinned_uv_is_installed(tmp_path: Path) -> None:
+    """A pipx-managed uv 0.11.x is not force-reinstalled.
+
+    pipx's uv backend recreates the venv with `uv venv`, which refuses an
+    existing venv without --clear, so a forced reinstall fails every run.
+    """
+    pipx_log, reached = _run_seed_recreate(
+        tmp_path, pipx_list="pipx 1.14.0\nuv 0.11.33\n"
+    )
+
+    assert reached.exists()
+    calls = pipx_log.read_text(encoding="utf-8") if pipx_log.exists() else ""
+    assert "install" not in calls
+
+
+def test_seed_installs_uv_when_pipx_lacks_pinned_version(tmp_path: Path) -> None:
+    """Without a pipx-managed uv 0.11.x the seed installs it."""
+    pipx_log, reached = _run_seed_recreate(
+        tmp_path, pipx_list="pipx 1.14.0\nuv 0.13.10\n"
+    )
+
+    assert reached.exists()
+    assert "install --force uv==0.11.*" in pipx_log.read_text(encoding="utf-8")
+
+
 def _run_setup_shell(home: Path) -> None:
     completed = subprocess.run(
         ["sh", str(_REPO_ROOT / ".devcontainer" / "setup-shell.sh")],
