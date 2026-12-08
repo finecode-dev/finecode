@@ -27,7 +27,6 @@ services:
       - UV_CACHE_DIR=/workspaces/finecode/.uv-cache
     volumes:
       - .:/workspaces/finecode:cached
-      - ./.claude:/home/vscode/.claude:cached
     networks:
       - finecode-net
     depends_on:
