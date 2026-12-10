@@ -112,6 +112,27 @@ def test_verify_copied_payload_fails(tmp_path: Path) -> None:
     assert str(env) in exc_info.value.message
 
 
+@pytest.mark.parametrize("name", ["uv_cache.json", "uv_build.json"])
+def test_uv_written_dist_info_files_are_not_payload(
+    tmp_path: Path, name: str
+) -> None:
+    """uv writes these into an installed dist-info and lists them in RECORD.
+
+    They are generated at install time (``uv_build.json`` holds the build's
+    ``config_settings``), so they have one link and no cache twin.
+    """
+    cache, env = _make_fake_install(tmp_path, link=True)
+    dist_info = env / "lib" / "python3.11" / "site-packages" / "pkg-1.0.dist-info"
+    (dist_info / name).write_text("{}", encoding="utf-8")
+    (dist_info / "RECORD").write_text(
+        f"pkg/__init__.py,,\npkg-1.0.dist-info/{name},,\n", encoding="utf-8"
+    )
+
+    report = verify_installed_payloads(cache, env)
+
+    assert report.checked_files == 1
+
+
 def test_verify_missing_cache_entry_fails_closed(tmp_path: Path) -> None:
     """A distribution with no cache entry fails as cache-entry-not-found."""
     cache, env = _make_fake_install(tmp_path, link=True)

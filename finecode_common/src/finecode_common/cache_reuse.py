@@ -155,8 +155,10 @@ _EXCLUDED_NAMES = frozenset(
         "REQUESTED",
         "direct_url.json",
         # uv-written cache bookkeeping, same class as INSTALLER/REQUESTED:
-        # generated at install time, never wheel payload.
+        # generated at install time, never wheel payload. uv_build.json
+        # records the config_settings of a distribution uv built from source.
         "uv_cache.json",
+        "uv_build.json",
     ]
 )
 _BIN_DIRS = frozenset(["bin", "Scripts"])

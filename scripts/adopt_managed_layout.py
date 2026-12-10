@@ -544,7 +544,6 @@ def do_devcontainer_config(
         "  workspace:\n"
         "    volumes: !override\n"
         f'      - "{layout_root.as_posix()}:{mount.as_posix()}:cached"\n'
-        '      - "./.claude:/home/vscode/.claude:cached"\n'
         f'    working_dir: "{(mount / "finecode" / workspace / "source").as_posix()}"\n'
         "    environment:\n"
         f'      - "UV_CACHE_DIR={(mount / ".shared" / "uv-cache").as_posix()}"\n'
