@@ -175,6 +175,13 @@ async def _workspace_root_hosting(
     return workspace_root
 
 
+def _paced_for_run(run_id: str | None, ws_context) -> bool:
+    try:
+        return bool(ws_context.runner_residency.run_is_paced(run_id))
+    except Exception:
+        return False
+
+
 def _origin_of_calling_run(
     run_id: str | None,
 ) -> elicitation_bridge.RunDispatchOrigin:
@@ -297,6 +304,7 @@ class _BridgeHandlers:
             caller_kwargs=params.caller_kwargs,
             origin=origin,
             partial_type_check=params.partial_type_check,
+            paced=_paced_for_run(params.run_id, executor.ws_context),
         )
         final_json = result.result_by_format.get("json", {})
         return _internal_client_types.RunActionInProjectResult(
@@ -353,6 +361,7 @@ class _BridgeHandlers:
                 if params.progress_token is not None
                 else None
             ),
+            paced=_paced_for_run(params.run_id, executor.ws_context),
         ) as ctx:
             if (
                 params.progress_token is not None
@@ -620,6 +629,7 @@ class _BridgeHandlers:
             concurrently=params.concurrently,
             payload_overrides_by_project=payload_overrides_by_project,
             origin=origin,
+            paced=_paced_for_run(params.run_id, ws_context),
         )
         return _internal_client_types.RunActionInWorkspaceResult(
             results_by_project={

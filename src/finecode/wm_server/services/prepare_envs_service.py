@@ -818,7 +818,7 @@ async def _prepare_envs_impl(
         raise PrepareEnvsFailed("'install_envs' failed:\n" + "\n".join(install_errors))
 
 
-async def install_env_for_project(
+async def _install_env_for_project_inner(
     project: domain.Project,
     env_name: str,
     ws_context: context.WorkspaceContext,
@@ -993,3 +993,19 @@ __all__ = [
     "install_env_for_project",
     "prepare_envs",
 ]
+
+
+async def install_env_for_project(
+    project: domain.Project,
+    env_name: str,
+    ws_context: context.WorkspaceContext,
+    *,
+    batch=None,
+):
+    """Windowed-hold wrapper: repair never waits for a slot or place."""
+    async with ws_context.runner_residency.hold(
+        ws_context, (project.dir_path, "dev_workspace"), windowed=False
+    ):
+        return await _install_env_for_project_inner(
+            project, env_name, ws_context, batch=batch
+        )

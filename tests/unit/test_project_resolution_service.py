@@ -18,6 +18,7 @@ import pytest
 from resolution_fake import SwappingResolver, make_preset_action
 
 from finecode.wm_server import context, domain
+from finecode.wm_server.runner import residency
 from finecode.wm_server.services import project_resolution_service as prs
 
 
@@ -284,3 +285,62 @@ def test_projects_failed_message_is_str() -> None:
     exc = prs.ProjectResolutionFailed(msg)
     assert str(exc) == msg
     assert exc.message == msg
+
+
+def _enable_residency(ws_context: context.WorkspaceContext) -> None:
+    """Make the context behave as in a one-command WM, which resolves each
+    project of a batch separately."""
+    ws_context.runner_residency = residency.RunnerResidency(
+        residency.ResidencyLimits(in_flight_limit=3, resolution_limit=3)
+    )
+
+
+async def test_one_command_single_failure_is_attributed_to_its_project(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resolving projects separately keeps the attribution of a joint batch."""
+    a, x = tmp_path / "a", tmp_path / "x"
+    ws_context = _make_context([_make_collected(a), _make_collected(x)])
+    _enable_residency(ws_context)
+    _ = SwappingResolver(
+        ws_context, monkeypatch, fail_paths={x}, fail_message="venv missing"
+    )
+
+    outcome = await prs.ensure_projects_resolved([a, x], ws_context)
+
+    assert outcome.failed == {x: "venv missing"}
+    assert ws_context.project_resolution_failures[x].endswith(prs._RETRY_HINT)
+
+
+@pytest.mark.parametrize("with_failing_sibling", [False, True])
+async def test_one_command_cancellation_is_not_a_project_failure(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_failing_sibling: bool,
+) -> None:
+    """A cancelled resolution propagates once its siblings have finished, and
+    nothing is recorded."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    ws_context = _make_context([_make_collected(a), _make_collected(b)])
+    _enable_residency(ws_context)
+    finished: list[pathlib.Path] = []
+
+    async def _fake_start(*, projects: list[domain.Project], **kwargs: object) -> None:
+        path = projects[0].dir_path
+        if path == a:
+            raise asyncio.CancelledError
+        for _ in range(5):
+            await asyncio.sleep(0)
+        finished.append(path)
+        if with_failing_sibling:
+            raise RuntimeError("venv missing")
+
+    monkeypatch.setattr(
+        prs.runner_start_service, "start_runners_with_auto_prepare", _fake_start
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        _ = await prs.ensure_projects_resolved([a, b], ws_context)
+
+    assert finished == [b]
+    assert ws_context.project_resolution_failures == {}

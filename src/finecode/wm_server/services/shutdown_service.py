@@ -9,6 +9,7 @@ from finecode.wm_server.services import action_meta_cache, knowledge_service
 
 async def on_shutdown(ws_context: context.WorkspaceContext) -> None:
     ws_context.shutting_down = True
+    await ws_context.runner_residency.close(ws_context)
     await asyncio.gather(
         *action_meta_cache.cancel_dumps(ws_context), return_exceptions=True
     )

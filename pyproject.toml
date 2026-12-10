@@ -154,6 +154,7 @@ ignore_imports = [
   # it is a live infrastructure handle the WM's shared mutable state holds by
   # design; context.py is not pure (see the matching wm-domain-purity note).
   "finecode.wm_server.context -> finecode.wm_server.services.process_budget",
+  "finecode.wm_server.context -> finecode.wm_server.runner.residency",
 ]
 
 # Client subsystems sit above the WM server core; clients import the core, never the

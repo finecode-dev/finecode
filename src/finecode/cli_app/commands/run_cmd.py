@@ -141,6 +141,7 @@ async def run_actions(
                 workdir_path,
                 log_level=log_level,
                 wal_enabled=wal_enabled,
+                one_command_run=True,
             )
             try:
                 port = await wm_lifecycle.wait_until_ready_from_file(port_file)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pathlib
 
 from finecode.wm_server import context, domain
-from finecode.wm_server.runner import _internal_client_types, runner_client
+from finecode.wm_server.runner import _internal_client_types, residency, runner_client
 
 from .exceptions import ActionRunFailed
 
@@ -18,6 +18,7 @@ async def merge_slot_results(
     entries: list[_internal_client_types.ResultByFormat],
     requested_formats: list[runner_client.RunResultFormat],
     ws_context: context.WorkspaceContext,
+    unit: residency.Unit = residency.NO_UNIT,
 ) -> _internal_client_types.ResultByFormat | None:
     """Merge one slot's partial results and return the requested formats."""
     counted_entries = [
@@ -54,15 +55,32 @@ async def merge_slot_results(
         )
 
     runners_by_env = ws_context.ws_projects_extension_runners.get(project_path, {})
-    merge_runner: runner_client.ExtensionRunnerInfo | None = None
-    for handler in action_def.handlers:
-        candidate = runners_by_env.get(handler.env)
-        if (
-            candidate is not None
-            and candidate.status == runner_client.RunnerStatus.RUNNING
-        ):
-            merge_runner = candidate
-            break
+    merge_runner = await unit.pick_running_runner(
+        project_path, [h.env for h in action_def.handlers], runners_by_env
+    )
+    if merge_runner is None and action_def.handlers:
+        first_env = action_def.handlers[0].env
+
+        async def start() -> runner_client.ExtensionRunnerInfo:
+            from finecode.wm_server.errors import RunnerStartFailed
+            from finecode.wm_server.services import runner_start_service
+
+            try:
+                return await runner_start_service.get_runner_for_unit(
+                    unit,
+                    project_def,
+                    first_env,
+                    ws_context,
+                )
+            except Exception as exc:
+                message = getattr(exc, "message", str(exc))
+                raise RunnerStartFailed(
+                    f"Runner {first_env} in project {project_path} failed: {message}",
+                    project_path=project_path,
+                    env_name=first_env,
+                ) from exc
+
+        merge_runner = await unit.start_missing_runner(start)
 
     if merge_runner is None:
         raise ActionRunFailed(

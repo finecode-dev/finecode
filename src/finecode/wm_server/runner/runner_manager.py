@@ -1264,6 +1264,7 @@ def _refuse_if_over_budget(
 async def stop_extension_runner(
     runner: runner_client.ExtensionRunnerInfo,
     ws_context: context.WorkspaceContext,
+    force_kill_after_timeout: bool = False,
 ) -> None:
     logger.trace(f"Trying to stop extension runner {runner.readable_id}")
     if runner.status in (
@@ -1317,10 +1318,25 @@ async def stop_extension_runner(
                 runner.client.server_process_stopped.wait, _STOP_TIMEOUT_SEC
             )
             if not stopped:
-                logger.warning(
-                    f"Extension runner {runner.readable_id} did not stop within"
-                    f" {_STOP_TIMEOUT_SEC}s of exit"
-                )
+                if force_kill_after_timeout:
+                    logger.warning(
+                        f"Extension runner {runner.readable_id} did not stop within"
+                        f" {_STOP_TIMEOUT_SEC}s of exit; force-killing it"
+                    )
+                    runner.client.force_kill()
+                    stopped = await asyncio.to_thread(
+                        runner.client.server_process_stopped.wait, _STOP_TIMEOUT_SEC
+                    )
+                    if not stopped:
+                        logger.error(
+                            f"Extension runner {runner.readable_id} did not stop"
+                            " even after force-kill"
+                        )
+                else:
+                    logger.warning(
+                        f"Extension runner {runner.readable_id} did not stop within"
+                        f" {_STOP_TIMEOUT_SEC}s of exit"
+                    )
 
         logger.trace(f"Stopped extension runner {runner.readable_id}")
     else:

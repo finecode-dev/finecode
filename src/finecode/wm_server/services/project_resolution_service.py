@@ -248,10 +248,16 @@ async def ensure_projects_resolved(
             logger.debug(
                 f"On-demand project resolution batch: {len(batch_paths)} project(s)"
             )
-            await runner_start_service.start_runners_with_auto_prepare(
-                projects=projects,
-                ws_context=ws_context,
-                initialize_all_handlers=False,
+
+            async def start(batch: list[domain.Project]) -> None:
+                await runner_start_service.start_runners_with_auto_prepare(
+                    projects=batch,
+                    ws_context=ws_context,
+                    initialize_all_handlers=False,
+                )
+
+            await ws_context.runner_residency.resolve_projects(
+                ws_context, projects, start
             )
         except (
             Exception

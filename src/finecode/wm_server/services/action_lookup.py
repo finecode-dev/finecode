@@ -56,7 +56,14 @@ async def find_action_by_source(
         return action
 
     # Step 2: ask an ER to resolve the alias.
-    from finecode.wm_server.runner import runner_client as rc
+    from finecode.wm_server.runner import runner_client
+
+    residency = ws_context.runner_residency
+    known = residency.known_canonical(source)
+    if known is not None:
+        hit = next((a for a in actions if a.canonical_source == known), None)
+        if hit is not None:
+            return hit
 
     runners_by_env = ws_context.ws_projects_extension_runners.get(project.dir_path, {})
 
@@ -80,10 +87,10 @@ async def find_action_by_source(
     ]
     for env_name in env_order:
         runner = runners_by_env.get(env_name)
-        if runner is None or runner.status != rc.RunnerStatus.RUNNING:
+        if runner is None or runner.status != runner_client.RunnerStatus.RUNNING:
             continue
         try:
-            canonical = await rc.resolve_source(runner, source)
+            canonical = await runner_client.resolve_source(runner, source)
         except Exception as exc:
             logger.debug(
                 f"find_action_by_source: ER '{env_name}' failed for '{source}': {exc}"
@@ -96,6 +103,19 @@ async def find_action_by_source(
             None,
         )
         if action is not None:
+            residency.remember_canonical(source, canonical)
             return action
 
+    async def start() -> runner_client.ExtensionRunnerInfo:
+        from finecode.wm_server.services import runner_start_service
+
+        return await runner_start_service.get_or_start_runner_with_auto_prepare(
+            project, "dev_workspace", ws_context
+        )
+
+    canonical = await residency.resolve_source_in_temporary_runner(
+        ws_context, project.dir_path, source, start
+    )
+    if canonical is not None:
+        return next((a for a in actions if a.canonical_source == canonical), None)
     return None

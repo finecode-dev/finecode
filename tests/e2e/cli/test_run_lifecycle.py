@@ -61,6 +61,9 @@ def test_wm_exits_after_cli_run_completes(workspace_dir_with_er):
             "WM server process was not found as a child of `finecode run` within 30 s — "
             "start_own_server() may not be spawning the server as expected"
         )
+        assert "--one-command-run" in " ".join(psutil.Process(wm_pid).cmdline()), (
+            "one-command WM child cmdline lacks --one-command-run"
+        )
 
         try:
             proc.wait(timeout=60)

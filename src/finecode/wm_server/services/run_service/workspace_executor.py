@@ -45,6 +45,7 @@ class WorkspaceExecutor:
         cancellable: bool = False,
         *,
         origin: elicitation_bridge.RunDispatchOrigin | None,
+        paced: bool = False,
     ) -> dict[pathlib.Path, dict[str, RunActionResponse]]:
         # Recursion is bounded by height, not width. A nested fan-out's width can
         # never exceed the workspace's project count (er_dispatch validates every
@@ -78,4 +79,5 @@ class WorkspaceExecutor:
             orchestration_depth=orchestration_depth,
             cancellable=cancellable,
             origin=origin,
+            paced=paced,
         )

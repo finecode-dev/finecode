@@ -378,6 +378,17 @@ async def _handle_get_payload_schemas(
     # above does not reach inside ``_probe_handler_envs``.
     collected_project: domain.CollectedProject = project
 
+    async def start_dev_workspace() -> runner_client.ExtensionRunnerInfo:
+        from finecode.wm_server.services import runner_start_service
+
+        return await runner_start_service.get_or_start_runner_with_auto_prepare(
+            collected_project, "dev_workspace", ws_context
+        )
+
+    await ws_context.runner_residency.keep_started(
+        ws_context, (project.dir_path, "dev_workspace"), start_dev_workspace
+    )
+
     # Resolve each requested source to an action and its name (for schema cache lookup).
     source_to_name: dict[str, str] = {}
     action_names: list[str] = []
@@ -477,6 +488,14 @@ async def _handle_get_payload_schemas(
                     {project.dir_path: still_missing},
                     ws_context,
                     selected_envs_by_project=selection,
+                )
+                started = run_service.collect_required_envs(
+                    {project.dir_path: still_missing},
+                    ws_context,
+                    selected_envs_by_project=selection,
+                )
+                ws_context.runner_residency.pin_envs(
+                    project.dir_path, started.get(project.dir_path, set())
                 )
                 await _probe_handler_envs(still_missing)
 

@@ -19,7 +19,12 @@ from finecode.wm_server import (
     wal,
 )
 from finecode.wm_server.config import interpreter_matrix
-from finecode.wm_server.runner import elicitation_bridge, runner_client, runner_manager
+from finecode.wm_server.runner import (
+    elicitation_bridge,
+    residency,
+    runner_client,
+    runner_manager,
+)
 from finecode.wm_server.runner import stream_completion as runner_streams
 from finecode.wm_server.runner.delegated_child_stops import DelegatedChildStops
 from finecode.wm_server.runner.runner_client import RunResultFormat  # reexport
@@ -36,6 +41,7 @@ from .delegated_progress import is_owed_progress_value
 from .exceptions import (
     ActionCancelledError,
     ActionRunFailed,
+    RunnerStartFailed,
     StartingEnvironmentsFailed,
 )
 
@@ -428,9 +434,11 @@ async def run_with_partial_results(
     origin: elicitation_bridge.RunDispatchOrigin | None,
     delegated_progress_limit: int | None = None,
     partial_type_check: dict[str, typing.Any] | None = None,
+    unit: residency.Unit = residency.NO_UNIT,
 ) -> collections.abc.AsyncIterator[RunWithPartialResultsContext]:
     logger.trace(f"Run {action_name} in project {project_dir_path}")
     wal_run_id = wal.new_wal_run_id()
+    unit.bind_run(wal_run_id)
 
     async with contextlib.AsyncExitStack() as stack:
         stack.enter_context(
@@ -673,7 +681,8 @@ async def run_with_partial_results(
                             payload=wal.RunnerSelectedPayload(env_name=env_name),
                         )
                         try:
-                            runner = await runner_start_service.get_or_start_runner_with_auto_prepare(
+                            runner = await runner_start_service.get_runner_for_unit(
+                                unit,
                                 project_def=project,
                                 env_name=env_name,
                                 ws_context=ws_context,
@@ -681,8 +690,10 @@ async def run_with_partial_results(
                                 action_names_to_initialize=[action_name],
                             )
                         except runner_manager.RunnerFailedToStart as exception:
-                            raise ActionRunFailed(
-                                f"Runner {env_name} in project {project.dir_path} failed: {exception.message}"
+                            raise RunnerStartFailed(
+                                f"Runner {env_name} in project {project.dir_path} failed: {exception.message}",
+                                project_path=project.dir_path,
+                                env_name=env_name,
                             ) from exception
                         if discovery_halted.is_set():
                             break
@@ -766,7 +777,8 @@ async def run_with_partial_results(
                                 payload=wal.RunnerSelectedPayload(env_name=env_name),
                             )
                             try:
-                                runner = await runner_start_service.get_or_start_runner_with_auto_prepare(
+                                runner = await runner_start_service.get_runner_for_unit(
+                                    unit,
                                     project_def=project,
                                     env_name=env_name,
                                     ws_context=ws_context,
@@ -774,8 +786,10 @@ async def run_with_partial_results(
                                     action_names_to_initialize=[action_name],
                                 )
                             except runner_manager.RunnerFailedToStart as exception:
-                                raise ActionRunFailed(
-                                    f"Runner {env_name} in project {project.dir_path} failed: {exception.message}"
+                                raise RunnerStartFailed(
+                                    f"Runner {env_name} in project {project.dir_path} failed: {exception.message}",
+                                    project_path=project.dir_path,
+                                    env_name=env_name,
                                 ) from exception
                             if discovery_halted.is_set():
                                 break
@@ -938,7 +952,7 @@ async def find_all_projects_with_action(
     ]
 
 
-async def ensure_action_metadata(
+async def _ensure_action_metadata_inner(
     action: domain.Action,
     project: domain.CollectedProject,
     ws_context: context.WorkspaceContext,
@@ -1158,29 +1172,13 @@ async def find_subactions_for_parent(
     return result
 
 
-async def start_required_environments(
+def collect_required_envs(
     actions_by_projects: dict[pathlib.Path, list[str]],
     ws_context: context.WorkspaceContext,
-    initialize_handlers: bool = True,
-    initialize_all_handlers: bool = False,
     *,
     selected_envs_by_project: dict[pathlib.Path, set[str] | None] | None = None,
-) -> None:
-    """Collect all required envs from actions that will be run and start them.
-
-    Args:
-        initialize_handlers: Initialize handlers for the specified actions.
-        initialize_all_handlers: Initialize all handlers in the environment,
-            not just those for the specified actions. Takes precedence over
-            initialize_handlers.
-        selected_envs_by_project: per-project selection of concrete env names
-            (as computed by the dispatch). A matrixed action contributes the
-            handler envs of its selected variants; every handler env of a
-            selected variant is started, matching what the fan-out then runs.
-            Every non-matrix handler env is still started. A project
-            absent from the dict, mapped to ``None``, or a ``None`` dict
-            means no narrowing.
-    """
+) -> dict[pathlib.Path, set[str]]:
+    """The envs ``start_required_environments`` starts for these arguments."""
     required_envs_by_project: dict[pathlib.Path, set[str]] = {}
     for project_dir_path, action_names in actions_by_projects.items():
         project = ws_context.ws_projects[project_dir_path]
@@ -1215,6 +1213,38 @@ async def start_required_environments(
                             continue
                         project_required_envs.add(handler.env)
             required_envs_by_project[project_dir_path] = project_required_envs
+
+    return required_envs_by_project
+
+
+async def start_required_environments(
+    actions_by_projects: dict[pathlib.Path, list[str]],
+    ws_context: context.WorkspaceContext,
+    initialize_handlers: bool = True,
+    initialize_all_handlers: bool = False,
+    *,
+    selected_envs_by_project: dict[pathlib.Path, set[str] | None] | None = None,
+) -> None:
+    """Collect all required envs from actions that will be run and start them.
+
+    Args:
+        initialize_handlers: Initialize handlers for the specified actions.
+        initialize_all_handlers: Initialize all handlers in the environment,
+            not just those for the specified actions. Takes precedence over
+            initialize_handlers.
+        selected_envs_by_project: per-project selection of concrete env names
+            (as computed by the dispatch). A matrixed action contributes the
+            handler envs of its selected variants; every handler env of a
+            selected variant is started, matching what the fan-out then runs.
+            Every non-matrix handler env is still started. A project
+            absent from the dict, mapped to ``None``, or a ``None`` dict
+            means no narrowing.
+    """
+    required_envs_by_project = collect_required_envs(
+        actions_by_projects,
+        ws_context,
+        selected_envs_by_project=selected_envs_by_project,
+    )
 
     starts: list[
         tuple[
@@ -1364,6 +1394,7 @@ async def run_actions_in_running_project(
     cancellable: bool = False,
     *,
     origin: elicitation_bridge.RunDispatchOrigin | None,
+    paced: bool = False,
 ) -> dict[str, RunActionResponse]:
     """Run one or more actions in a single already-running project.
 
@@ -1403,6 +1434,7 @@ async def run_actions_in_running_project(
                             orchestration_depth=orchestration_depth + 1,
                             cancellable=cancellable,
                             origin=origin,
+                            paced=paced,
                         )
                     )
                     run_tasks.append(run_task)
@@ -1472,6 +1504,7 @@ async def run_actions_in_projects(
     cancellable: bool = False,
     *,
     origin: elicitation_bridge.RunDispatchOrigin | None,
+    paced: bool = False,
 ) -> dict[pathlib.Path, dict[str, RunActionResponse]]:
     _payload_overrides_by_project = payload_overrides_by_project or {}
 
@@ -1519,6 +1552,7 @@ async def run_actions_in_projects(
                         orchestration_depth=orchestration_depth,
                         cancellable=cancellable,
                         origin=origin,
+                        paced=paced,
                     )
                 )
                 project_handler_tasks.append(project_task)
@@ -1568,7 +1602,28 @@ RunActionTrigger: typing.TypeAlias = runner_client.RunActionTrigger
 DevEnv: typing.TypeAlias = runner_client.DevEnv
 
 
-async def run_action(
+def _paced_matrix_variant(
+    ws_context: context.WorkspaceContext,
+    orchestration_depth: int,
+    paced: bool,
+    outer_unit: residency.Unit,
+    wal_run_id: str,
+) -> typing.Callable[..., typing.Awaitable[RunActionResponse]]:
+    """Return a run_variant that gives each variant the unit it needs."""
+
+    async def _variant(**kwargs: typing.Any) -> RunActionResponse:
+        async with ws_context.runner_residency.paced_unit(
+            ws_context, depth=orchestration_depth, paced=paced, outer=outer_unit
+        ) as unit:
+            if unit is not outer_unit:
+                unit.bind_run(kwargs.get("wal_run_id", wal_run_id))
+            kwargs["unit"] = unit
+            return await _execute_action(**kwargs)
+
+    return _variant
+
+
+async def _run_action_impl(
     action_name: str,
     params: dict[str, typing.Any],
     project_def: domain.Project,
@@ -1586,6 +1641,8 @@ async def run_action(
     *,
     origin: elicitation_bridge.RunDispatchOrigin | None,
     partial_type_check: dict[str, typing.Any] | None = None,
+    paced: bool = False,
+    unit: residency.Unit = residency.NO_UNIT,
 ) -> RunActionResponse:
     """Run a single action in the project's extension runner(s).
 
@@ -1611,6 +1668,7 @@ async def run_action(
     with no identifiable client.
     """
     wal_run_id = wal.new_wal_run_id()
+    unit.bind_run(wal_run_id)
     formatted_params = str(params)
     if len(formatted_params) > 100:
         formatted_params = f"{formatted_params[:100]}..."
@@ -1731,31 +1789,83 @@ async def run_action(
                     traceparent=traceparent,
                     orchestration_depth=orchestration_depth,
                     caller_kwargs=caller_kwargs,
-                    run_variant=_execute_action,
+                    run_variant=_paced_matrix_variant(
+                        ws_context, orchestration_depth, paced, unit, wal_run_id
+                    ),
                     selected_envs=selected_envs,
                     child_stops=origin.delegated_call if origin is not None else None,
                 )
             else:
-                response = await _execute_action(
-                    action=action,
-                    action_name=action_name,
-                    payload=payload,
-                    project_def=project_def,
-                    ws_context=ws_context,
-                    run_trigger=run_trigger,
-                    dev_env=dev_env,
-                    result_formats=_result_formats,
-                    initialize_all_handlers=initialize_all_handlers,
-                    progress_token=progress_token,
-                    wal_run_id=wal_run_id,
-                    traceparent=traceparent,
-                    orchestration_depth=orchestration_depth,
-                    caller_kwargs=caller_kwargs,
-                    allow_no_handlers=allow_no_handlers,
-                    child_stops=origin.delegated_call if origin is not None else None,
-                )
+                async with ws_context.runner_residency.paced_unit(
+                    ws_context, depth=orchestration_depth, paced=paced, outer=unit
+                ) as own_unit:
+                    own_unit.bind_run(wal_run_id)
+                    response = await _execute_action(
+                        action=action,
+                        action_name=action_name,
+                        payload=payload,
+                        project_def=project_def,
+                        ws_context=ws_context,
+                        run_trigger=run_trigger,
+                        dev_env=dev_env,
+                        result_formats=_result_formats,
+                        initialize_all_handlers=initialize_all_handlers,
+                        progress_token=progress_token,
+                        wal_run_id=wal_run_id,
+                        traceparent=traceparent,
+                        orchestration_depth=orchestration_depth,
+                        caller_kwargs=caller_kwargs,
+                        allow_no_handlers=allow_no_handlers,
+                        child_stops=origin.delegated_call
+                        if origin is not None
+                        else None,
+                        unit=own_unit,
+                    )
 
             return response
+
+
+async def run_action(
+    action_name: str,
+    params: dict[str, typing.Any],
+    project_def: domain.Project,
+    ws_context: context.WorkspaceContext,
+    run_trigger: runner_client.RunActionTrigger,
+    dev_env: runner_client.DevEnv,
+    result_formats: list[runner_client.RunResultFormat] | None = None,
+    initialize_all_handlers: bool = False,
+    progress_token: int | str | None = None,
+    orchestration_depth: int = 0,
+    caller_kwargs: dict | None = None,
+    allow_no_handlers: bool = False,
+    selected_envs: set[str] | None = None,
+    cancellable: bool = False,
+    *,
+    origin: elicitation_bridge.RunDispatchOrigin | None,
+    partial_type_check: dict[str, typing.Any] | None = None,
+    paced: bool = False,
+) -> RunActionResponse:
+    """Paced entry point: paced runs hold a per-depth place."""
+    return await _run_action_impl(
+        action_name=action_name,
+        params=params,
+        project_def=project_def,
+        ws_context=ws_context,
+        run_trigger=run_trigger,
+        dev_env=dev_env,
+        result_formats=result_formats,
+        initialize_all_handlers=initialize_all_handlers,
+        progress_token=progress_token,
+        orchestration_depth=orchestration_depth,
+        caller_kwargs=caller_kwargs,
+        allow_no_handlers=allow_no_handlers,
+        selected_envs=selected_envs,
+        cancellable=cancellable,
+        origin=origin,
+        partial_type_check=partial_type_check,
+        paced=paced,
+        unit=residency.NO_UNIT,
+    )
 
 
 async def _execute_action(
@@ -1777,6 +1887,7 @@ async def _execute_action(
     allow_no_handlers: bool,
     child_stops: DelegatedChildStops | None,
     partial_type_check: dict[str, typing.Any] | None = None,
+    unit: residency.Unit = residency.NO_UNIT,
 ) -> RunActionResponse:
     """Run *action*'s handlers (all in one env, or fanned out across envs)."""
     all_handlers_envs = ordered_set.OrderedSet(
@@ -1817,6 +1928,7 @@ async def _execute_action(
             child_stops=child_stops,
             is_separate=separate_final.is_separate_action(action),
             partial_type_check=partial_type_check,
+            unit=unit,
         )
     else:
         run_concurrently = action.runs_concurrently
@@ -1839,6 +1951,7 @@ async def _execute_action(
                 caller_kwargs=caller_kwargs,
                 child_stops=child_stops,
                 partial_type_check=partial_type_check,
+                unit=unit,
             )
         else:
             response = await _run_multi_env_sequential(
@@ -1858,6 +1971,7 @@ async def _execute_action(
                 caller_kwargs=caller_kwargs,
                 child_stops=child_stops,
                 partial_type_check=partial_type_check,
+                unit=unit,
             )
 
     return response
@@ -1882,6 +1996,7 @@ async def _run_action_in_env_runner(
     child_stops: DelegatedChildStops | None,
     is_separate: bool = False,
     partial_type_check: dict[str, typing.Any] | None = None,
+    unit: residency.Unit = residency.NO_UNIT,
 ):
     wal.emit_run_event(
         ws_context.wal_writer,
@@ -1897,7 +2012,8 @@ async def _run_action_in_env_runner(
 
     try:
         with telemetry.runner_start_span(env_name):
-            runner = await runner_start_service.get_or_start_runner_with_auto_prepare(
+            runner = await runner_start_service.get_runner_for_unit(
+                unit,
                 project_def=project_def,
                 env_name=env_name,
                 ws_context=ws_context,
@@ -1905,8 +2021,10 @@ async def _run_action_in_env_runner(
                 action_names_to_initialize=[action_name],
             )
     except runner_manager.RunnerFailedToStart as exception:
-        raise ActionRunFailed(
-            f"Runner {env_name} in project {project_def.dir_path} failed: {exception.message}"
+        raise RunnerStartFailed(
+            f"Runner {env_name} in project {project_def.dir_path} failed: {exception.message}",
+            project_path=project_def.dir_path,
+            env_name=env_name,
         ) from exception
 
     try:
@@ -2082,6 +2200,7 @@ async def _run_handlers_in_env_runner(
     child_stops: DelegatedChildStops | None,
     partial_result_token: int | str | None = None,
     partial_type_check: dict[str, typing.Any] | None = None,
+    unit: residency.Unit = residency.NO_UNIT,
 ) -> runner_client.RunHandlersResponse:
     """Call actions/runHandlers on the ER for one segment of a multi-env run."""
     wal.emit_run_event(
@@ -2097,7 +2216,8 @@ async def _run_handlers_in_env_runner(
     telemetry.add_span_event("runner.selected", {"env_name": env_name})
 
     try:
-        runner = await runner_start_service.get_or_start_runner_with_auto_prepare(
+        runner = await runner_start_service.get_runner_for_unit(
+            unit,
             project_def=project_def,
             env_name=env_name,
             ws_context=ws_context,
@@ -2105,8 +2225,10 @@ async def _run_handlers_in_env_runner(
             action_names_to_initialize=[action_name],
         )
     except runner_manager.RunnerFailedToStart as exception:
-        raise ActionRunFailed(
-            f"Runner {env_name} in project {project_def.dir_path} failed: {exception.message}"
+        raise RunnerStartFailed(
+            f"Runner {env_name} in project {project_def.dir_path} failed: {exception.message}",
+            project_path=project_def.dir_path,
+            env_name=env_name,
         ) from exception
 
     options: dict[str, typing.Any] = {
@@ -2230,6 +2352,7 @@ async def _run_multi_env_sequential(
     *,
     child_stops: DelegatedChildStops | None,
     partial_type_check: dict[str, typing.Any] | None = None,
+    unit: residency.Unit = residency.NO_UNIT,
 ) -> runner_client.RunActionResponse:
     """Drive multi-env sequential execution segment-by-segment."""
     is_separate = separate_final.is_separate_action(action)
@@ -2263,6 +2386,7 @@ async def _run_multi_env_sequential(
             caller_kwargs=caller_kwargs,
             child_stops=child_stops,
             partial_type_check=partial_type_check,
+            unit=unit,
         )
 
         if is_separate:
@@ -2343,6 +2467,7 @@ async def _run_multi_env_concurrent(
     *,
     child_stops: DelegatedChildStops | None,
     partial_type_check: dict[str, typing.Any] | None = None,
+    unit: residency.Unit = residency.NO_UNIT,
 ) -> runner_client.RunActionResponse:
     """Drive multi-env concurrent execution: dispatch all env groups in parallel."""
     is_separate = separate_final.is_separate_action(action)
@@ -2377,6 +2502,7 @@ async def _run_multi_env_concurrent(
                         caller_kwargs=caller_kwargs,
                         child_stops=child_stops,
                         partial_type_check=partial_type_check,
+                        unit=unit,
                     )
                 )
                 group_tasks.append(task)
@@ -2514,6 +2640,7 @@ async def _run_multi_env_concurrent(
         orchestration_depth=orchestration_depth,
         caller_kwargs=caller_kwargs,
         child_stops=child_stops,
+        unit=unit,
     )
 
     return runner_client.RunActionResponse(
@@ -2528,5 +2655,38 @@ __all__ = [
     "find_all_projects_with_action",
     "find_projects_with_actions",
     "run_with_partial_results",
+    "collect_required_envs",
     "start_required_environments",
 ]
+
+
+async def ensure_action_metadata(
+    action,
+    project,
+    ws_context,
+    *,
+    selected_envs=None,
+    run_options=None,
+):
+    """Windowed-hold wrapper."""
+    hold: contextlib.AbstractAsyncContextManager[None] = contextlib.nullcontext()
+    if action.canonical_source is None:
+        env_name = next(
+            (
+                h.env
+                for h in action.handlers
+                if selected_envs is None or h.env in selected_envs
+            ),
+            "dev_workspace",
+        )
+        hold = ws_context.runner_residency.hold(
+            ws_context, (project.dir_path, env_name), windowed=True
+        )
+    async with hold:
+        return await _ensure_action_metadata_inner(
+            action,
+            project,
+            ws_context,
+            selected_envs=selected_envs,
+            run_options=run_options,
+        )

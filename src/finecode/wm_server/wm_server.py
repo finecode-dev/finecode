@@ -1556,6 +1556,7 @@ async def start_standalone(
     wal_config: wal.WalConfig | None = None,
     otlp_endpoint: str | None = None,
     keep_alive: bool = False,
+    one_command_run: bool = False,
 ) -> None:
     """Start the WM server as a standalone process with its own WorkspaceContext.
 
@@ -1570,6 +1571,12 @@ async def start_standalone(
     """
     ws_context = context.WorkspaceContext([])
     ws_context.otlp_endpoint = otlp_endpoint
+    if one_command_run:
+        from finecode.wm_server.runner import residency
+
+        ws_context.runner_residency = residency.RunnerResidency(
+            residency.limits_for(work_cap=ws_context.subprocess_budgets.work_cap)
+        )
     if wal_config is not None and wal_config.enabled:
         ws_context.wal_writer = wal.WalWriter(wal_config)
     _register_callbacks()

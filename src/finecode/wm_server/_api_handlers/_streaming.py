@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import pathlib
 import typing
 import uuid
@@ -408,10 +409,13 @@ async def _handle_run_batch_with_partial_results(
             ws_context,
         )
 
-        await run_service.start_required_environments(
-            actions_by_project,
-            ws_context,
-            selected_envs_by_project=selection_by_project,
+        await ws_context.runner_residency.start_environments_up_front(
+            functools.partial(
+                run_service.start_required_environments,
+                actions_by_project,
+                ws_context,
+                selected_envs_by_project=selection_by_project,
+            )
         )
 
         payload_overrides = parsed.params_by_project or {}
@@ -556,6 +560,7 @@ async def _handle_run_batch_with_partial_results(
                     on_prefix=_on_prefix,
                     selected_envs=selected_envs,
                     origin=origin,
+                    paced=True,
                 )
                 if parsed.merge_results or separate_action:
                     merged_results.setdefault(str(project_path), {})[action_source] = {
@@ -568,206 +573,243 @@ async def _handle_run_batch_with_partial_results(
                         separate_written = True
                 return matrix_return_code
 
-            action_return_code = 0
-            partial_count = 0
-            entries: list[_internal_client_types.ResultByFormat] = []
-            result_formats_for_run = list(parsed.result_formats)
-            if (
-                parsed.merge_results
-                and runner_client.RunResultFormat.STRING in result_formats_for_run
-                and runner_client.RunResultFormat.JSON not in result_formats_for_run
-            ):
-                result_formats_for_run.append(runner_client.RunResultFormat.JSON)
-            child_progress_token = batch_progress_tokens.get(
-                (project_path, action_name)
-            )
-            project_def_for_slot = ws_context.ws_projects.get(project_path)
-            slot_name = (
-                project_def_for_slot.name
-                if isinstance(project_def_for_slot, domain.CollectedProject)
-                else str(project_path)
-            )
-            slot_key = f"{slot_name}/{action_name}"
-            slot_stream = batch_slot_streams.get(slot_key)
-            async with proxy_utils.run_with_partial_results(
-                action_name=action_name,
-                params=project_payload,
-                partial_result_token=er_token,
-                project_dir_path=project_path,
-                run_trigger=parsed.trigger,
-                dev_env=parsed.dev_env,
-                ws_context=ws_context,
-                initialize_all_handlers=True,
-                result_formats=result_formats_for_run,
-                progress_token=child_progress_token,
-                origin=origin,
-            ) as ctx:
+            async with ws_context.runner_residency.paced_unit(
+                ws_context, depth=orchestration_depth, paced=True
+            ) as unit:
+                try:
+                    action_return_code = 0
+                    partial_count = 0
+                    entries: list[_internal_client_types.ResultByFormat] = []
+                    result_formats_for_run = list(parsed.result_formats)
+                    if (
+                        parsed.merge_results
+                        and runner_client.RunResultFormat.STRING
+                        in result_formats_for_run
+                        and runner_client.RunResultFormat.JSON
+                        not in result_formats_for_run
+                    ):
+                        result_formats_for_run.append(
+                            runner_client.RunResultFormat.JSON
+                        )
+                    child_progress_token = batch_progress_tokens.get(
+                        (project_path, action_name)
+                    )
+                    project_def_for_slot = ws_context.ws_projects.get(project_path)
+                    slot_name = (
+                        project_def_for_slot.name
+                        if isinstance(project_def_for_slot, domain.CollectedProject)
+                        else str(project_path)
+                    )
+                    slot_key = f"{slot_name}/{action_name}"
+                    slot_stream = batch_slot_streams.get(slot_key)
+                    async with proxy_utils.run_with_partial_results(
+                        action_name=action_name,
+                        params=project_payload,
+                        partial_result_token=er_token,
+                        project_dir_path=project_path,
+                        run_trigger=parsed.trigger,
+                        dev_env=parsed.dev_env,
+                        ws_context=ws_context,
+                        initialize_all_handlers=True,
+                        result_formats=result_formats_for_run,
+                        progress_token=child_progress_token,
+                        origin=origin,
+                    ) as ctx:
 
-                async def _forward_mixed_partials() -> None:
-                    nonlocal partial_count
-                    async for value in ctx:
-                        partial_count += 1
-                        if (
-                            parsed.merge_results
-                            and not separate_action
-                            and isinstance(value, dict)
-                        ):
-                            entries.append(
-                                typing.cast(
-                                    _internal_client_types.ResultByFormat, value
+                        async def _forward_mixed_partials() -> None:
+                            nonlocal partial_count
+                            async for value in ctx:
+                                partial_count += 1
+                                if (
+                                    parsed.merge_results
+                                    and not separate_action
+                                    and isinstance(value, dict)
+                                ):
+                                    entries.append(
+                                        typing.cast(
+                                            _internal_client_types.ResultByFormat, value
+                                        )
+                                    )
+                                action_entry: dict[str, typing.Any] = {
+                                    "resultByFormat": strip_unrequested_formats(
+                                        typing.cast(
+                                            _internal_client_types.ResultByFormat,
+                                            value,
+                                        ),
+                                        parsed.result_formats,
+                                    ),
+                                    "returnCode": 0,
+                                }
+                                if separate_action:
+                                    action_entry["separatePartialType"] = True
+                                async with writer_lock:
+                                    _notify_client(
+                                        writer,
+                                        "actions/partialResult",
+                                        {
+                                            "token": token,
+                                            "value": {
+                                                "project": str(project_path),
+                                                "results": {
+                                                    action_source: action_entry
+                                                },
+                                                "returnCode": 0,
+                                            },
+                                        },
+                                    )
+                                    await writer.drain()
+
+                        async def _forward_mixed_progress() -> None:
+                            if (
+                                child_progress_token is None
+                                or ctx.progress is None
+                                or slot_stream is None
+                            ):
+                                return
+                            try:
+                                async for event in ctx.progress.events():
+                                    if isinstance(event, stream_completion.PrefixFence):
+                                        slot_stream.forward(event)
+                                    else:
+                                        slot_stream.append(event.value)
+                            except BaseException as exc:
+                                fault = (
+                                    exc
+                                    if isinstance(exc, Exception)
+                                    else stream_completion.PipelineFailure(exc)
                                 )
+                                slot_stream.abort(fault)
+                                raise
+
+                        if slot_stream is not None and ctx.progress is not None:
+                            async with asyncio.TaskGroup() as mixed_group:
+                                _ = mixed_group.create_task(_forward_mixed_partials())
+                                _ = mixed_group.create_task(_forward_mixed_progress())
+                        else:
+                            await _forward_mixed_partials()
+                    if separate_action:
+                        slot = ctx.slot_final
+                        if slot is None:
+                            raise ActionRunFailed(
+                                f"Run of {action_name} in {project_path} produced no "
+                                "separate-partial-type final result"
                             )
-                        action_entry: dict[str, typing.Any] = {
-                            "resultByFormat": strip_unrequested_formats(
+                        merged_results.setdefault(str(project_path), {})[
+                            action_source
+                        ] = {
+                            "resultByFormat": typing.cast(
+                                _internal_client_types.ResultByFormat,
+                                dict(slot.result_by_format),
+                            ),
+                            "returnCode": slot.return_code,
+                        }
+                        separate_written = True
+                        return slot.return_code
+                    for resp in ctx.responses:
+                        action_return_code |= resp.return_code
+                    # Direct result mode: no $/progress notifications were sent, so the complete
+                    # result sits in ctx.responses. Forward it as a single partialResult notification.
+                    if partial_count == 0 and ctx.responses:
+                        final_result_by_format: _internal_client_types.ResultByFormat = {}
+                        for resp in ctx.responses:
+                            if resp.status != "streamed" and not resp.result_by_format:
+                                raise ActionRunFailed(
+                                    f"ER returned empty result with status '{resp.status}'"
+                                    f" for action={action_name} project={project_path};"
+                                    " expected 'streamed' status when result_by_format is empty"
+                                )
+                            final_result_by_format.update(
                                 typing.cast(
                                     _internal_client_types.ResultByFormat,
-                                    value,
-                                ),
-                                parsed.result_formats,
-                            ),
-                            "returnCode": 0,
-                        }
-                        if separate_action:
-                            action_entry["separatePartialType"] = True
-                        async with writer_lock:
-                            _notify_client(
-                                writer,
-                                "actions/partialResult",
-                                {
-                                    "token": token,
-                                    "value": {
-                                        "project": str(project_path),
-                                        "results": {action_source: action_entry},
-                                        "returnCode": 0,
-                                    },
-                                },
+                                    resp.result_by_format,
+                                )
                             )
-                            await writer.drain()
-
-                async def _forward_mixed_progress() -> None:
-                    if (
-                        child_progress_token is None
-                        or ctx.progress is None
-                        or slot_stream is None
-                    ):
-                        return
-                    try:
-                        async for event in ctx.progress.events():
-                            if isinstance(event, stream_completion.PrefixFence):
-                                slot_stream.forward(event)
-                            else:
-                                slot_stream.append(event.value)
-                    except BaseException as exc:
-                        fault = (
-                            exc
-                            if isinstance(exc, Exception)
-                            else stream_completion.PipelineFailure(exc)
-                        )
-                        slot_stream.abort(fault)
-                        raise
-
-                if slot_stream is not None and ctx.progress is not None:
-                    async with asyncio.TaskGroup() as mixed_group:
-                        _ = mixed_group.create_task(_forward_mixed_partials())
-                        _ = mixed_group.create_task(_forward_mixed_progress())
-                else:
-                    await _forward_mixed_partials()
-            if separate_action:
-                slot = ctx.slot_final
-                if slot is None:
-                    raise ActionRunFailed(
-                        f"Run of {action_name} in {project_path} produced no "
-                        "separate-partial-type final result"
-                    )
-                merged_results.setdefault(str(project_path), {})[action_source] = {
-                    "resultByFormat": typing.cast(
-                        _internal_client_types.ResultByFormat,
-                        dict(slot.result_by_format),
-                    ),
-                    "returnCode": slot.return_code,
-                }
-                separate_written = True
-                return slot.return_code
-            for resp in ctx.responses:
-                action_return_code |= resp.return_code
-            # Direct result mode: no $/progress notifications were sent, so the complete
-            # result sits in ctx.responses. Forward it as a single partialResult notification.
-            if partial_count == 0 and ctx.responses:
-                final_result_by_format: _internal_client_types.ResultByFormat = {}
-                for resp in ctx.responses:
-                    if resp.status != "streamed" and not resp.result_by_format:
-                        raise ActionRunFailed(
-                            f"ER returned empty result with status '{resp.status}'"
-                            f" for action={action_name} project={project_path};"
-                            " expected 'streamed' status when result_by_format is empty"
-                        )
-                    final_result_by_format.update(
-                        typing.cast(
-                            _internal_client_types.ResultByFormat,
-                            resp.result_by_format,
-                        )
-                    )
-                if final_result_by_format:
-                    if parsed.merge_results:
-                        entries.append(final_result_by_format)
-                    async with writer_lock:
-                        _notify_client(
-                            writer,
-                            "actions/partialResult",
-                            {
-                                "token": token,
-                                "value": {
-                                    "project": str(project_path),
-                                    "results": {
-                                        action_source: {
-                                            "resultByFormat": strip_unrequested_formats(
-                                                final_result_by_format,
-                                                parsed.result_formats,
-                                            ),
+                        if final_result_by_format:
+                            if parsed.merge_results:
+                                entries.append(final_result_by_format)
+                            async with writer_lock:
+                                _notify_client(
+                                    writer,
+                                    "actions/partialResult",
+                                    {
+                                        "token": token,
+                                        "value": {
+                                            "project": str(project_path),
+                                            "results": {
+                                                action_source: {
+                                                    "resultByFormat": strip_unrequested_formats(
+                                                        final_result_by_format,
+                                                        parsed.result_formats,
+                                                    ),
+                                                    "returnCode": action_return_code,
+                                                }
+                                            },
                                             "returnCode": action_return_code,
-                                        }
+                                        },
                                     },
-                                    "returnCode": action_return_code,
-                                },
-                            },
-                        )
-                        await writer.drain()
+                                )
+                                await writer.drain()
 
-            # Merge every partial streamed for this (project, action) into one result
-            # for the response, so a caller that replaces-by-key keeps complete data
-            # rather than only the last partial.
-            # Separate-type slots never merge: their response entry is the
-            # decided SlotFinal, written above.
-            if parsed.merge_results and not separate_action:
-                try:
-                    merged_result = await merge_slot_results(
-                        project_path=project_path,
-                        action_name=action_name,
-                        entries=entries,
-                        requested_formats=parsed.result_formats,
-                        ws_context=ws_context,
-                    )
-                except ActionRunFailed as exc:
-                    if (
-                        runner_client.RunResultFormat.STRING
-                        not in parsed.result_formats
-                    ):
-                        raise
-                    action_return_code |= 1
-                    merged_results.setdefault(str(project_path), {})[action_source] = {
-                        "resultByFormat": {},
-                        "returnCode": action_return_code,
-                    }
-                    logger.bind(project=str(project_path), action=action_name).error(
-                        f"Failed to merge action result: {exc.message}"
-                    )
+                    # Merge every partial streamed for this (project, action) into one result
+                    # for the response, so a caller that replaces-by-key keeps complete data
+                    # rather than only the last partial.
+                    # Separate-type slots never merge: their response entry is the
+                    # decided SlotFinal, written above.
+                    if parsed.merge_results and not separate_action:
+                        try:
+                            merged_result = await merge_slot_results(
+                                project_path=project_path,
+                                action_name=action_name,
+                                entries=entries,
+                                requested_formats=parsed.result_formats,
+                                ws_context=ws_context,
+                                unit=unit,
+                            )
+                        except ActionRunFailed as exc:
+                            if (
+                                runner_client.RunResultFormat.STRING
+                                not in parsed.result_formats
+                            ):
+                                raise
+                            action_return_code |= 1
+                            merged_results.setdefault(str(project_path), {})[
+                                action_source
+                            ] = {
+                                "resultByFormat": {},
+                                "returnCode": action_return_code,
+                            }
+                            logger.bind(
+                                project=str(project_path), action=action_name
+                            ).error(f"Failed to merge action result: {exc.message}")
+                            return action_return_code
+                        if merged_result is not None:
+                            merged_results.setdefault(str(project_path), {})[
+                                action_source
+                            ] = {
+                                "resultByFormat": merged_result,
+                                "returnCode": action_return_code,
+                            }
                     return action_return_code
-                if merged_result is not None:
-                    merged_results.setdefault(str(project_path), {})[action_source] = {
-                        "resultByFormat": merged_result,
-                        "returnCode": action_return_code,
-                    }
-            return action_return_code
+                except Exception as exc:
+                    from finecode.wm_server.services.run_service.exceptions import (
+                        RunnerStartFailed,
+                    )
+
+                    if (
+                        ws_context.runner_residency.isolates_start_failures
+                        and isinstance(exc, RunnerStartFailed)
+                    ):
+                        merged_results.setdefault(str(project_path), {})[
+                            action_source
+                        ] = {
+                            "resultByFormat": {
+                                "string": f"error: {exc.message}",
+                                "json": {"error": exc.message},
+                            },
+                            "returnCode": 1,
+                        }
+                        return 1
+                    raise
 
         async def _stream_project(
             project_path: pathlib.Path,

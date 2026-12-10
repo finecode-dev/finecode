@@ -111,14 +111,10 @@ def ensure_running(
         # a live server never builds; a refusal propagates and nothing
         # is spawned.
         defined_environment: dict[str, str] | None = None
-        interpreter_ref = env_layout.workspace_of_interpreter(
-            pathlib.Path(sys.prefix)
-        )
+        interpreter_ref = env_layout.workspace_of_interpreter(pathlib.Path(sys.prefix))
         if interpreter_ref is not None:
-            defined_environment = (
-                workspace_environment.build_workspace_environment(
-                    interpreter_ref.wrapper
-                )
+            defined_environment = workspace_environment.build_workspace_environment(
+                interpreter_ref.wrapper
             )
 
         python_cmd = sys.executable
@@ -196,6 +192,7 @@ def start_own_server(
     log_level: str = "INFO",
     port_file: pathlib.Path | None = None,
     wal_enabled: bool = False,
+    one_command_run: bool = False,
 ) -> pathlib.Path:
     """Start a dedicated WM server subprocess for exclusive use by one client.
 
@@ -243,6 +240,8 @@ def start_own_server(
         "--log-level",
         log_level,
     ]
+    if one_command_run:
+        command.append("--one-command-run")
     if wal_enabled:
         command.append("--wal")
     if defined_environment is not None:

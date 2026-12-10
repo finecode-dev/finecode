@@ -14,6 +14,7 @@ WmError
 ├── ActionError
 │   ├── ActionNotFoundError
 │   ├── ActionRunFailed
+│   │   └── RunnerStartFailed
 │   ├── ActionCancelledError
 │   └── ActionNotResolvableError
 ├── InternalError
@@ -23,6 +24,10 @@ WmError
 └── KnowledgeError
     └── FactsNotExtractedError
 """
+
+from __future__ import annotations
+
+import pathlib
 
 
 class WmError(Exception):
@@ -87,6 +92,17 @@ class ActionRunFailed(ActionError):
     def __init__(self, message: str) -> None:
         super().__init__(message)
         self.message = message
+
+
+class RunnerStartFailed(ActionRunFailed):
+    """A runner failed to start for one item of a run."""
+
+    def __init__(
+        self, message: str, *, project_path: pathlib.Path, env_name: str
+    ) -> None:
+        super().__init__(message)
+        self.project_path = project_path
+        self.env_name = env_name
 
 
 class ActionCancelledError(ActionError):

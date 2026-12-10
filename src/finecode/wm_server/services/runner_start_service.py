@@ -42,7 +42,7 @@ from loguru import logger
 
 import finecode_jsonrpc as _jsonrpc_client
 from finecode.wm_server import context, domain
-from finecode.wm_server.runner import runner_manager, wm_bridge
+from finecode.wm_server.runner import residency, runner_manager, wm_bridge
 
 if TYPE_CHECKING:
     from finecode.wm_server.runner import runner_client
@@ -370,6 +370,29 @@ async def get_or_start_runner_with_auto_prepare(
             action_names_to_initialize=action_names_to_initialize,
             cmd_override=cmd_override,
         )
+
+
+async def get_runner_for_unit(
+    unit: residency.Unit,
+    project_def: domain.Project,
+    env_name: str,
+    ws_context: context.WorkspaceContext,
+    initialize_all_handlers: bool = False,
+    action_names_to_initialize: list[str] | None = None,
+) -> runner_client.ExtensionRunnerInfo:
+    """Return the runner for *env_name*, accounting it to *unit*.
+
+    The unit references ``(project dir, env)`` first, which waits out a release
+    stop in progress; a stopped runner is then replaced through the lazy path.
+    """
+    await unit.reference((project_def.dir_path, env_name))
+    return await get_or_start_runner_with_auto_prepare(
+        project_def=project_def,
+        env_name=env_name,
+        ws_context=ws_context,
+        initialize_all_handlers=initialize_all_handlers,
+        action_names_to_initialize=action_names_to_initialize,
+    )
 
 
 async def get_or_start_runners_with_presets(

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from loguru import logger
 
 from finecode.wm_server import domain
+from finecode.wm_server.runner import residency
 from finecode.wm_server.runner.runner_client import ExtensionRunnerInfo
 from finecode.wm_server.services import process_budget
 
@@ -283,6 +284,9 @@ class WorkspaceContext:
     ws_action_schemas: dict[Path, dict[str, dict | None]] = field(default_factory=dict)
 
     # --- Infrastructure ---------------------------------------------------------
+
+    # How long this WM keeps its runners; a one-command WM replaces the default.
+    runner_residency: residency.Residency = field(default_factory=residency.KeepRunners)
 
     # WAL writer.  Set during startup if WAL is configured; None means WAL is
     # disabled for this run.

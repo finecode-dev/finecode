@@ -83,6 +83,7 @@ class ProjectExecutor:
         selected_envs: set[str] | None = None,
         *,
         origin: elicitation_bridge.RunDispatchOrigin | None,
+        paced: bool = False,
         partial_type_check: dict[str, typing.Any] | None = None,
     ) -> RunActionResponse:
         if orchestration_depth >= policy.max_recursion_depth:
@@ -115,6 +116,7 @@ class ProjectExecutor:
             selected_envs=selected_envs,
             origin=origin,
             partial_type_check=partial_type_check,
+            paced=paced,
         )
 
     @contextlib.asynccontextmanager
@@ -133,6 +135,7 @@ class ProjectExecutor:
         caller_kwargs: dict | None = None,
         *,
         origin: elicitation_bridge.RunDispatchOrigin | None,
+        paced: bool = False,
         delegated_progress_limit: int | None = None,
         partial_type_check: dict[str, typing.Any] | None = None,
     ) -> collections.abc.AsyncIterator[proxy_utils.RunWithPartialResultsContext]:
@@ -148,21 +151,25 @@ class ProjectExecutor:
 
         action_name = await self._resolve_action_name(action_source, project)
 
-        async with proxy_utils.run_with_partial_results(
-            action_name=action_name,
-            params=params,
-            partial_result_token=partial_result_token,
-            project_dir_path=project_path,
-            run_trigger=run_trigger,
-            dev_env=dev_env,
-            ws_context=self._ws_context,
-            result_formats=result_formats,
-            progress_token=progress_token,
-            caller_kwargs=caller_kwargs,
-            orchestration_depth=orchestration_depth + 1,
-            wal_writer=self._ws_context.wal_writer,
-            origin=origin,
-            delegated_progress_limit=delegated_progress_limit,
-            partial_type_check=partial_type_check,
-        ) as ctx:
-            yield ctx
+        async with self._ws_context.runner_residency.paced_unit(
+            self._ws_context, depth=orchestration_depth + 1, paced=paced
+        ) as unit:
+            async with proxy_utils.run_with_partial_results(
+                action_name=action_name,
+                params=params,
+                partial_result_token=partial_result_token,
+                project_dir_path=project_path,
+                run_trigger=run_trigger,
+                dev_env=dev_env,
+                ws_context=self._ws_context,
+                result_formats=result_formats,
+                progress_token=progress_token,
+                caller_kwargs=caller_kwargs,
+                orchestration_depth=orchestration_depth + 1,
+                wal_writer=self._ws_context.wal_writer,
+                origin=origin,
+                delegated_progress_limit=delegated_progress_limit,
+                partial_type_check=partial_type_check,
+                unit=unit,
+            ) as ctx:
+                yield ctx

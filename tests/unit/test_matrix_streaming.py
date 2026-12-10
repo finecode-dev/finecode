@@ -13,6 +13,7 @@ from finecode.wm_server.config.interpreter_matrix import (
     concrete_env_name,
     parse_interpreter,
 )
+from finecode.wm_server.runner import residency
 from finecode.wm_server.runner.runner_client import (
     DevEnv,
     RunActionResponse,
@@ -105,6 +106,7 @@ async def _fake_merge_slot_results(
     entries: list[dict[str, typing.Any]],
     requested_formats: list[RunResultFormat],
     ws_context: typing.Any,
+    unit: typing.Any,
 ) -> dict[str, typing.Any]:
     _ = project_path, ws_context
     merged: dict = {}
@@ -516,7 +518,7 @@ async def test_variant_failure_is_not_forwarded_to_a_json_only_caller(
         partial_result_token="tok",
         run_trigger=None,
         dev_env=None,
-        ws_context=None,
+        ws_context=context.WorkspaceContext(ws_dirs_paths=[]),
         merge_results=False,
         on_partial=on_partial,
         on_prefix=_ack_prefix,
@@ -563,7 +565,7 @@ async def test_merge_results_false_still_keys_by_interpreter(
         partial_result_token="tok",
         run_trigger=None,
         dev_env=None,
-        ws_context=None,
+        ws_context=context.WorkspaceContext(ws_dirs_paths=[]),
         merge_results=False,
         on_partial=on_partial,
         on_prefix=_ack_prefix,
@@ -614,7 +616,7 @@ async def test_selected_envs_restricts_fan_out_to_that_variant(
         partial_result_token="tok",
         run_trigger=None,
         dev_env=None,
-        ws_context=None,
+        ws_context=context.WorkspaceContext(ws_dirs_paths=[]),
         merge_results=False,
         on_partial=on_partial,
         on_prefix=_ack_prefix,
@@ -650,7 +652,7 @@ async def test_selection_naming_no_env_runs_nothing_without_raising(
         partial_result_token="tok",
         run_trigger=None,
         dev_env=None,
-        ws_context=None,
+        ws_context=context.WorkspaceContext(ws_dirs_paths=[]),
         merge_results=False,
         on_partial=on_partial,
         on_prefix=_ack_prefix,
@@ -661,3 +663,53 @@ async def test_selection_naming_no_env_runs_nothing_without_raising(
     assert received == []
     assert combined_rbf == {}
     assert return_code == 0
+
+
+async def test_paced_variant_failure_does_not_abort_the_others(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pacing variants in a one-command WM keeps their failure isolation."""
+    cpython_311 = Interpreter("cpython", "3.11")
+    cpython_312 = Interpreter("cpython", "3.12")
+    action = _make_matrix_action(
+        interpreters=[cpython_311.canonical, cpython_312.canonical]
+    )
+    scripted = {
+        cpython_312.canonical: (
+            [{"json": {"ok": True}}],
+            [RunActionResponse(result_by_format={}, return_code=0, status="streamed")],
+        ),
+    }
+    monkeypatch.setattr(
+        matrix_streaming.proxy_utils,
+        "run_with_partial_results",
+        _make_fake_run_with_partial_results(scripted, raising={cpython_311.canonical}),
+    )
+    ws_context = context.WorkspaceContext(ws_dirs_paths=[])
+    ws_context.runner_residency = residency.RunnerResidency(
+        residency.ResidencyLimits(in_flight_limit=2, resolution_limit=2)
+    )
+
+    async def on_partial(interpreter_canonical: str, result_by_format: dict) -> None:
+        pass
+
+    combined_rbf, return_code = await matrix_streaming.run_matrix_with_partial_results(
+        project=_make_project(),
+        action=action,
+        action_name="test_action",
+        params={},
+        result_formats=None,
+        partial_result_token="tok",
+        run_trigger=None,
+        dev_env=None,
+        ws_context=ws_context,
+        merge_results=False,
+        on_partial=on_partial,
+        on_prefix=_ack_prefix,
+        origin=None,
+        paced=True,
+    )
+
+    assert return_code == 1
+    assert combined_rbf["json"][cpython_312.canonical] == {"ok": True}
+    assert "boom on" in combined_rbf["json"][cpython_311.canonical]["error"]

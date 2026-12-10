@@ -23,6 +23,7 @@ from .proxy_utils import (
     DevEnv,
     RunActionTrigger,
     RunResultFormat,
+    collect_required_envs,
     ensure_action_metadata,
     find_all_projects_with_action,
     run_actions_in_projects,
@@ -46,5 +47,6 @@ __all__ = [
     "run_actions_in_projects",
     "run_with_partial_results",
     "separate_final",
+    "collect_required_envs",
     "start_required_environments",
 ]

@@ -33,6 +33,7 @@ from finecode.wm_server.config.interpreter_matrix import Interpreter
 from finecode.wm_server.runner import (
     _internal_client_types,
     elicitation_bridge,
+    residency,
     runner_client,
 )
 from finecode.wm_server.runner.runner_client import RunActionResponse
@@ -78,6 +79,7 @@ async def _run_variant(
     on_partial: OnPartial,
     on_prefix: OnPrefix,
     origin: elicitation_bridge.RunDispatchOrigin | None,
+    unit: residency.Unit = residency.NO_UNIT,
 ) -> RunActionResponse:
     """Run one interpreter variant end-to-end and return its serialized response.
 
@@ -123,6 +125,7 @@ async def _run_variant(
             result_formats=result_formats_for_run,
             interpreter=interpreter,
             origin=origin,
+            unit=unit,
         ) as ctx:
             async for event in ctx.partials.events():
                 if isinstance(event, stream_completion.PrefixFence):
@@ -245,6 +248,7 @@ async def _run_variant(
             entries=entries,
             requested_formats=requested_formats,
             ws_context=ws_context,
+            unit=unit,
         )
         variant_result_by_format = merged_result or {}
     else:
@@ -268,43 +272,52 @@ async def _run_variant_safe(
     on_partial: OnPartial,
     on_prefix: OnPrefix,
     result_formats: list[runner_client.RunResultFormat] | None,
+    paced: bool = False,
     **kwargs: typing.Any,
 ) -> RunActionResponse:
     """Run one interpreter variant, converting any exception into a synthetic
-    failed response so one variant's failure never aborts the others (R5)."""
-    try:
-        return await _run_variant(
-            interpreter=interpreter,
-            on_partial=on_partial,
-            on_prefix=on_prefix,
-            result_formats=result_formats,
-            **kwargs,
-        )
-    except stream_completion.PipelineFailure:
-        # A stream-only fault is never a synthetic completed variant; the
-        # coordinator aborts owned forwarding and joins every child.
-        raise
-    except Exception as exc:
-        # A variant that fails before streaming anything would otherwise leave
-        # only the synthetic response below, which a merged caller never prints.
-        # Forward the failure as a partial for string-format callers so it
-        # reaches their output; JSON-only callers get no new partial shape.
-        if (
-            result_formats is not None
-            and runner_client.RunResultFormat.STRING in result_formats
-        ):
-            try:
-                await on_partial(interpreter.canonical, {"string": f"error: {exc}"})
-            except Exception:  # noqa: BLE001 - a failed notifier must not replace the variant's own error
-                logger.warning(
-                    f"Could not forward failure of interpreter "
-                    f"'{interpreter.canonical}' to the partial-result consumer"
-                )
-        return RunActionResponse(
-            result_by_format={"string": f"error: {exc}", "json": {"error": str(exc)}},
-            return_code=1,
-            status="error",
-        )
+    failed response so one variant's failure never aborts the others."""
+    ws_context: context.WorkspaceContext = kwargs["ws_context"]
+    async with ws_context.runner_residency.paced_unit(
+        ws_context, depth=0, paced=paced
+    ) as unit:
+        try:
+            return await _run_variant(
+                interpreter=interpreter,
+                on_partial=on_partial,
+                on_prefix=on_prefix,
+                result_formats=result_formats,
+                unit=unit,
+                **kwargs,
+            )
+        except stream_completion.PipelineFailure:
+            # A stream-only fault is never a synthetic completed variant; the
+            # coordinator aborts owned forwarding and joins every child.
+            raise
+        except Exception as exc:
+            # A variant that fails before streaming anything would otherwise leave
+            # only the synthetic response below, which a merged caller never prints.
+            # Forward the failure as a partial for string-format callers so it
+            # reaches their output; JSON-only callers get no new partial shape.
+            if (
+                result_formats is not None
+                and runner_client.RunResultFormat.STRING in result_formats
+            ):
+                try:
+                    await on_partial(interpreter.canonical, {"string": f"error: {exc}"})
+                except Exception:  # noqa: BLE001 - a failed notifier must not replace the variant's own error
+                    logger.warning(
+                        f"Could not forward failure of interpreter "
+                        f"'{interpreter.canonical}' to the partial-result consumer"
+                    )
+            return RunActionResponse(
+                result_by_format={
+                    "string": f"error: {exc}",
+                    "json": {"error": str(exc)},
+                },
+                return_code=1,
+                status="error",
+            )
 
 
 async def run_matrix_with_partial_results(
@@ -323,6 +336,7 @@ async def run_matrix_with_partial_results(
     on_prefix: OnPrefix,
     selected_envs: set[str] | None = None,
     origin: elicitation_bridge.RunDispatchOrigin | None,
+    paced: bool = False,
 ) -> tuple[dict, int]:
     """Fan a matrixed action out per interpreter over the streaming path.
 
@@ -349,6 +363,7 @@ async def run_matrix_with_partial_results(
         asyncio.ensure_future(
             _run_variant_safe(
                 interpreter=interpreter,
+                paced=paced,
                 project=project,
                 action_name=action_name,
                 params=params,

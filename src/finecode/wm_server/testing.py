@@ -9,6 +9,7 @@ subprocess.
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 import typing
 from pathlib import Path
@@ -291,3 +292,75 @@ def make_workspace_context(
         runners_by_env.update(extra_runners)
     ws_context.ws_projects_extension_runners[project.dir_path] = runners_by_env
     return ws_context
+
+
+@dataclasses.dataclass
+class FakeRunnerFleet:
+    """In-memory fleet of RUNNING runners for residency tests."""
+
+    alive: int = 0
+    peak_alive: int = 0
+    starts: list[tuple[Path, str]] = dataclasses.field(default_factory=list)
+    fail_starts: set[tuple[Path, str]] = dataclasses.field(default_factory=set)
+    ignore_exit: set[tuple[Path, str]] = dataclasses.field(default_factory=set)
+
+    async def start_runner(
+        self, **kwargs: typing.Any
+    ) -> runner_client.ExtensionRunnerInfo:
+        project = kwargs.get("project_def", kwargs.get("project"))
+        env_name = kwargs.get("env_name", "test_env")
+        dir_path = project.dir_path if project is not None else Path("/fake")
+        key = (dir_path, env_name)
+        if key in self.fail_starts:
+            from finecode.wm_server.runner import runner_manager
+
+            raise runner_manager.RunnerFailedToStart(f"start failed for {env_name}")
+        client = FakeErClient(readable_id=f"{dir_path}:{env_name}")
+        client.configure_response(make_run_action_response())
+        runner = runner_client.ExtensionRunnerInfo(
+            working_dir_path=dir_path,
+            env_name=env_name,
+            status=domain.ExtensionRunnerStatus.RUNNING,
+            client=client,
+        )
+        runner.initialized_event.set()
+        orig_exit = client.notify
+
+        def _exit_notify(method: str, params: typing.Any | None = None) -> None:
+            orig_exit(method, params)
+            if method == "exit" and key not in self.ignore_exit:
+                try:
+                    client.server_process_stopped.set()
+                except Exception:
+                    pass
+                if runner.status == domain.ExtensionRunnerStatus.RUNNING:
+                    runner.status = domain.ExtensionRunnerStatus.EXITED
+                    self.alive -= 1
+
+        client.notify = _exit_notify  # type: ignore[method-assign]
+        orig_kill = client.force_kill
+
+        def _kill() -> None:
+            orig_kill()
+            try:
+                client.server_process_stopped.set()
+            except Exception:
+                pass
+            if runner.status == domain.ExtensionRunnerStatus.RUNNING:
+                runner.status = domain.ExtensionRunnerStatus.EXITED
+                self.alive -= 1
+
+        client.force_kill = _kill  # type: ignore[method-assign]
+        client.server_process_stopped.set()
+        # Alive counts from start until simulated exit; reset the event so
+        # stop waits behave like a live process.
+        client.server_process_stopped.clear()
+        self.starts.append(key)
+        self.alive += 1
+        self.peak_alive = max(self.peak_alive, self.alive)
+        return runner
+
+    def install(self, monkeypatch: typing.Any) -> None:
+        from finecode.wm_server.runner import runner_manager
+
+        monkeypatch.setattr(runner_manager, "start_runner", self.start_runner)

@@ -71,6 +71,13 @@ def _parse_env_bool(name: str, default: bool) -> bool:
     help="Enable WM write-ahead log (WAL). Can also be enabled with FINECODE_WAL_ENABLED=1.",
 )
 @click.option(
+    "--one-command-run",
+    "one_command_run",
+    is_flag=True,
+    default=False,
+    hidden=True,
+)
+@click.option(
     "--environment-applied",
     "environment_applied",
     is_flag=True,
@@ -84,6 +91,7 @@ def start_wm_server(
     keep_alive: bool,
     detach: bool,
     wal_enabled: bool | None,
+    one_command_run: bool,
     environment_applied: bool,
 ):
     """Start the FineCode WM Server standalone (TCP JSON-RPC).
@@ -107,6 +115,8 @@ def start_wm_server(
 
     if detach and port_file is not None:
         raise click.UsageError("--detach cannot be combined with --port-file.")
+    if detach and one_command_run:
+        raise click.UsageError("--detach cannot be combined with --one-command-run.")
 
     interpreter_ref = env_layout.workspace_of_interpreter(pathlib.Path(sys.prefix))
     if interpreter_ref is not None and not environment_applied and not detach:
@@ -204,5 +214,6 @@ def start_wm_server(
             wal_config=wal_config,
             otlp_endpoint=wm_telemetry.otlp_endpoint,
             keep_alive=keep_alive,
+            one_command_run=one_command_run,
         )
     )

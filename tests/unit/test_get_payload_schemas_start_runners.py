@@ -8,7 +8,7 @@ import pytest
 from finecode.wm_server import context, domain
 from finecode.wm_server._api_handlers._actions import _handle_get_payload_schemas
 from finecode.wm_server.config.interpreter_matrix import MATRIX_ENV_KEY
-from finecode.wm_server.runner import runner_client, runner_manager
+from finecode.wm_server.runner import residency, runner_client, runner_manager
 from finecode.wm_server.services import run_service
 from finecode.wm_server.testing import (
     make_initializing_runner,
@@ -350,3 +350,74 @@ async def test_schema_fetch_with_malformed_selector_skips_start(
     )
 
     assert result["schemas"][_ACTION_SOURCE] is None
+
+
+async def _pinned_by_schema_fetch(
+    project: domain.ResolvedProject,
+    ws_context: context.WorkspaceContext,
+    monkeypatch: pytest.MonkeyPatch,
+    dev_env: str,
+) -> set[str]:
+    """Envs a one-command WM keeps after a schema fetch that started runners."""
+    one_command = residency.RunnerResidency(
+        residency.ResidencyLimits(in_flight_limit=2, resolution_limit=2)
+    )
+    ws_context.runner_residency = one_command
+    ws_context.ws_projects_extension_runners[project.dir_path]["dev_workspace"] = (
+        make_running_runner(working_dir_path=project.dir_path, env_name="dev_workspace")
+    )
+    monkeypatch.setattr(
+        runner_client, "get_payload_schemas", _fake_get_payload_schemas({})
+    )
+
+    async def fake_start_required_environments(*args: object, **kwargs: object) -> None:
+        pass
+
+    monkeypatch.setattr(
+        run_service, "start_required_environments", fake_start_required_environments
+    )
+
+    await _handle_get_payload_schemas(
+        {
+            "project": str(project.dir_path),
+            "actionSources": [_ACTION_SOURCE],
+            "startRunners": True,
+            "runOptions": {"devEnv": dev_env},
+        },
+        ws_context,
+    )
+
+    return {env_name for _, env_name in one_command._pinned}
+
+
+@pytest.mark.parametrize(
+    ("dev_env", "started"),
+    [
+        ("cli", {"testing-cpython-3.14"}),
+        ("ci", {"testing-cpython-3.13", "testing-cpython-3.14"}),
+    ],
+)
+async def test_one_command_schema_fetch_keeps_the_matrix_envs_it_starts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dev_env: str,
+    started: set[str],
+) -> None:
+    """Runners started for the schema outlive the fetch (ADR-0214), with and
+    without interpreter narrowing."""
+    project, ws_context = _make_matrix_ws_context(tmp_path)
+
+    pinned = await _pinned_by_schema_fetch(project, ws_context, monkeypatch, dev_env)
+
+    assert pinned == started | {"dev_workspace"}
+
+
+async def test_one_command_schema_fetch_keeps_a_non_matrix_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An action without an interpreter axis has its handler env kept too."""
+    project, ws_context = _make_ws_context(tmp_path)
+
+    pinned = await _pinned_by_schema_fetch(project, ws_context, monkeypatch, "cli")
+
+    assert pinned == {_HANDLER_ENV, "dev_workspace"}
