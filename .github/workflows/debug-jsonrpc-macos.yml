@@ -1,0 +1,31 @@
+# Temporary: finds why the finecode_jsonrpc tests hang on macOS CI (issue #1121).
+# Delete this branch once the cause is known.
+name: Debug jsonrpc on macOS
+on:
+  push:
+    branches: ['debug/**']
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13', '3.14']
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install pytest pytest-asyncio "cattrs==26.1.*" "culsans==0.11.*" "loguru==0.7.*" "psutil==7.2.*" typing-extensions
+      - name: Run tests through a pipe
+        timeout-minutes: 8
+        # Explicit bash turns on pipefail, so a test failure is not hidden by `cat`.
+        shell: bash
+        working-directory: finecode_jsonrpc
+        env:
+          PYTHONPATH: src:../finecode_extension_api/src
+        run: python -m pytest tests -v --asyncio-mode=auto -o faulthandler_timeout=120 2>&1 | cat
+      - name: Show leftover processes
+        if: always()
+        run: ps -axo pid,ppid,pgid,stat,etime,command | grep -i '[p]ython' || true
