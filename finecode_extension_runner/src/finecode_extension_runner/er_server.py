@@ -597,7 +597,7 @@ async def _release_lag_monitor(server: ErServer) -> None:
 
 
 async def _on_shutdown(server: ErServer, _params: dict | None) -> None:
-    logger.info("Shutdown extension runner")
+    logger.debug("Shutdown extension runner")
     if server._wal_writer is not None:
         server._wal_writer.close()
     await _release_lag_monitor(server)
@@ -617,12 +617,12 @@ async def _on_shutdown(server: ErServer, _params: dict | None) -> None:
         except Exception as exception:
             logger.error(f"Failed to close file editor session: {exception}")
 
-    logger.info("Shutdown end")
+    logger.debug("Shutdown end")
     server.shutdown()
 
 
 async def _on_exit(_server: ErServer, _params: dict | None) -> None:
-    logger.info("Exit extension runner")
+    logger.debug("Exit extension runner")
     if _server._wal_writer is not None:
         _server._wal_writer.close()
     _server._async_exit_event.set()

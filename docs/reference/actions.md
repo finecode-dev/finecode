@@ -666,45 +666,23 @@ Create virtual environments for all envs discovered from the project's dependenc
 
 - **Source:** `fine_envs.CreateEnvsAction`
 
-The collection dispatcher prepares the project's config dump once per run and
-lends it to every `create_env` child, instead of each child fetching and
-dumping the config on its own. The dump is made when the batch is eligible:
-the `prepare_project_config_dump` handler setting is `true` (the default), the
-batch is nonempty, and every env's `project_def_path` is the current project.
-Warm nonempty runs are included: a run whose venvs already exist still prepares
-the dump and removes it afterwards. Explicit empty batches, mixed-project
-batches and standalone `create_env` runs keep today's per-env behavior.
+For every nonempty selection, the dispatcher groups the envs by project and prepares one dump per project, mixed batches included. All preparation runs before any `create_env`: one raw-config fetch and one configured `dump_config` dispatch per project. The run directory holds one subdirectory per project, each holding only `pyproject.toml`; the file is `<run dir>/<project dir name>/pyproject.toml` (with `-2`, `-3` on a repeated name). Warm runs, step 3 and env repair prepare too; a backend that reads no definition still pays. Any project's preparation failure fails the batch, naming that project. There is no setting.
 
-**Handler setting:**
+Each child's `resolved_project_def_path` names its own project's dump file. Borrowers must not modify or remove the file, its directory or its input. The run directory is removed after every `create_env` call ended, on every exit. If the delegated-calls read is unconfirmed at that point, the dispatcher logs one WARNING naming the batch's project directories in batch order.
 
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `prepare_project_config_dump` | `bool` | `true` | Prepare one shared config dump for the run and lend it to children. Set `false` to restore per-env dumps |
+A uv `create_env` given a value that is not a file URI, names no existing file, or names a file other than `pyproject.toml` fails that env without starting uv. uv runs in the supplied file's directory, and also uses a `.python-version` file beside it and a `uv.toml` file beside it or in any directory above it, unless the supplied file itself has a `[tool.uv]` table.
 
-```toml
-[tool.finecode.action.create_envs.handlers.create_envs_dispatch]
-config.prepare_project_config_dump = false
-```
+No promise is made for a `dump_config` handler in another env that outlives the bound: it may recreate the removed directory (the save handler creates the parent directory), and no warning is promised for that case.
 
-Backends that never read the lent dump file still pay for its preparation
-(one raw-config fetch and one `dump_config` dispatch per run); that is the
-accepted cost of the shared default, and `false` opts out.
+---
 
-**Borrowed input.** Each child is lent
-`project_config_dump_file`: the file URI of the dump file (`pyproject.toml`
-format). Borrowers must not modify or remove the file or its directory. The
-directory is removed after every `create_env` call the run started has ended,
-on every exit. If the run's delegated-calls read is unconfirmed at that point —
-a child elsewhere may still be using the removed directory — the dispatcher
-logs one WARNING naming the project directory.
+## `create_env`
 
-A uv `create_env` given a value that is not a file URI, names no existing
-file, or names a file other than `pyproject.toml` fails that env without
-starting uv.
+Create a single environment.
 
-No promise is made for a `dump_config` handler in another env that outlives
-the bound: it may recreate the removed directory (the save handler creates
-the parent directory), and no warning is promised for that case.
+- **Source:** `fine_envs.CreateEnvAction`
+
+The payload carries `env`, `recreate` and `resolved_project_def_path`. The last is null or a file URI naming a borrowed, resolved project definition file in `pyproject.toml` format (`env.project_def_path` still names the env's project). The uv handler needs the field: with none, it reports that no project definition was supplied and keeps an existing venv. A direct caller can pass a file it prepared, for example the file `python -m finecode dump-config` writes, and owns that file's lifetime.
 
 ---
 
@@ -977,7 +955,7 @@ git refs — pi's docs warn that packages run with full system access.
 [action.setup_system]
 handlers = [
   { name = "install_pi_packages", source = "fine_agent_pi.InstallPiPackagesHandler", env = "dev_workspace", dependencies = [
-    "fine_agent_pi~=0.1.0",
+    "fine_agent_pi~=0.2.0",
   ], config.packages = ["npm:pi-clear@0.1.1", "npm:@ff-labs/pi-fff@0.10.6"] },
 ]
 ```
@@ -987,10 +965,10 @@ handlers = [
 [tool.finecode.action.setup_system]
 handlers = [
   { name = "install_pi", source = "fine_agent_pi.InstallPiHandler", env = "dev_workspace", dependencies = [
-    "fine_agent_pi~=0.1.0",
+    "fine_agent_pi~=0.2.0",
   ] },
   { name = "install_pi_packages", source = "fine_agent_pi.InstallPiPackagesHandler", env = "dev_workspace", dependencies = [
-    "fine_agent_pi~=0.1.0",
+    "fine_agent_pi~=0.2.0",
   ], config.packages = ["npm:pi-clear@0.1.1"] },
 ]
 ```
@@ -1043,7 +1021,7 @@ a dataclass.
 
 | Field | Type | Description |
 |---|---|---|
-| `status` | `AgentRunStatus` | `running` appears only in partial results; terminal values are `settled`, `failed`, `aborted`, or `refused_interaction` |
+| `status` | `AgentRunStatus` | `settled`, `failed`, `aborted`, or `refused_interaction` |
 | `output` | `str` | The agent's final text |
 | `structured_output` | `Any` | Decoded JSON the final answer carried, when `output_schema` was requested; `None` otherwise |
 | `turns` | `int \| None` | Assistant turns taken, and a sign of looping; `None` where the backend has no turn concept |
@@ -1052,6 +1030,8 @@ a dataclass.
 | `error` | `str \| None` | Why the run did not settle; `None` when `status` is `settled` |
 | `observation` | `AgentRunObservation \| None` | Native history observation, present only when `capture_history` was requested |
 | `session` | `AgentSessionRef \| None` | The native session this run settled in, reported independently of `capture_history`; `None` on runs that never reached a settled backend session. A run ended `refused_interaction` by an unanswered question or by the settle budget mid-question reports its session whenever the backend had one, so it can be continued with an answer (ADR-0143) |
+
+**Partial results.** A streaming backend sends `AgentOutputDelta` partials of the shape `{"text": ...}`, marked with the `separatePartialType` marker. Readers append each `text` in arrival order; a partial is never a snapshot of the answer so far, only new text. The text is the answer only, never progress narrative. The backend adds one `"\n"` at the end of a message whose text does not end with one, and never sends empty text. Codex streams completed messages only; interim updates are not streamed. A routed run forwards the backend's deltas unchanged. The joined streamed text may differ from `output` by those separators. A failed delivery fails the run (ADR-0195): a `FAILED` result built by the router has empty `output` and names the backend in `error`.
 
 `refused_interaction` is deliberately distinct from `failed`: nothing went wrong, the run needed a person's decision and none could be had. A denial a person decided never makes a run `refused_interaction`. The causes are examples, not a closed set:
 
@@ -1341,7 +1321,7 @@ excludes them, and explicit references provide the routing target.
 ```toml
 [tool.finecode.action.run_agent_task]
 handlers_mode = "replace"
-handlers = [{ name = "agent_router", source = "fine_agent.RouteAgentTaskHandler", env = "dev_no_runtime", dependencies = ["fine_agent~=0.1.0"] }]
+handlers = [{ name = "agent_router", source = "fine_agent.RouteAgentTaskHandler", env = "dev_no_runtime", dependencies = ["fine_agent~=0.2.0"] }]
 
 [tool.finecode.action.run_agent_task.handlers.agent_router]
 config.default_backend = "pi"
@@ -1350,7 +1330,7 @@ config.profiles.run_fine_design_critic = { backend = "pi", profile = "review" }
 
 [tool.finecode.action.run_claude_code_agent_task]
 source = "fine_agent_claude_code.RunClaudeCodeAgentTaskAction"
-handlers = [{ name = "claude_code_agent", source = "fine_agent_claude_code.ClaudeCodeAgentHandler", env = "dev_no_runtime", dependencies = ["fine_agent_claude_code~=0.1.0"] }]
+handlers = [{ name = "claude_code_agent", source = "fine_agent_claude_code.ClaudeCodeAgentHandler", env = "dev_no_runtime", dependencies = ["fine_agent_claude_code~=0.2.0"] }]
 
 [tool.finecode.action.run_claude_code_agent_task.handlers.claude_code_agent]
 config.permission_mode = "acceptEdits"
@@ -1358,7 +1338,7 @@ config.profiles.implementation = { settle_timeout_sec = 3600 }
 
 [tool.finecode.action.run_pi_agent_task]
 source = "fine_agent_pi.RunPiAgentTaskAction"
-handlers = [{ name = "pi_agent", source = "fine_agent_pi.PiAgentHandler", env = "dev_no_runtime", dependencies = ["fine_agent_pi~=0.1.0"] }]
+handlers = [{ name = "pi_agent", source = "fine_agent_pi.PiAgentHandler", env = "dev_no_runtime", dependencies = ["fine_agent_pi~=0.2.0"] }]
 
 [tool.finecode.action.run_pi_agent_task.handlers.pi_agent]
 config.profiles.review = { settle_timeout_sec = 3600 }
@@ -1387,7 +1367,7 @@ Find the native history files of one AI agent session by its id or a marker it w
 
 `run_agent_task` observes the session it drives (`capture_history`). This action
 covers a session nobody drove: one a person started in the agent's own UI. It
-reports paths only and never copies anything; `fine_agent.archive_observed_history`
+reports paths only and never copies anything; `fine_agent.agent_run_archive.archive_observed_history`
 copies an observation into the same `history/` layout a dispatched run's archive
 uses.
 
@@ -1422,19 +1402,19 @@ no run was observed.
 
 ```toml
 [tool.finecode.action.locate_agent_history]
-handlers = [{ name = "agent_history_router", source = "fine_agent.RouteAgentHistoryHandler", env = "dev_no_runtime", dependencies = ["fine_agent~=0.1.0"] }]
+handlers = [{ name = "agent_history_router", source = "fine_agent.RouteAgentHistoryHandler", env = "dev_no_runtime", dependencies = ["fine_agent~=0.2.0"] }]
 
 [tool.finecode.action.locate_claude_code_agent_history]
 source = "fine_agent_claude_code.LocateClaudeCodeAgentHistoryAction"
-handlers = [{ name = "claude_code_history", source = "fine_agent_claude_code.LocateClaudeCodeHistoryHandler", env = "dev_no_runtime", dependencies = ["fine_agent_claude_code~=0.1.0"] }]
+handlers = [{ name = "claude_code_history", source = "fine_agent_claude_code.LocateClaudeCodeHistoryHandler", env = "dev_no_runtime", dependencies = ["fine_agent_claude_code~=0.2.0"] }]
 
 [tool.finecode.action.locate_codex_agent_history]
 source = "fine_agent_codex.LocateCodexAgentHistoryAction"
-handlers = [{ name = "codex_history", source = "fine_agent_codex.LocateCodexHistoryHandler", env = "dev_no_runtime", dependencies = ["fine_agent_codex~=0.1.0"] }]
+handlers = [{ name = "codex_history", source = "fine_agent_codex.LocateCodexHistoryHandler", env = "dev_no_runtime", dependencies = ["fine_agent_codex~=0.2.0"] }]
 
 [tool.finecode.action.locate_pi_agent_history]
 source = "fine_agent_pi.LocatePiAgentHistoryAction"
-handlers = [{ name = "pi_history", source = "fine_agent_pi.LocatePiHistoryHandler", env = "dev_no_runtime", dependencies = ["fine_agent_pi~=0.1.0"] }]
+handlers = [{ name = "pi_history", source = "fine_agent_pi.LocatePiHistoryHandler", env = "dev_no_runtime", dependencies = ["fine_agent_pi~=0.2.0"] }]
 ```
 
 A backend whose leaf action is not registered answers with a `failed`
@@ -1463,9 +1443,8 @@ The payload carries `format_output` (default `true`): with `true`, the
 rendered content goes through the project's formatter before saving as
 described above; with `false`, nothing is formatted — no `format_file`
 dispatch happens and the rendered content is written as-is. That is the
-machine-input mode used by the uv `create_env` handler (which passes
-`format_output: false` and points the target file into a private temp directory instead
-of `finecode_config_dump/`, for `uv venv` to read), and the escape hatch when a formatter
+machine-input mode the `create_envs` dispatcher uses
+(`format_output: false` into its run directory, for `create_env` handlers to read), and the escape hatch when a formatter
 cannot run.
 
 The `dump_config` handler renders each dump with a plain TOML writer, per

@@ -104,6 +104,7 @@ async def test_error_includes_stdout_and_stderr(
     tmp_path: pathlib.Path, exit_code: int
 ) -> None:
     (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").touch()
     handler = PytestRunTestsHandler(
         config=PytestRunTestsHandlerConfig(),
         logger=NoOpLogger(),
@@ -151,6 +152,7 @@ async def test_collection_error_is_returned_as_error_result(
     """Exit 2 caused by a failed collector is a test outcome, not an action
     failure: the module appears as an ERROR result carrying the traceback."""
     (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").touch()
     handler = _handler(tmp_path, _Process(2, "", _STDERR), _COLLECTION_ERROR_REPORT)
 
     result = await handler.run(RunTestsRunPayload(), _context(RunTestsRunPayload()))
@@ -167,6 +169,7 @@ async def test_exit_2_without_failed_collector_still_fails(
     """Exit 2 with a report that shows no collection error (e.g. a keyboard
     interrupt) is a real interruption and stays an action failure."""
     (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").touch()
     report = {
         "exitcode": 2,
         "summary": {"total": 1, "collected": 1},
@@ -215,6 +218,7 @@ async def test_expected_failures_do_not_fail_the_run(tmp_path: pathlib.Path) -> 
     results must too, while a strict xpass, reported by pytest as failed, still
     fails (issue #1004)."""
     (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").touch()
     handler = _handler(tmp_path, _Process(1, "", ""), _EXPECTED_FAILURE_REPORT)
 
     result = await handler.run(RunTestsRunPayload(), _context(RunTestsRunPayload()))
@@ -233,6 +237,7 @@ async def test_only_expected_failures_give_a_passing_run(
     tmp_path: pathlib.Path,
 ) -> None:
     (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").touch()
     report = dict(_EXPECTED_FAILURE_REPORT)
     report["tests"] = _EXPECTED_FAILURE_REPORT["tests"][:2]
     handler = _handler(tmp_path, _Process(0, "", ""), report)
@@ -246,6 +251,7 @@ async def test_summary_shows_why_a_test_was_skipped(tmp_path: pathlib.Path) -> N
     """An expected failure is listed under SKIPPED with its message, so the
     summary does not hide that it is a known failure."""
     (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").touch()
     handler = _handler(tmp_path, _Process(0, "", ""), _EXPECTED_FAILURE_REPORT)
 
     result = await handler.run(RunTestsRunPayload(), _context(RunTestsRunPayload()))

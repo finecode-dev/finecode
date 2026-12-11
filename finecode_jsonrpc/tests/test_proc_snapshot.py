@@ -35,6 +35,10 @@ def _kill_process_tree(pid: int) -> None:
             os.killpg(pid, signal.SIGKILL)
 
 
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="swap is a Linux-only field; on macOS psutil's memory_full_info() can hang",
+)
 def test_linux_lists_a_live_group() -> None:
     """A live, group-leading process is listed with state, cpu, rss and swap.
 
@@ -227,6 +231,7 @@ def test_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result == "process snapshot unavailable: RuntimeError: boom"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
 def test_access_denied_field_prints_question_mark(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -248,9 +253,7 @@ def test_access_denied_field_prints_question_mark(
     monkeypatch.setattr(psutil.Process, "memory_info", denied)
     process = subprocess.Popen(["sleep", "5"], start_new_session=True)
     try:
-        snapshot = _proc_snapshot.describe_spawned_processes(
-            process.pid, platform="linux"
-        )
+        snapshot = _proc_snapshot.describe_spawned_processes(process.pid)
     finally:
         _kill_process_tree(process.pid)
 

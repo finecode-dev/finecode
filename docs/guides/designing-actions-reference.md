@@ -822,7 +822,7 @@ See [Item actions and collection actions](#item-actions-and-collection-actions) 
 
 ### Orchestrating bridge handler
 
-A handler that composes multiple sub-actions in sequence, each with its own contract. The handler manages the workflow — calling one sub-action, extracting what it needs from the result, and passing it to the next:
+A handler that composes multiple sub-actions in sequence, each with its own contract. The handler manages the workflow — calling one sub-action, extracting what it needs from the result, and passing it to the next. This is also how a step is added whose outcome is not in an existing action's contract ([R-207](designing-actions-rules.md#r-207-handlers-implement-an-actions-contract-they-do-not-extend-it)):
 
 ```python
 class PublishAndVerifyArtifactHandler(

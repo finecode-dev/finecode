@@ -1373,15 +1373,13 @@ async def reap_failed_channel_runners(
     return reaped
 
 
-def _warn_handlerless_actions(handlerless: dict[str, list[Path]]) -> None:
+def _log_handlerless_actions(handlerless: dict[str, list[Path]]) -> None:
+    # Debug only: presets declare handlerless actions on purpose, as slots for other
+    # extensions. Running an action without handlers warns at the point of use.
     for source, project_dirs in sorted(handlerless.items()):
-        logger.warning(
-            f"Action {source!r} has no handlers configured in {len(project_dirs)}"
-            " project(s) — its metadata will not be resolved there."
-        )
         logger.debug(
-            f"Projects with no handlers for {source!r}: "
-            + ", ".join(str(p) for p in project_dirs)
+            f"Action {source!r} has no handlers configured, its metadata will not"
+            f" be resolved in: {', '.join(str(p) for p in project_dirs)}"
         )
 
 
@@ -1573,7 +1571,7 @@ async def _start_runners_with_presets_impl(
                 # as raised
                 per_project_failures[project.dir_path] = exception
     finally:
-        _warn_handlerless_actions(handlerless)
+        _log_handlerless_actions(handlerless)
 
     if not per_project_failures:
         return

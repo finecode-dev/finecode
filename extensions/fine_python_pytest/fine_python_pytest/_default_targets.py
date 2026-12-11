@@ -1,10 +1,10 @@
 """Decide whether pytest, run with no positional path, could still collect.
 
 The two pytest handlers pass `default_test_dirs` entries as positional paths
-only when the entries exist. When none exists, pytest falls back to its own
-discovery from the project directory; this module keeps that fallback unless a
-conservative check proves it would find nothing, so the caller can skip
-spawning pytest at all.
+only when the entries hold more than placeholders. When none does, pytest falls
+back to its own discovery from the project directory; this module keeps that
+fallback unless a conservative check proves it would find nothing, so the caller
+can skip spawning pytest at all.
 """
 
 from __future__ import annotations
@@ -36,20 +36,48 @@ def resolve_default_targets(
 ) -> list[str] | None:
     """Positional pytest paths for a run whose payload names none.
 
-    Returns the existing entries of *default_test_dirs*. If none exists, returns
+    Returns the entries of *default_test_dirs* that exist and hold more than
+    placeholders. If there is no such entry, returns
     `[]` (pytest's own discovery, as before) unless nothing could be collected,
     in which case returns `None`: the caller skips pytest.
     """
     if not default_test_dirs:
         return []
 
-    existing = [d for d in default_test_dirs if (project_dir / d).exists()]
-    if existing:
-        return existing
+    populated = [d for d in default_test_dirs if _holds_content(project_dir / d)]
+    if populated:
+        return populated
 
     if _pytest_may_collect(project_dir, addopts):
         return []
     return None
+
+
+def _holds_content(path: Path) -> bool:
+    """Whether *path* exists and, for a directory, holds more than placeholders:
+    hidden entries, bytecode caches and empty `__init__.py` files.
+
+    Any other file counts, including one pytest would not collect: it may be a
+    misnamed test file, which pytest has to see for the run to warn about it.
+    """
+    if not path.is_dir():
+        return path.exists()
+
+    for root, dirnames, filenames in os.walk(path):
+        for name in filenames:
+            if name.startswith("."):
+                continue
+            if name == "__init__.py" and os.lstat(Path(root) / name).st_size == 0:
+                continue
+            return True
+        dirnames[:] = [
+            d for d in dirnames if d != "__pycache__" and not d.startswith(".")
+        ]
+        # `os.walk` does not follow these, so their content cannot be ruled out
+        if any((Path(root) / d).is_symlink() for d in dirnames):
+            return True
+
+    return False
 
 
 def _pytest_may_collect(project_dir: Path, addopts: Sequence[str]) -> bool:

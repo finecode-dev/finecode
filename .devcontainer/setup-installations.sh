@@ -16,7 +16,11 @@ fi
 INSTALL_HOME=/opt/finecode-installations/home
 INSTALL_BIN="$INSTALL_HOME/.local/bin"
 
-sudo install -d -o "$(id -un)" -g "$(id -gn)" "$INSTALL_BIN"
+# `install -d -o` owns only the directories it is given, not the parents it
+# creates, and assistant installers write into the home itself
+# (claude-code: home/.claude, home/.local/share), so name every level.
+sudo install -d -o "$(id -un)" -g "$(id -gn)" \
+    "$INSTALL_HOME" "$INSTALL_HOME/.local" "$INSTALL_BIN"
 
 if ! command -v rg >/dev/null 2>&1 || ! command -v fdfind >/dev/null 2>&1; then
     sudo apt-get update

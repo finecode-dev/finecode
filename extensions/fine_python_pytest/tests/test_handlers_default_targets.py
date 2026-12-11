@@ -10,6 +10,7 @@ config sign reverts to spawning pytest.
 
 from __future__ import annotations
 
+import json
 import pathlib
 from collections.abc import AsyncIterator
 from typing import Any
@@ -261,6 +262,7 @@ async def test_run_handler_spawns_pytest_when_tests_dir_exists(
     positional argument. The fake exits 5 and writes no report, so the handler
     fails as it would with a real pytest that crashed before reporting."""
     (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").touch()
     command_runner = _FakeCommandRunner(exit_code=5)
 
     with pytest.raises(code_action.ActionFailedException):
@@ -292,6 +294,7 @@ async def test_list_handler_spawns_pytest_when_tests_dir_exists(
     """An existing `tests/` spawns the collect run with `tests` as the last
     positional path; empty output means nothing was collected."""
     (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").touch()
     command_runner = _FakeCommandRunner()
     result = await _make_list_handler(tmp_path, command_runner).run(
         ListTestsRunPayload(), _make_list_context(ListTestsRunPayload())
@@ -318,3 +321,57 @@ async def test_run_handler_file_paths_never_skip(
         )
 
     assert len(command_runner.commands) == 1
+
+
+class _ReportingCommandRunner(_FakeCommandRunner):
+    """Writes *report* where the handler asked pytest to write it."""
+
+    def __init__(self, report: dict[str, Any]) -> None:
+        super().__init__(exit_code=5)
+        self.report = report
+
+    def run(self, cmd, cwd=None, env=None, process_group=False):
+        report_arg = next(a for a in cmd if a.startswith("--json-report-file="))
+        pathlib.Path(report_arg.split("=", 1)[1]).write_text(json.dumps(self.report))
+        return super().run(cmd, cwd, env, process_group)
+
+
+class _RecordingLogger(NoOpLogger):
+    def __init__(self) -> None:
+        self.warnings: list[str] = []
+
+    def warning(self, message: str) -> None:
+        self.warnings.append(message)
+
+
+@pytest.mark.parametrize(
+    ("summary", "expected", "unexpected"),
+    [
+        ({"total": 0, "collected": 0}, "test_*.py", "deselected"),
+        ({"total": 0, "collected": 3, "deselected": 3}, "deselected", "test_*.py"),
+    ],
+)
+async def test_run_handler_explains_why_no_tests_ran(
+    tmp_path: pathlib.Path,
+    summary: dict[str, int],
+    expected: str,
+    unexpected: str,
+) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "foo_tests.py").touch()
+    logger = _RecordingLogger()
+    handler = PytestRunTestsHandler(
+        config=PytestRunTestsHandlerConfig(),
+        logger=logger,
+        command_runner=_ReportingCommandRunner({"summary": summary}),
+        project_info_provider=_FakeProjectInfoProvider(tmp_path),
+    )
+
+    await handler.run(RunTestsRunPayload(), _make_run_context(RunTestsRunPayload()))
+
+    [warning] = logger.warnings
+    assert str(tmp_path) in warning
+    assert "searched: tests" in warning
+    assert expected in warning
+    assert unexpected not in warning
+    assert "--json-report" not in warning

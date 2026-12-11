@@ -310,13 +310,22 @@ finecode-workspace-user.toml
 
 Both files are gitignored by convention; FineCode does not enforce this. If either is absent, all behavior is a safe no-op.
 
-### finecode-workspace-user.toml (extras selection)
+### finecode-workspace-user.toml (extras selection, managed workspace environment)
 
-`finecode-workspace-user.toml` sits at the workspace root and selects per-capability extras of workspace packages for the whole workspace. It is gitignored and deliberately narrow: `extras` is the only permitted top-level key, and its value is a table of `package = ["extra", ...]`.
+`finecode-workspace-user.toml` sits at the workspace root and selects per-capability extras of workspace packages for the whole workspace. It is gitignored and deliberately narrow: `extras` selects extras, while `[environment]` and `[installations]` apply only in a managed workspace and configure the defined workspace environment. `[installations]` is written by setup (`scripts/record_installations.py`); do not hand-edit its paths.
 
 ```toml
 extras = { finecode_dev_common_preset = ["lint_fix"] }
+
+[environment]
+LANG = "C.UTF-8"
+
+[installations]
+directories = ["/opt/finecode-installations/home/.local/bin"]
+home = "/opt/finecode-installations/home"
 ```
+
+`[environment]` holds only configurable variable names (locale, proxy, CA bundle and `FINECODE_*` settings); anything else is refused at WM start. `[installations]` records the installation directories and installation home outside the layout.
 
 Each named extra must be declared twice in tracked config: in the package's `[project.optional-dependencies]` and in its `[tool.finecode.extra.<name>]` gate. The file only *selects* among those tracked options — it cannot declare a dependency spec. Packages not named in tracked config are untouched.
 

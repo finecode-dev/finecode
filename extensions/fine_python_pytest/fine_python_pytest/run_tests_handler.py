@@ -37,8 +37,10 @@ class PytestRunTestsHandlerConfig(code_action.ActionHandlerConfig):
     # Extra pytest CLI arguments forwarded verbatim (e.g. ["-x", "--timeout=30"])
     addopts: list[str] = dataclasses.field(default_factory=list)
     # Paths passed to pytest when the payload gives none (relative to project_dir).
-    # If none of these exists and nothing pytest would collect is found in the
-    # project, pytest is not run; set `[]` to always defer to pytest's own discovery.
+    # A directory holding only placeholders (empty `__init__.py`, hidden files)
+    # counts as missing. If none of these exists and nothing pytest would collect is
+    # found in the project, pytest is not run; set `[]` to always defer to pytest's
+    # own discovery.
     default_test_dirs: list[str] = dataclasses.field(default_factory=lambda: ["tests"])
 
 
@@ -96,16 +98,17 @@ class PytestRunTestsHandler(
 
             # test_ids take priority over file_paths
             if payload.test_ids:
-                cmd_parts.extend(
+                selection = [
                     _test_id_to_node_id(t, project_dir) for t in payload.test_ids
-                )
+                ]
             elif payload.file_paths:
-                cmd_parts.extend(
+                selection = [
                     str(resource_uri_to_path(uri)) for uri in payload.file_paths
-                )
+                ]
             else:
                 assert targets is not None  # the skip path returned above
-                cmd_parts.extend(targets)
+                selection = targets
+            cmd_parts.extend(selection)
 
             if payload.markers:
                 cmd_parts.extend(["-m", " or ".join(payload.markers)])
@@ -181,11 +184,26 @@ class PytestRunTestsHandler(
                 test_results.append(_map_collector_skipped(collector, project_dir))
 
         if not test_results:
+            searched = ", ".join(selection) or "pytest's default discovery"
             self.logger.warning(
-                f"No tests discovered. cmd={cmd_parts!r} exit_code={exit_code} summary={summary}"
+                _explain_no_tests(project_dir, searched, summary.get("deselected", 0))
             )
 
         return RunTestsRunResult(test_results=test_results)
+
+
+def _explain_no_tests(project_dir: Path, searched: str, deselected: int) -> str:
+    where = f"in {project_dir} (searched: {searched})"
+    if deselected:
+        return (
+            f"pytest ran no tests {where}: {deselected} collected tests were"
+            " deselected. Check the requested markers and any `-m` or `-k` in addopts."
+        )
+    return (
+        f"pytest collected no tests {where}. Check that test files are named"
+        " test_*.py or *_test.py, or check `testpaths` and `python_files` in your"
+        " pytest config."
+    )
 
 
 def _report_has_failed_collector(report_path: Path) -> bool:

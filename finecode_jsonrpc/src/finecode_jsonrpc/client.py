@@ -1435,7 +1435,7 @@ class JsonRpcClient:
                     frame_read = None
                 if message is None:
                     # TODO: this message doesn't come, task is always cancelled
-                    logger.info("Queue with messages from server was closed")
+                    logger.debug("Queue with messages from server was closed")
                     self._fail_pending_requests("inbound queue closed")
                     self.in_message_queue.async_q.task_done()
                     self.in_message_queue.async_q.shutdown()

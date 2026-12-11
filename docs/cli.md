@@ -53,7 +53,7 @@ python -m finecode run [options] <action> [<action> ...] [payload] [--config.<ke
 
 | Option | Description |
 |---|---|
-| `--workdir=<path>` | Use `<path>` as the workspace root instead of `cwd` |
+| `--workdir=<path>` | Use `<path>` as the workspace root instead of `cwd` (see the served-directory rule below) |
 | `--project=<name>` | Run only in this project (matched by `[project].name` from `pyproject.toml`). Repeatable for multiple projects. |
 | `--concurrently` | Run actions concurrently within each project |
 | `--shared-server` | Connect to the shared persistent WM Server instead of starting a dedicated one |
@@ -73,6 +73,17 @@ In a multi-project workspace, `run` fans out across every project that declares 
 `run` selects matrix variants with `--interpreter` alone (ADR-0103): no selector applies each base's `default_interpreters` policy (see [Preparing Environments — default interpreter subset](guides/preparing-environments.md#default-interpreter-subset)) — so a plain `run` can execute only a local subset of a matrix (e.g. the newest interpreter) while CI still runs the full axis; values select exactly those interpreters; `all` selects the full axis, ignoring the policy. The selection also decides which interpreter instances are *started*, not only which run: unselected matrix children are never started or repaired.
 
 WAL environment variable and storage settings are shared with `start-wm-server` — see [`start-wm-server`](#start-wm-server) for details.
+
+### Served-directory rule
+
+Every command serves one directory: `--workdir` when given, else `cwd`.
+Run FineCode from inside the target workspace, or pass that workspace with
+`--workdir`. A directory that belongs to another workspace of the same
+managed layout — or that contains such a workspace's source root — is
+refused before any log file is written or any WM step runs, exiting 1 with
+`FineCode: other-workspace: ...` naming both workspaces. The language
+server starts its WM from the first served folder and ignores refused ones;
+the MCP server serves its `--workdir` (or `cwd`) the same way.
 
 ### Per-run results file
 
@@ -170,7 +181,7 @@ See [Configuration](configuration.md) for full details on config precedence.
 
 - With no `--project`: FineCode treats `cwd` (or `--workdir`) as the workspace root and runs the action in each project that defines it. For operations intended to cover the whole checkout, use the checkout root.
 - With `--project`: the action must exist in every specified project.
-- When stderr is a terminal, partial action output appears on stderr as previews while the run is active. A `-- preview: <action> (<project>) --` label heads a run of previews from the same project, action and interpreter; it is printed again when that source changes. A preview that extends the previous one from the same source prints only its new text; a preview that does not is printed whole under a new label. After the batch completes, stdout contains one final block per project and action with the merged result; stdout never contains preview snapshots.
+- When stderr is a terminal, partial action output appears on stderr as previews while the run is active. A marked preview, from an action with a separate partial type, appends its text under a `-- preview: <action> [<interpreter>] (<project>) --` label printed only when the source changes. Every other preview prints its `-- preview: <action> [<interpreter>] (<project>) --` label and its whole text as one block, even when the text repeats the earlier preview or starts with it; `[<interpreter>]` appears only for a matrixed action. An out-of-repo action that sends cumulative snapshots therefore shows them repeated; its remedy is a separate partial type (see [separate partial types](reference/actions.md)). After the batch completes, stdout contains one final block per project and action with the merged result; stdout never contains preview snapshots.
 - When stderr is not a terminal (a pipe, a file, or an AI agent's shell tool), no previews are printed. Only the final blocks on stdout remain. An agent's shell tool captures stderr together with stdout into the model's context, so stderr is not a channel that agents ignore. Previews there would put the whole agent transcript, for example of `run_agent_task`, into the calling agent's context.
 - Action results are saved to `<venv>/cache/finecode/results/<action>.json` (one entry per project path).
 - Outside CI, a terminal lets an action ask a question: `run` from a TTY declares question support for its connection. With a non-empty `CI` (`CI=false` included) the CLI declares no question support and every question is answered "unavailable" at once.
@@ -513,7 +524,19 @@ warm. Three consequences come with it: extension runners stay resident for as lo
 that owner runs, closing the editor stops discarding them, so picking up changed code
 is entirely on the [recovery commands](#recovery-commands), and the log level the
 server started with is the one it keeps — configuring a different WM log level in an
-editor takes effect only after a `restart-wm`.
+editor takes effect only after a `restart-wm`. In an unmanaged workspace the same holds
+for its environment: the server and every extension runner it starts keep the
+environment, `PATH` included, of whatever started the server, not of the client that is
+connected now. A tool that a terminal finds but the starter's `PATH` lacks cannot be
+started by an action. In a managed workspace the server and its runners instead run
+with the defined workspace environment (see [Developing
+FineCode](guides/developing-finecode.md#defined-workspace-environment)): the serving WM
+re-executes itself with exactly that mapping, and every client that starts it builds
+the mapping first. When the workspace is broken — a missing or unwritable home, no
+installations record, an invalid configured value, a bad temporary directory — the
+start stops with `FineCode: workspace-environment: <VAR>: <reason>` on stderr and exit
+1, and no WM process is left behind; the CLI, `start-wm-server --detach`, `start-mcp`
+and the LSP each report that line instead of serving with the inherited environment.
 
 `--detach` ensures *a* server is running, not a keep-alive one: if one is already
 listening it does nothing, whatever that server's own settings are. On its own it is
@@ -545,10 +568,14 @@ Usually started automatically by `start-lsp`, `start-mcp` or a CLI command in
 ### Write-ahead log
 
 `--wal` has an environment variable equivalent: `FINECODE_WAL_ENABLED=1` (or
-`true`/`yes`/`on`).
+`true`/`yes`/`on`). In a managed workspace the CLI ignores its own
+`FINECODE_WAL_ENABLED`; the WM enables WAL from its defined environment
+when configured there. `--wal` still applies.
 
 WAL storage and retention are fixed in this version:
 
 - WAL directory: `<venv>/state/finecode/wal/wm`
 - Max segment size: `1048576` bytes
 - Retention: last `20` segment files
+
+Without `--shared-server`, the dedicated WM starts runners when an item needs them and stops them after their last use, so a run keeps a bounded number of runners alive.

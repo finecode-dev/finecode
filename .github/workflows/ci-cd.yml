@@ -1,5 +1,4 @@
 # TODO: lock files on all platforms
-# TODO: test with all supported python versions
 name: CI
 
 on:

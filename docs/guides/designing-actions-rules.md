@@ -170,6 +170,12 @@ A later handler in a sequential pipeline reads such facts from `run_context.curr
 
 Example: `sync_toolchains` reports `project_def_file` (the path and its status) in its result. `sync_toolchains_format` reads `current_result.project_def_file` and formats the file only when its status is `updated`. Context state is not involved.
 
+## R-207: Handlers implement an action's contract; they do not extend it
+
+**Candidate.**
+
+A handler MUST produce outcomes the action's result type already defines. A step whose outcome needs a new field, a new stop or status value, or a new kind of finding is a different concern: it MUST be its own action, composed with the first by a parent action's orchestrating handler. A user who needs such a step defines their own parent action; they do not add a handler to the existing action. Adding a field or value to an existing action's result is a contract change and must serve the action's stated purpose.
+
 ## Execution Model
 
 ## R-301: Action boundaries must be explicit about item vs collection granularity
@@ -347,6 +353,12 @@ against no-token run: both callers MUST observe the same final result. If the
 handler sends no partials, its returned value is the final result. A handler whose
 final result differs between token and no-token runs does not conform to this rule.
 
+## R-313: A separable step whose outcome fits the contract is its own handler
+
+**Candidate.**
+
+When config could drop, replace or surround a step of one action's run, and the step's outcome is already in the contract, it is its own sequential handler unless it shares in-flight state. Each handler reads `current_result`, decides whether to act, returns nothing or a complete result, and records expected failures in its result instead of raising. A limit on the number of handlers names what it protects. Steps outside the contract follow R-207.
+
 ## Handler Observability
 
 Reserved range: `R-500` to `R-599`.
@@ -428,3 +440,5 @@ Before merging a new action, verify:
 16. If the handler supports streaming: it sends partials without checking whether they are observed, and token and no-token runs return the same final result (R-312).
 17. *Candidate:* facts about what the run did that a caller could act on are in the result, not only in context state; later handlers read them from `current_result` (R-206).
 18. *Candidate:* if the action may write files: the result reports each targeted file's path and on-disk status, including dry-run and refused writes (R-110).
+19. *Candidate:* each field or value added to a result names the action purpose it serves (R-207).
+20. *Candidate:* the action's README states its purpose and what handlers may vary (R-207, R-313).

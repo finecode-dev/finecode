@@ -26,7 +26,55 @@ def test_empty_config_defers_to_pytest(tmp_path: pathlib.Path) -> None:
 def test_existing_dir_is_passed_through(tmp_path: pathlib.Path) -> None:
     """An existing `default_test_dirs` entry is passed to pytest as before."""
     (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").touch()
     assert resolve_default_targets(tmp_path, ["tests"], []) == ["tests"]
+
+
+@pytest.mark.parametrize(
+    "placeholders",
+    [[], ["__init__.py"], [".gitkeep"], ["sub/__init__.py", "__pycache__/a.pyc"]],
+)
+def test_placeholder_only_dir_skips_pytest(
+    tmp_path: pathlib.Path, placeholders: list[str]
+) -> None:
+    """A dir holding only placeholders counts as missing."""
+    (tmp_path / "tests").mkdir()
+    for name in placeholders:
+        (tmp_path / "tests" / name).parent.mkdir(exist_ok=True)
+        (tmp_path / "tests" / name).touch()
+    assert resolve_default_targets(tmp_path, ["tests"], []) is None
+
+
+@pytest.mark.parametrize("name", ["foo_tests.py", "helpers.py", "cases.yaml"])
+def test_dir_with_unmatched_files_is_passed_through(
+    tmp_path: pathlib.Path, name: str
+) -> None:
+    """A possibly misnamed test file must reach pytest, so that the run warns."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / name).touch()
+    assert resolve_default_targets(tmp_path, ["tests"], []) == ["tests"]
+
+
+def test_non_empty_init_is_passed_through(tmp_path: pathlib.Path) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "__init__.py").write_text("def test_a(): pass\n")
+    assert resolve_default_targets(tmp_path, ["tests"], []) == ["tests"]
+
+
+def test_symlinked_subdir_is_passed_through(tmp_path: pathlib.Path) -> None:
+    """Symlinked dirs are not walked, so their content cannot be ruled out."""
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "shared").symlink_to(tmp_path / "shared")
+    assert resolve_default_targets(tmp_path, ["tests"], []) == ["tests"]
+
+
+def test_placeholder_dir_with_pytest_config_defers_to_pytest(
+    tmp_path: pathlib.Path,
+) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "pytest.ini").touch()
+    assert resolve_default_targets(tmp_path, ["tests"], []) == []
 
 
 def test_truly_empty_project_skips_pytest(tmp_path: pathlib.Path) -> None:

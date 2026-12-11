@@ -164,6 +164,41 @@ The error message describes why the runner could not start. The server also send
 a `server/userMessage` notification with type `"ERROR"` before returning the
 error, so IDE clients that listen to that channel still display the message.
 
+A directory that belongs to another workspace of the same managed layout — or
+that contains such a workspace's source root — is refused before anything is
+tracked: the error carries `other-workspace` and names both workspaces, and no
+runner is started. Every other declaration refusal (a broken or foreign managed
+declaration) is answered the same way, with its own case. Refusals surface as
+JSON-RPC `-32602` errors; nothing is tracked and no runner starts.
+
+---
+
+#### `workspace/prepareEnvs`
+
+Prepare all virtual environments for the workspace, server-side.
+
+- **Type:** request
+- **Clients:** CLI
+- **Status:** implemented
+
+**Params:**
+
+```json
+{"dirPath": "/path/to/workspace", "recreate": false}
+```
+
+`dirPath` is required. `recreate`, `envNames`, `projectNames`, `devEnv` and
+`workspacePackagesMode` are optional and match the `prepare-envs` CLI flags.
+
+**Result:** `{}`
+
+**Errors:**
+
+The `other-workspace` refusal (and every other declaration refusal) applies
+here exactly as for `workspace/addDir`: a directory of another workspace of the
+same managed layout is refused with a `-32602` error naming both workspaces,
+and the directory is never tracked.
+
 ---
 
 #### `workspace/startRunners`
@@ -624,6 +659,11 @@ semantics as `actions/runBatch` with no `projects` filter).
 
 All result data is carried by `actions/partialResult` notifications.
 
+An action with a separate partial-result type instead carries its final result in
+the response: `results[<project>][<actionSource>]` holds `resultByFormat` and
+`returnCode` in the requested formats, whether or not `mergeResults` was
+requested. Its partials are never merged into that final result.
+
 ---
 
 #### `actions/runBatch`
@@ -710,6 +750,12 @@ With `mergeResults` enabled, `results` is included in the final response as abov
 otherwise the final response contains only `returnCode`. Per-project progress data is
 still carried by `actions/partialResult` notifications. Failed non-matrix text merges
 have an empty `resultByFormat` and a nonzero slot `returnCode` and produce no text block.
+
+An action with a separate partial-result type instead carries its final result in
+the response: `results[<project>][<actionSource>]` holds `resultByFormat` and
+`returnCode` in the requested formats, whether or not `mergeResults` was
+requested. Its partial notifications carry `"separatePartialType": true` on the
+action's entry, and are never merged into the final result.
 
 ---
 
@@ -1179,6 +1225,13 @@ project each belongs to, allowing clients to group results by project.
 > In that case the server emits the final result as a partial result notification
 > before sending the final response.  Clients must not rely on the final response
 > body for result data — it contains only `returnCode`.
+>
+> An action with a separate partial-result type is the exception both ways: its
+> partial notifications carry `"separatePartialType": true` beside
+> `resultByFormat` (the action's entry in `value.results` for `actions/runBatch`),
+> and its final result travels in the response's
+> `results[<project>][<actionSource>]` entry instead. Every partial the runner sent
+> before replying is delivered before that response; no partial follows it.
 
 **Params for `actions/runBatch` + `partialResultToken`:**
 

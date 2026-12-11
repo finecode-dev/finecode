@@ -17,6 +17,7 @@ method names.
   - `python -m finecode_extension_runner.cli start --project-path=... --env-name=... --log-level=INFO`
   - `--log-level` sets the global default log level for the ER process (default: `INFO`); fine-grained per-group overrides are delivered later via `finecodeRunner/updateConfig`
   - `--debug` enables a debugpy attach flow before WM connects (the debug port is announced on stdout as `Debug session: 127.0.0.1:<port>`)
+  - `--workspace-wrapper=<wrapper>` marks a managed workspace run: before logging setup and before connecting, the ER refuses with `error: extension-runner-environment: HOME: <reason>` (exit 1) when `HOME` does not name `<wrapper>/home`, then validates (creating when missing) the workspace temporary directory and refuses with `error: extension-runner-environment: TMPDIR: <reason>` (exit 1) when that check fails
 - All parameter object keys use camelCase.
 
 ### Startup-failure diagnostics (requirement / edge case)
@@ -141,6 +142,7 @@ protocol even though the runner never became reachable. (Regression-tested in
     - `partialResultToken`: `int | string` (used to correlate `$/progress`)
     - `resultFormats`: `["json", "string"]` (defaults to `["json"]`)
     - `callerKwargs` (object | null): serialized `CallerRunContextKwargs`, or `null` when none. The ER deserializes it into the action's run context `caller_kwargs` parameter.
+    - `partialTypeCheck` (object | null): `{ "expected": "<module>.<qualname>" | null }`. The parent's expectation for the child's partial type. The ER compares it with the action's declared separate partial type before any handler runs and fails the run on mismatch; absent means no check. Only sent by parent ERs on delegated `run_action_iter` calls.
   - Result (success):
     ```json
     {
@@ -173,6 +175,15 @@ protocol even though the runner never became reachable. (Regression-tested in
     ```json
     {"error": "message"}
     ```
+  - Result (separate partial type): an action whose `PARTIAL_RESULT_TYPE` is
+    set (not `None`) replies with
+    `"separatePartialType": true` and a `finalOutcome` of `"stop"`,
+    `"returned"` or `"none"` instead of the shapes above. `resultByFormat`
+    holds the final value in the requested formats for `"stop"` and
+    `"returned"` (including `json` for a stop when requested) and is `{}`
+    for `"none"`. `status` is `"stopped"` for a stop and `"success"`
+    otherwise, never `"streamed"`. The run itself never fails for `"none"`;
+    the WM decides that outcome.
   - Note: `resultByFormat` is a JSON-encoded string (not a nested object) —
     the WM decodes it with `json.loads` after receiving the response.
 
@@ -243,6 +254,11 @@ protocol even though the runner never became reachable. (Regression-tested in
     }
     ```
   - Result (error): `{"error": "message"}`
+  - Result (separate partial type): as for `actions/run` above:
+    `"separatePartialType": true` with a `finalOutcome`, `resultByFormat`
+    holding the final value (`{}` for `"none"`), and `result` holding the
+    value's json for chaining, or the seed when handlers returned nothing
+    (`{}` for `"none"`). `status` follows the same rule.
 
 - `actions/getPayloadSchemas`
   - Params: `{}`
@@ -255,9 +271,13 @@ protocol even though the runner never became reachable. (Regression-tested in
 - `actions/mergeResults`
   - Params: `{ "actionName": string, "results": list, "resultFormats": ["json" | "string"] }`
     `resultFormats` defaults to `["json"]`.
-  - `results`: list of serialized `RunActionResult` objects (`dataclasses.asdict`),
-    one per concurrent segment or handler. Used by the WM after a concurrent
-    multi-env run to merge the per-env results into a single final result.
+  - `results`: list of serialized `RESULT_TYPE` values (`dataclasses.asdict`),
+    one per concurrent segment or handler. The ER structures each entry into
+    `RESULT_TYPE` and folds them with `update()` in the given order. Used by the
+    WM after a concurrent multi-env run to merge the per-env results into a
+    single final result. For an action with a separate partial-result type the
+    WM sends only the complete values the handlers returned, in environment
+    order, never partials.
   - Result: `{ "resultByFormat": { ... } }` or `{ "error": "..." }`. The `json`
     key is the merged result serialized with `dataclasses.asdict`. For `string`,
     the ER returns `string` or `styled_text_json`, depending on the result's text
@@ -269,7 +289,7 @@ protocol even though the runner never became reachable. (Regression-tested in
 
 - `finecodeRunner/resolveActionMeta`
   - Params: `{}` (no params)
-  - Result: `{ "actions": { "<configSource>": { "canonical_source": string, "runs_concurrently": bool, "scope": string, "parentActionSource": string | null, "language": string | null, "fileLoc": string | null }, ... }, "handlers": { "<configSource>": { "canonicalSource": string, "fileLoc": string | null }, ... } }`.
+  - Result: `{ "actions": { "<configSource>": { "canonical_source": string, "runs_concurrently": bool, "separatePartialType": bool, "scope": string, "parentActionSource": string | null, "language": string | null, "fileLoc": string | null }, ... }, "handlers": { "<configSource>": { "canonicalSource": string, "fileLoc": string | null }, ... } }`.
     `actions` covers every action whose class can be imported in this env; `handlers`
     covers every handler registered in this env.  Actions and handlers that fail to
     import are omitted entirely from their respective maps.  `fileLoc` is
@@ -305,9 +325,11 @@ protocol even though the runner never became reachable. (Regression-tested in
     "headerStable": bool}, "entries": {"<source>": {"meta", "files", "dirs"}},
     "failures": {"<source>": {"error", "files"}}}`. fd 1 is redirected to stderr
     at the fd level before the imports, so import-time prints cannot corrupt it.
-  - Exit codes: 0 answered (even with per-source `failures`); 2 is click's usage
-    error, which is how the WM detects an older ER without the subcommand; any other
-    non-zero exit, or unparseable stdout, means the env cannot run the dump.
+  - Exit codes: 0 answered (even with per-source `failures`); legacy missing-command
+    skew requires exit 2 **and** stderr containing `No such command` (how the WM
+    detects an older ER without the subcommand). Any other nonzero parser failure —
+    including other exit-2 usage errors from stdlib parsing — or unparseable stdout,
+    means the env cannot run the dump.
   - It shares `action_meta.action_meta` with `finecodeRunner/resolveActionMeta`, so
     `meta` equals that command's per-action entry for the same class.
 
@@ -399,12 +421,16 @@ span across processes.
     - `partialResultToken` (int | string, optional): selects streamed partial-result
       delivery. Omission selects the existing non-streamed behavior. Tokens are
       scoped to the parent connection that sent them.
+    - `partialTypeCheck` (object | null, optional): `{ "expected": "<module>.<qualname>" | null }`,
+      the parent's expectation for the child's partial type. Forwarded unchanged
+      into every child `actions/run` / `actions/runHandlers` options dict of this
+      call, streaming and non-streaming alike.
     - `progressToken` (int | string, optional): selects live child-progress
       relay. Omission keeps today's behavior: the child's progress is invisible
       to the parent. Scoped to the parent connection like `partialResultToken`;
       only honored together with `partialResultToken`. Client paths
       (`actions/run` token passthrough, `actions/runBatch`) are unchanged.
-  - Result: `{ "result": <json result object>, "returnCode": 0|1, "subtreeStopped": boolean }` — `subtreeStopped` is true iff every delegated call of the run ended stopped, including the calls of same-env child runs at any depth. A `delegated call` here and below is a WM-path call only.
+  - Result: `{ "result": <json result object>, "returnCode": 0|1, "subtreeStopped": boolean }` — `subtreeStopped` is true iff every delegated call of the run ended stopped, including the calls of same-env child runs at any depth. A `delegated call` here and below is a WM-path call only. For a separate-partial-type child the result also carries `"separate_partial_type": true` and `result` holds the slot's decided final json.
   - Runs the action at project scope (all env-runners of the ER's own project). WM enforces `OrchestrationPolicy.max_recursion_depth` before dispatching.
   - Streamed delivery: when `partialResultToken` is present, the WM allocates a
     fresh child token for the child runner and translates each matching
@@ -412,7 +438,12 @@ span across processes.
     stringified `json` result object: the WM strips the child's per-format
     wrapper (`{"json": {...}}`), so a streamed partial and the direct-final
     fallback have the same shape, which the parent ER structures into the child's
-    result type. Other result formats are not forwarded. The streamed reply carries
+    result type. Other result formats are not forwarded. For a separate-partial-type
+    child each relayed value is `{"separatePartialType": true, "json": {...}}` instead,
+    and the reply's `result` holds the slot's decided final json (or `{}` only when
+    the slot has no value — but that run fails). A bare value for a separate-type
+    child reference, or a marked envelope for a result-typed reference, fails the
+    parent's iteration. The streamed reply carries
     completion metadata (`returnCode`, with no result data). When no partial
     arrived, the WM emits the direct-final fallback notification on the parent
     token before completion. Per-call forwarding state (the parent-token map
@@ -629,7 +660,8 @@ span across processes.
   - `value` is a JSON string produced by the ER from a partial run result.
   - When `$/progress` is used to deliver results, the final `actions/run` or
     `actions/runHandlers` response must have `status: "streamed"` and empty
-    `result_by_format`. See result (streamed) entries above.
+    `result_by_format`. See result (streamed) entries above. (Separate-partial-type
+    runs instead reply with `"separatePartialType": true` and a `finalOutcome`.)
   - Delegated progress (WM → parent ER): when a delegated call carries a
     `progressToken` (see `finecode/runActionInProject` above), the WM forwards
     the child run's progress values on the parent's token. `value` is the
@@ -700,8 +732,12 @@ Execution:
    result to the caller.
 4. `resultFormats` is passed only in the final segment's options — earlier
    segments return `resultByFormat: {}` to avoid unnecessary serialization.
+   Every segment of a separate-partial-type run instead gets all requested
+   formats (plus `json`), and the WM decides the slot from the replies: the
+   first stop ends the run, otherwise the last reply decides.
 5. WM assembles the final response from the last segment's `result` and
-   `resultByFormat`.
+   `resultByFormat`. For a separate-partial-type run the response is the
+   decided slot instead, and no `actions/mergeResults` call is made.
 
 ### Concurrent mode
 
@@ -717,10 +753,15 @@ Execution:
 
 1. WM dispatches `actions/runHandlers` to all env groups in parallel, all with
    `previousResult: null` and `previousContext: null` — parallel groups have no
-   linear context chain to thread.
+   linear context chain to thread. Every group of a separate-partial-type run is
+   additionally asked for `json` besides the requested formats.
 2. WM collects all `result` objects from the parallel calls.
 3. WM calls `actions/mergeResults` on any available ER for the action, passing
-   the collected `result` objects.
+   the collected `result` objects. Separate-partial-type slots instead apply the
+   stop/returned/none order over the per-env outcomes (one stop wins, two stops
+   fail, otherwise the returned values are used as is or joined in environment
+   order through `actions/mergeResults` on a running ER of one of the handler
+   envs) — no formatting `runHandlers` call.
 4. The merged result and its formatted representation form the final response.
 
 ### Single-env actions

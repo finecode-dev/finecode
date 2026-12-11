@@ -42,6 +42,9 @@ exists, open each workspace folder with the interpreter the
 FineCode](../docs/guides/developing-finecode.md#multiple-workspaces)), so every
 folder reaches its own server.
 
+The backends that may isolate a workspace are judged by one contract:
+see [Workspace isolation contract](../docs/guides/workspace-isolation-contract.md).
+
 ## Persistent WM server
 
 `FINECODE_WM_AUTOSTART=1` is set in `.env.example`, so `postStartCommand` runs
