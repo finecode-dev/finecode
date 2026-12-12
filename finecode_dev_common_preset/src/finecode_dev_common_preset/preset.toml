@@ -14,6 +14,9 @@ presets = [{ source = "fine_python_aksem" }]
 [tool.finecode.extra.lint_fix]
 presets = [{ source = "fine_lint_fix" }]
 
+[tool.finecode.extra.mutation]
+presets = [{ source = "fine_python_mutation_test" }]
+
 [[tool.finecode.action_handler]]
 source = "fine_python_pyrefly.PyreflyLintFilesHandler"
 config.python_version = "3.11"

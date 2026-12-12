@@ -1,0 +1,7 @@
+# app.crlfmod.x_add__mutmut_1: no tests
+--- app/crlfmod.py
++++ app/crlfmod.py
+@@ -1,2 +1,2 @@
+ def add(a, b):
+-    return a + b
++    return a - b

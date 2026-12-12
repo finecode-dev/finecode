@@ -25,6 +25,13 @@ format = ["fine_format~=0.1.0"]
 
 [dependency-groups]
 dev_workspace = ["finecode~=0.4.0", "finecode_dev_common_preset~=0.3.0"]
+# the same as 'testing', currently 'testing' cannot be included because it
+# is expanded to versioned groups like 'testing-cpython-3.14'
+mutation = [
+  "fine_audit_code~=0.1.0",
+  "fine_format~=0.1.0",
+  "fine_inspect_code~=0.1.0",
+]
 # The bridge handler's unit test imports it, so its optional deps must be present in
 # the env that runs the tests.
 testing = [

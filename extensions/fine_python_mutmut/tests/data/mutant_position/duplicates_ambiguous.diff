@@ -1,0 +1,11 @@
+# app.duplicates_ambiguous.x_total__mutmut_1: killed
+--- app/duplicates_ambiguous.py
++++ app/duplicates_ambiguous.py
+@@ -1,6 +1,6 @@
+ def total(xs):
+     acc = 0
+-    acc = acc + 1
++    acc = None
+     for v in xs:
+         acc = acc + v
+     acc = acc + 1

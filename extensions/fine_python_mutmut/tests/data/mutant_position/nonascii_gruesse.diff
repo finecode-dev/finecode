@@ -1,0 +1,9 @@
+# app.nonascii.x_grüße__mutmut_1: killed
+--- app/nonascii.py
++++ app/nonascii.py
+@@ -1,4 +1,4 @@
+ def grüße(name):
+     # begrüßung zusammenbauen
+-    text = "hallo " + name
++    text = None
+     return text

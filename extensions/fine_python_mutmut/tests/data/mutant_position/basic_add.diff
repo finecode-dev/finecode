@@ -1,0 +1,7 @@
+# app.basic.x_add__mutmut_1: killed
+--- app/basic.py
++++ app/basic.py
+@@ -1,2 +1,2 @@
+ def add(a, b):
+-    return a + b
++    return a - b

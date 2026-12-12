@@ -1,0 +1,7 @@
+# app.methods.xǁCalculatorǁbump__mutmut_1: killed
+--- app/methods.py
++++ app/methods.py
+@@ -1,2 +1,2 @@
+ def bump(self, delta):
+-    return self.base + delta
++    return self.base - delta

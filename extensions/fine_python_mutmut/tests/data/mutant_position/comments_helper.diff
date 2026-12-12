@@ -1,0 +1,12 @@
+# app.comments.x_helper__mutmut_1: killed
+--- app/comments.py
++++ app/comments.py
+@@ -3,7 +3,7 @@
+ 
+ def helper(x):
+     # inner comment describing the computation
+-    result = x * 2 + 1
++    result = None
+     return result
+ 
+ 

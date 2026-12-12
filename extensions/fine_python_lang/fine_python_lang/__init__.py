@@ -35,6 +35,9 @@ from fine_python_lang.lock_python_dependencies_action import (
     LockPythonDependenciesRunContext,
     LockPythonDependenciesRunPayload,
 )
+from fine_python_lang.run_python_mutation_tests_action import (
+    RunPythonMutationTestsAction,
+)
 from fine_python_lang.sync_python_interpreters_action import (
     SyncPythonInterpretersAction,
     SyncPythonInterpretersRunContext,
@@ -98,6 +101,7 @@ __all__ = [
     "LockPythonDependenciesAction",
     "LockPythonDependenciesRunContext",
     "LockPythonDependenciesRunPayload",
+    "RunPythonMutationTestsAction",
     "SyncPythonInterpretersAction",
     "SyncPythonInterpretersRunContext",
     "SyncPythonInterpretersRunPayload",

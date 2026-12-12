@@ -1,0 +1,10 @@
+[project]
+name = "victim"
+version = "0.1.0"
+requires-python = ">=3.11"
+
+[tool.mutmut]
+source_paths = ["app"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

@@ -1,0 +1,7 @@
+# app.insertion.x_add__mutmut_1: killed
+--- app/insertion.py
++++ app/insertion.py
+@@ -1,2 +1,3 @@
+ def add(a, b):
++    logged = True
+     return a + b

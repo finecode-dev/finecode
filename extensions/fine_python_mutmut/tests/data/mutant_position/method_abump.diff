@@ -1,0 +1,7 @@
+# app.methods.xǁCalculatorǁabump__mutmut_1: no tests
+--- app/methods.py
++++ app/methods.py
+@@ -1,2 +1,2 @@
+ async def abump(self, delta):
+-    return self.base + delta
++    return self.base - delta

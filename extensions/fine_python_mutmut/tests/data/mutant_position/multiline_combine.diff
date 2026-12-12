@@ -1,0 +1,12 @@
+# app.multiline.x_combine__mutmut_1: killed
+--- app/multiline.py
++++ app/multiline.py
+@@ -1,7 +1,3 @@
+ def combine(a, b, c):
+-    total = (
+-        a
+-        + b
+-        + c
+-    )
++    total = None
+     return total

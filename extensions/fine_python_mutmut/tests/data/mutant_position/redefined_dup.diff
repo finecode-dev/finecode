@@ -1,0 +1,7 @@
+# app.redefined.x_dup__mutmut_1: killed
+--- app/redefined.py
++++ app/redefined.py
+@@ -1,2 +1,2 @@
+ def dup(x):
+-    return x + 2
++    return x - 2

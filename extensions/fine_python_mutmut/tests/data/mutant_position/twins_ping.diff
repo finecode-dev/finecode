@@ -1,0 +1,7 @@
+# app.twins.xǁAlphaǁping__mutmut_1: killed
+--- app/twins.py
++++ app/twins.py
+@@ -1,2 +1,2 @@
+ def ping(self, n):
+-    return n + 1
++    return n - 1

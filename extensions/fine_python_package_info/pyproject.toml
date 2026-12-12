@@ -23,6 +23,9 @@ fine_python_package_info = "fine_python_package_info.activator:Activator"
 [dependency-groups]
 dev_workspace = ["finecode~=0.4.0", "finecode_dev_common_preset~=0.3.0"]
 testing = ["finecode~=0.4.0a0", "finecode_httpclient~=0.1.0"]
+# the same as 'testing', currently 'testing' cannot be included because it
+# is expanded to versioned groups like 'testing-cpython-3.14'
+mutation = ["finecode~=0.4.0a0", "finecode_httpclient~=0.1.0"]
 
 [tool.finecode]
 presets = [{ source = "finecode_dev_common_preset" }]

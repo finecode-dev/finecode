@@ -1,0 +1,11 @@
+# app.duplicates.x_total__mutmut_3: killed
+--- app/duplicates.py
++++ app/duplicates.py
+@@ -1,6 +1,6 @@
+ def total(xs):
+     acc = 0
+-    acc = acc + 1
++    acc = None
+     for v in xs:
+         acc = acc + v
+     acc = acc + 1

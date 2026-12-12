@@ -1,0 +1,43 @@
+# `fine_python_src_artifacts` provides the language grouping the mutation
+# dispatcher routes files through.
+[tool.finecode]
+presets = [{ source = "fine_python_src_artifacts" }]
+
+# Opt-in entry point: fans out to every registered language subaction and
+# merges the results. With no subaction registered the run fails naming
+# `run_mutation_tests` instead of returning an empty result.
+[tool.finecode.action.run_mutation_tests]
+source = "fine_test.RunMutationTestsAction"
+handlers = [
+  { name = "dispatch", source = "fine_test.RunMutationTestsDispatchHandler", env = "dev_no_runtime", dependencies = [
+    "fine_test~=0.1.0",
+  ] },
+]
+
+# Python subaction behind the dispatcher.
+[tool.finecode.action.run_python_mutation_tests]
+source = "fine_python_lang.RunPythonMutationTestsAction"
+handlers = [
+  { name = "mutmut", source = "fine_python_mutmut.MutmutRunMutationTestsHandler", env = "mutation", dependencies = [
+    "fine_python_mutmut~=0.1.0",
+  ] },
+]
+
+# Run every collected async test via pytest-asyncio without requiring each
+# consumer project to declare `@pytest.mark.asyncio` or an ini/CLI option —
+# the same options `run_tests` uses (see `fine_python_test`'s preset).
+[[tool.finecode.action_handler]]
+source = "fine_python_mutmut.MutmutRunMutationTestsHandler"
+config.addopts = ["--asyncio-mode=auto"]
+
+# Pin the pytest the `mutation` env installs to the same range `run_tests`
+# uses, so mutmut drives the test suite with the same runner.
+[tool.finecode.extension.fine_python_mutmut]
+dependencies_override = ["pytest==9.0.*"]
+
+# the mutmut handler runs the project's test suite against a copy
+# of its sources, so the `mutation` env installs the project editable from
+# its own directory. The env runs a single interpreter: no `interpreters`
+# entry, and it is not part of the `sync_python_interpreters` axis.
+[tool.finecode.env.mutation]
+install_project = true

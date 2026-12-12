@@ -1,0 +1,7 @@
+# app.comments.x_after_stray__mutmut_1: killed
+--- app/comments.py
++++ app/comments.py
+@@ -1,2 +1,2 @@
+ def after_stray(y):
+-    return y + 1
++    return y - 1
