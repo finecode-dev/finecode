@@ -1,6 +1,6 @@
 [project]
 name = "finecode_jsonrpc"
-version = "0.1.1"
+version = "0.1.2"
 description = "JSON-RPC client implementation for FineCode"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -8,7 +8,6 @@ authors = [{ name = "Vladyslav Hnatiuk", email = "aders1234@gmail.com" }]
 dependencies = [
   "cattrs==26.1.*",
   "culsans==0.11.*",
-  "finecode_extension_api~=0.6.0",
   "loguru==0.7.*",
   "psutil==7.2.*",
   "typing-extensions (>=4.12.2,<5.0.0)",
@@ -37,7 +36,12 @@ id = "jsonrpc-backend-neutral"
 name = "jsonrpc stays backend-neutral: no OTel or process imports"
 type = "forbidden"
 source_modules = ["finecode_jsonrpc"]
-forbidden_modules = ["opentelemetry", "finecode", "finecode_extension_runner"]
+forbidden_modules = [
+  "opentelemetry",
+  "finecode",
+  "finecode_extension_runner",
+  "finecode_extension_api"
+]
 
 [tool.setuptools.package-dir]
 "" = "src"

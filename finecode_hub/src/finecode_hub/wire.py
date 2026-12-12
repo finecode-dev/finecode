@@ -1,0 +1,600 @@
+"""Parse wire JSON into in-process values and serialize them back."""
+
+from __future__ import annotations
+
+import collections.abc
+import typing
+
+from finecode_jsonrpc import JsonObject, JsonValue
+
+from . import model
+from .api_types import (
+    AnsweredCallResult,
+    ApiVersion,
+    CallParams,
+    FinishedEvent,
+    HandshakeParams,
+    HandshakeResult,
+    InstallRef,
+    OperationInfo,
+    OperationScope,
+    OperationState,
+    OperationStatus,
+    Outcome,
+    OutcomeStatus,
+    Overview,
+    ProductView,
+    ProgressEvent,
+    StartedCallResult,
+    Target,
+)
+from .errors import Concerns, HubRefusal
+
+
+class WireError(Exception):
+    """A received message does not parse; the text names the field."""
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _require_object(value: object, field: str) -> JsonObject:
+    if not isinstance(value, dict):
+        raise WireError(f"Bad {field}: expected an object")
+    return typing.cast(JsonObject, value)
+
+
+def _require_str(value: object, field: str) -> str:
+    if not isinstance(value, str):
+        raise WireError(f"Bad {field}: expected a string")
+    return value
+
+
+def _require_bool(value: object, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise WireError(f"Bad {field}: expected a boolean")
+    return value
+
+
+def _require_int(value: object, field: str) -> int:
+    if not _is_int(value):
+        raise WireError(f"Bad {field}: expected an integer")
+    return typing.cast(int, value)
+
+
+def _optional_str(value: object, field: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise WireError(f"Bad {field}: expected a string or null")
+    return value
+
+
+def _parse_api_version(value: object, field: str) -> model.ApiVersion:
+    data = _require_object(value, field)
+    major = data.get("major")
+    minor = data.get("minor")
+    if not _is_int(major):
+        raise WireError(f"Bad {field}.major: expected an integer")
+    if not _is_int(minor):
+        raise WireError(f"Bad {field}.minor: expected an integer")
+    return model.ApiVersion(
+        major=typing.cast(int, major), minor=typing.cast(int, minor)
+    )
+
+
+def _api_version_to_wire(version: model.ApiVersion) -> ApiVersion:
+    return {"major": version.major, "minor": version.minor}
+
+
+def _parse_install_ref(value: object, field: str) -> model.InstallRef:
+    data = _require_object(value, field)
+    ident = data.get("id")
+    prefix = data.get("prefix")
+    command = data.get("command")
+    socket = data.get("socket")
+    if not isinstance(ident, str):
+        raise WireError(f"Bad {field}.id: expected a string")
+    if prefix is not None and not isinstance(prefix, str):
+        raise WireError(f"Bad {field}.prefix: expected a string or null")
+    if command is not None and not isinstance(command, str):
+        raise WireError(f"Bad {field}.command: expected a string or null")
+    if socket is not None and not isinstance(socket, str):
+        raise WireError(f"Bad {field}.socket: expected a string or null")
+    return model.InstallRef(
+        id=ident,
+        prefix=prefix,
+        command=command,
+        socket=socket,
+    )
+
+
+def _install_ref_to_wire(ref: model.InstallRef) -> InstallRef:
+    return {
+        "id": ref.id,
+        "prefix": ref.prefix,
+        "command": ref.command,
+        "socket": ref.socket,
+    }
+
+
+def _parse_concerns(value: object, field: str) -> Concerns:
+    data = _require_object(value, field)
+    parsed = HubRefusal.from_wire(
+        {"reason": "record-unreadable", "message": "m", "concerns": data}
+    )
+    if parsed is None:
+        raise WireError(f"Bad {field}: expected a concerns object")
+    return parsed.concerns
+
+
+def _parse_target(value: object, field: str) -> model.Target:
+    data = _require_object(value, field)
+    if "product" not in data or "workspace" not in data:
+        raise WireError(f"Bad {field}: expected product and workspace")
+    product = data.get("product")
+    workspace = data.get("workspace")
+    if product is not None and not isinstance(product, str):
+        raise WireError(f"Bad {field}.product: expected a string or null")
+    if workspace is not None and not isinstance(workspace, str):
+        raise WireError(f"Bad {field}.workspace: expected a string or null")
+    return model.Target(
+        product=product,
+        workspace=workspace,
+    )
+
+
+def _target_to_wire(target: model.Target) -> Target:
+    return {"product": target.product, "workspace": target.workspace}
+
+
+def parse_handshake(data: JsonObject) -> model.Handshake:
+    if not isinstance(data, dict):
+        raise WireError("Bad handshake params: expected an object")
+    if "apiVersion" not in data or "client" not in data or "clientRelease" not in data:
+        raise WireError("Bad handshake params: missing a required key")
+    api_version = _parse_api_version(data.get("apiVersion"), "apiVersion")
+    client = _require_str(data.get("client"), "client")
+    client_release = _require_str(data.get("clientRelease"), "clientRelease")
+    return model.Handshake(
+        api_version=api_version, client=client, client_release=client_release
+    )
+
+
+def parse_call_request(data: JsonObject) -> model.CallRequest:
+    if not isinstance(data, dict):
+        raise WireError("Bad call params: expected an object")
+    if "operation" not in data or "target" not in data:
+        raise WireError("Bad call params: missing a required key")
+    operation = _require_str(data.get("operation"), "operation")
+    target_raw = data.get("target")
+    if not isinstance(target_raw, dict):
+        raise WireError("Bad call params: target is not an object")
+    params_raw = data.get("params", {})
+    if not isinstance(params_raw, dict):
+        raise WireError("Bad call params: params is not an object")
+    subscribe_raw = data.get("subscribe", False)
+    if not isinstance(subscribe_raw, bool):
+        raise WireError("Bad call params: subscribe is not a boolean")
+    return model.CallRequest(
+        operation=operation,
+        target=typing.cast(JsonObject, dict(target_raw)),
+        params=typing.cast(JsonObject, dict(params_raw)),
+        subscribe=subscribe_raw,
+    )
+
+
+def parse_operation_ref(data: JsonObject) -> str:
+    if not isinstance(data, dict):
+        raise WireError("Bad subscribe params: expected an object")
+    if "operationId" not in data:
+        raise WireError("Bad subscribe params: missing operationId")
+    return _require_str(data.get("operationId"), "operationId")
+
+
+def parse_replace(data: JsonObject) -> str:
+    if not isinstance(data, dict):
+        raise WireError("Bad replace params: expected an object")
+    if "release" not in data:
+        raise WireError("Bad replace params: missing release")
+    return _require_str(data.get("release"), "release")
+
+
+def parse_handshake_reply(data: JsonObject) -> model.HandshakeReply:
+    if not isinstance(data, dict):
+        raise WireError("Bad handshake result: expected an object")
+    if "apiVersion" not in data or "release" not in data or "install" not in data:
+        raise WireError("Bad handshake result: missing a required key")
+    api_version = _parse_api_version(data.get("apiVersion"), "apiVersion")
+    release = _require_str(data.get("release"), "release")
+    install = _parse_install_ref(data.get("install"), "install")
+    return model.HandshakeReply(
+        api_version=api_version, release=release, install=install
+    )
+
+
+def parse_call_result(data: JsonObject) -> model.CallResult:
+    if not isinstance(data, dict):
+        raise WireError("Bad call result: expected an object")
+    kind = data.get("kind")
+    if kind == "started":
+        if "operationId" not in data:
+            raise WireError("Bad call result: missing operationId")
+        return model.Started(
+            operation_id=_require_str(data.get("operationId"), "operationId")
+        )
+    if kind == "answered":
+        if "result" not in data:
+            raise WireError("Bad call result: missing result")
+        result = data.get("result")
+        if not isinstance(result, dict):
+            raise WireError("Bad call result: result is not an object")
+        return model.Answered(result=typing.cast(JsonObject, result))
+    raise WireError("Bad call result: unknown kind")
+
+
+def _parse_scope(value: object, field: str) -> OperationScope:
+    if not isinstance(value, str):
+        raise WireError(f"Bad {field}: expected a string")
+    try:
+        return OperationScope(value)
+    except ValueError:
+        raise WireError(f"Bad {field}: unknown scope") from None
+
+
+def _parse_operation_status(value: object, field: str) -> OperationStatus:
+    if not isinstance(value, str):
+        raise WireError(f"Bad {field}: expected a string")
+    try:
+        return OperationStatus(value)
+    except ValueError:
+        raise WireError(f"Bad {field}: unknown status") from None
+
+
+def _parse_outcome_status(value: object, field: str) -> OutcomeStatus:
+    if not isinstance(value, str):
+        raise WireError(f"Bad {field}: expected a string")
+    try:
+        return OutcomeStatus(value)
+    except ValueError:
+        raise WireError(f"Bad {field}: unknown status") from None
+
+
+def parse_progress_event(data: JsonObject) -> model.ProgressEvent:
+    if not isinstance(data, dict):
+        raise WireError("Bad progress event: expected an object")
+    for key in ("operationId", "seq", "message", "data"):
+        if key not in data:
+            raise WireError(f"Bad progress event: missing {key}")
+    operation_id = _require_str(data.get("operationId"), "operationId")
+    seq = _require_int(data.get("seq"), "seq")
+    message = _require_str(data.get("message"), "message")
+    raw_data = data.get("data")
+    if raw_data is not None and not isinstance(raw_data, dict):
+        raise WireError("Bad progress event: data is not an object or null")
+    return model.ProgressEvent(
+        operation_id=operation_id,
+        seq=seq,
+        message=message,
+        data=typing.cast(JsonObject | None, raw_data),
+    )
+
+
+def _parse_outcome(data: object, field: str) -> model.Outcome:
+    item = _require_object(data, field)
+    for key in (
+        "operationId",
+        "operation",
+        "target",
+        "status",
+        "reason",
+        "concerns",
+        "result",
+        "startedAt",
+        "endedAt",
+    ):
+        if key not in item:
+            raise WireError(f"Bad {field}: missing {key}")
+    operation_id = _require_str(item.get("operationId"), f"{field}.operationId")
+    operation = _require_str(item.get("operation"), f"{field}.operation")
+    target = _parse_target(item.get("target"), f"{field}.target")
+    status = _parse_outcome_status(item.get("status"), f"{field}.status")
+    reason = _optional_str(item.get("reason"), f"{field}.reason")
+    concerns = _parse_concerns(item.get("concerns"), f"{field}.concerns")
+    result_raw = item.get("result")
+    if result_raw is not None and not isinstance(result_raw, dict):
+        raise WireError(f"Bad {field}.result: expected an object or null")
+    started_at = _require_str(item.get("startedAt"), f"{field}.startedAt")
+    ended_at = _require_str(item.get("endedAt"), f"{field}.endedAt")
+    return model.Outcome(
+        operation_id=operation_id,
+        operation=operation,
+        target=target,
+        status=status,
+        reason=reason,
+        concerns=concerns,
+        result=typing.cast(JsonObject | None, result_raw),
+        started_at=started_at,
+        ended_at=ended_at,
+    )
+
+
+def parse_operation_state(data: JsonObject) -> model.OperationState:
+    if not isinstance(data, dict):
+        raise WireError("Bad operation state: expected an object")
+    for key in (
+        "operationId",
+        "operation",
+        "target",
+        "install",
+        "release",
+        "status",
+        "startedAt",
+        "lastProgress",
+        "interruptedReason",
+    ):
+        if key not in data:
+            raise WireError(f"Bad operation state: missing {key}")
+    operation_id = _require_str(data.get("operationId"), "operationId")
+    operation = _require_str(data.get("operation"), "operation")
+    target = _parse_target(data.get("target"), "target")
+    install = _require_str(data.get("install"), "install")
+    release = _require_str(data.get("release"), "release")
+    status = _parse_operation_status(data.get("status"), "status")
+    started_at = _require_str(data.get("startedAt"), "startedAt")
+    raw_progress = data.get("lastProgress")
+    last_progress: model.ProgressEvent | None = None
+    if raw_progress is not None:
+        if not isinstance(raw_progress, dict):
+            raise WireError("Bad operation state: lastProgress is not an object")
+        last_progress = parse_progress_event(typing.cast(JsonObject, raw_progress))
+    interrupted_reason = _optional_str(
+        data.get("interruptedReason"), "interruptedReason"
+    )
+    return model.OperationState(
+        operation_id=operation_id,
+        operation=operation,
+        target=target,
+        install=install,
+        release=release,
+        status=status,
+        started_at=started_at,
+        last_progress=last_progress,
+        interrupted_reason=interrupted_reason,
+    )
+
+
+def parse_finished_event(data: JsonObject) -> model.FinishedEvent:
+    if not isinstance(data, dict):
+        raise WireError("Bad finished event: expected an object")
+    if "operationId" not in data or "outcome" not in data:
+        raise WireError("Bad finished event: missing a required key")
+    operation_id = _require_str(data.get("operationId"), "operationId")
+    outcome = _parse_outcome(data.get("outcome"), "outcome")
+    return model.FinishedEvent(operation_id=operation_id, outcome=outcome)
+
+
+def parse_operation_list(data: JsonObject) -> tuple[model.OperationInfo, ...]:
+    if not isinstance(data, dict):
+        raise WireError("Bad operation list: expected an object")
+    raw = data.get("operations")
+    if not isinstance(raw, list):
+        raise WireError("Bad operation list: operations is not a list")
+    infos: list[model.OperationInfo] = []
+    for entry in raw:
+        try:
+            if not isinstance(entry, dict):
+                continue
+            if "name" not in entry or "scope" not in entry:
+                continue
+            name = entry.get("name")
+            if not isinstance(name, str):
+                continue
+            scope = _parse_scope(entry.get("scope"), "scope")
+        except WireError:
+            continue
+        infos.append(model.OperationInfo(name=name, scope=scope))
+    return tuple(infos)
+
+
+def _parse_product_view(data: object) -> model.ProductView:
+    item = _require_object(data, "product")
+    if "name" not in item or "owner" not in item or "ownedHere" not in item:
+        raise WireError("Bad product: missing a required key")
+    name = _require_str(item.get("name"), "product.name")
+    owner = _parse_install_ref(item.get("owner"), "product.owner")
+    owned_here = item.get("ownedHere")
+    if not isinstance(owned_here, bool):
+        raise WireError("Bad product: ownedHere is not a boolean")
+    supported: str | None = None
+    if "supportedHubVersions" in item:
+        supported_raw = item.get("supportedHubVersions")
+        if supported_raw is not None and not isinstance(supported_raw, str):
+            raise WireError("Bad product: supportedHubVersions is not a string")
+        supported = supported_raw
+    return model.ProductView(
+        name=name,
+        owner=owner,
+        owned_here=owned_here,
+        supported_hub_versions=supported,
+    )
+
+
+def parse_overview(data: JsonObject) -> model.Overview:
+    if not isinstance(data, dict):
+        raise WireError("Bad status result: expected an object")
+    for key in (
+        "install",
+        "release",
+        "apiVersion",
+        "products",
+        "operations",
+        "outcomes",
+        "recordProblems",
+    ):
+        if key not in data:
+            raise WireError(f"Bad status result: missing {key}")
+    install = _parse_install_ref(data.get("install"), "install")
+    release = _require_str(data.get("release"), "release")
+    api_version = _parse_api_version(data.get("apiVersion"), "apiVersion")
+    raw_products = data.get("products")
+    raw_operations = data.get("operations")
+    raw_outcomes = data.get("outcomes")
+    raw_problems = data.get("recordProblems")
+    if not isinstance(raw_products, list):
+        raise WireError("Bad status result: products is not a list")
+    if not isinstance(raw_operations, list):
+        raise WireError("Bad status result: operations is not a list")
+    if not isinstance(raw_outcomes, list):
+        raise WireError("Bad status result: outcomes is not a list")
+    if not isinstance(raw_problems, list):
+        raise WireError("Bad status result: recordProblems is not a list")
+    products: list[model.ProductView] = []
+    for entry in raw_products:
+        try:
+            products.append(_parse_product_view(entry))
+        except WireError:
+            continue
+    operations: list[model.OperationState] = []
+    for entry in raw_operations:
+        try:
+            if not isinstance(entry, dict):
+                continue
+            operations.append(parse_operation_state(typing.cast(JsonObject, entry)))
+        except WireError:
+            continue
+    outcomes: list[model.Outcome] = []
+    for entry in raw_outcomes:
+        try:
+            outcomes.append(_parse_outcome(entry, "outcome"))
+        except WireError:
+            continue
+    problems: list[HubRefusal] = []
+    for entry in raw_problems:
+        refusal = HubRefusal.from_wire(typing.cast(JsonValue, entry))
+        if refusal is None:
+            continue
+        problems.append(refusal)
+    return model.Overview(
+        install=install,
+        release=release,
+        api_version=api_version,
+        products=tuple(products),
+        operations=tuple(operations),
+        outcomes=tuple(outcomes),
+        record_problems=tuple(problems),
+    )
+
+
+def handshake_to_wire(value: model.Handshake) -> HandshakeParams:
+    return {
+        "apiVersion": _api_version_to_wire(value.api_version),
+        "client": value.client,
+        "clientRelease": value.client_release,
+    }
+
+
+def handshake_reply_to_wire(value: model.HandshakeReply) -> HandshakeResult:
+    return {
+        "apiVersion": _api_version_to_wire(value.api_version),
+        "release": value.release,
+        "install": _install_ref_to_wire(value.install),
+    }
+
+
+def call_request_to_wire(value: model.CallRequest) -> CallParams:
+    return {
+        "operation": value.operation,
+        # The target stays unchecked JSON until the server looks up the operation;
+        # the server refuses a mistyped one with invalid-target.
+        "target": typing.cast(Target, value.target),
+        "params": value.params,
+        "subscribe": value.subscribe,
+    }
+
+
+def call_result_to_wire(
+    value: model.CallResult,
+) -> StartedCallResult | AnsweredCallResult:
+    if isinstance(value, model.Started):
+        return {"kind": "started", "operationId": value.operation_id}
+    return {"kind": "answered", "result": value.result}
+
+
+def operation_info_to_wire(value: model.OperationInfo) -> OperationInfo:
+    return {"name": value.name, "scope": value.scope}
+
+
+def progress_event_to_wire(value: model.ProgressEvent) -> ProgressEvent:
+    return {
+        "operationId": value.operation_id,
+        "seq": value.seq,
+        "message": value.message,
+        "data": value.data,
+    }
+
+
+def operation_state_to_wire(value: model.OperationState) -> OperationState:
+    last: ProgressEvent | None = None
+    if value.last_progress is not None:
+        last = progress_event_to_wire(value.last_progress)
+    return {
+        "operationId": value.operation_id,
+        "operation": value.operation,
+        "target": _target_to_wire(value.target),
+        "install": value.install,
+        "release": value.release,
+        "status": value.status,
+        "startedAt": value.started_at,
+        "lastProgress": last,
+        "interruptedReason": value.interrupted_reason,
+    }
+
+
+def outcome_to_wire(value: model.Outcome) -> Outcome:
+    return {
+        "operationId": value.operation_id,
+        "operation": value.operation,
+        "target": _target_to_wire(value.target),
+        "status": value.status,
+        "reason": value.reason,
+        "concerns": value.concerns,
+        "result": value.result,
+        "startedAt": value.started_at,
+        "endedAt": value.ended_at,
+    }
+
+
+def finished_event_to_wire(value: model.FinishedEvent) -> FinishedEvent:
+    return {
+        "operationId": value.operation_id,
+        "outcome": outcome_to_wire(value.outcome),
+    }
+
+
+def overview_to_wire(value: model.Overview) -> Overview:
+    products: list[ProductView] = []
+    for entry in value.products:
+        view: ProductView = {
+            "name": entry.name,
+            "owner": _install_ref_to_wire(entry.owner),
+            "ownedHere": entry.owned_here,
+        }
+        if entry.owned_here:
+            view["supportedHubVersions"] = entry.supported_hub_versions
+        products.append(view)
+    return {
+        "install": _install_ref_to_wire(value.install),
+        "release": value.release,
+        "apiVersion": _api_version_to_wire(value.api_version),
+        "products": products,
+        "operations": [operation_state_to_wire(item) for item in value.operations],
+        "outcomes": [outcome_to_wire(item) for item in value.outcomes],
+        "recordProblems": [item.to_wire() for item in value.record_problems],
+    }
+
+
+def as_json(message: collections.abc.Mapping[str, object]) -> JsonObject:
+    """Hand a wire TypedDict to `finecode_jsonrpc` as a JSON object."""
+    return typing.cast(JsonObject, message)

@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import collections.abc
 import contextlib
+import dataclasses
+import enum
 import json
 import re
 import sys
@@ -31,6 +33,37 @@ from .tracing import (
 CONTENT_LENGTH_PATTERN = re.compile(rb"^Content-Length: (\d+)\r\n$")
 CHARSET = "utf-8"
 CONTENT_TYPE = "application/vscode-jsonrpc"
+
+# How long a stopping transport waits for its writer to flush queued bytes
+# before dropping the connection. Without a bound, a peer that never reads
+# would hold server shutdown open forever.
+_WRITE_FLUSH_TIMEOUT_S = 5.0
+
+
+class InvalidFrameKind(enum.StrEnum):
+    """Wire-visible classes of malformed or over-bound incoming frames."""
+
+    FRAME_TOO_LARGE = "frame-too-large"
+    NOT_UTF8 = "not-utf8"
+    NOT_JSON = "not-json"
+    NOT_OBJECT = "not-object"
+    QUEUE_FULL = "queue-full"
+
+
+@dataclasses.dataclass(frozen=True)
+class TransportLimits:
+    """Bounds a limited transport applies to incoming and outgoing frames."""
+
+    max_frame_bytes: int
+    max_queued_bytes: int
+
+
+@dataclasses.dataclass(frozen=True)
+class InvalidFrame:
+    """A rejected incoming frame, or a dropped outgoing queue."""
+
+    kind: InvalidFrameKind
+    declared_length: int | None
 
 
 class ServerStdioTransport:
@@ -378,13 +411,19 @@ class ServerStdioTransport:
             pass
 
 
-class TcpServerTransport:
-    """Server-side transport wrapping a TCP connection accepted by asyncio.start_server.
+class StreamServerTransport:
+    """Server-side transport wrapping a stream connection accepted by a server.
+
+    With ``limits=None`` this behaves in this way:
+    frames are read without a size bound and the outgoing queue is unbounded.
+    With limits set, oversized or malformed frames are reported through
+    :meth:`on_invalid_frame`, and an outgoing queue that would grow past
+    ``max_queued_bytes`` is dropped and the transport stops.
 
     Usage::
 
         async def handle_connection(reader, writer):
-            transport = TcpServerTransport(reader, writer)
+            transport = StreamServerTransport(reader, writer)
             transport.on_message(...)
             await transport.start()
             # transport runs until stop() or client disconnects
@@ -395,6 +434,8 @@ class TcpServerTransport:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         readable_id: str = "",
+        *,
+        limits: TransportLimits | None = None,
     ) -> None:
         self._reader = reader
         self._writer = writer
@@ -420,6 +461,16 @@ class TcpServerTransport:
         ) = None
         self._tasks: list[asyncio.Task[typing.Any]] = []
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._read_task: asyncio.Task[typing.Any] | None = None
+        self._write_task: asyncio.Task[typing.Any] | None = None
+        self._limits = limits
+        self._queued_bytes = 0
+        self._queue_failed = False
+        self._fail_tasks: set[asyncio.Task[None]] = set()
+        self._on_invalid_frame: (
+            collections.abc.Callable[[InvalidFrame], collections.abc.Awaitable[None]]
+            | None
+        ) = None
 
     # ------------------------------------------------------------------
     # Configuration
@@ -452,44 +503,72 @@ class TcpServerTransport:
     ) -> None:
         self._on_exit = handler
 
+    def on_invalid_frame(
+        self,
+        handler: collections.abc.Callable[
+            [InvalidFrame], collections.abc.Awaitable[None]
+        ],
+    ) -> None:
+        """Register the handler for rejected frames (only used with limits)."""
+        self._on_invalid_frame = handler
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
-        self._tasks.append(
-            asyncio.create_task(
-                self._read_messages(self._reader),
-                name=f"tcp_read_messages|{self._readable_id}",
-            )
+        self._read_task = asyncio.create_task(
+            self._read_messages(self._reader),
+            name=f"tcp_read_messages|{self._readable_id}",
         )
-        self._tasks.append(
-            asyncio.create_task(
-                self._write_messages(self._writer),
-                name=f"tcp_write_messages|{self._readable_id}",
-            )
+        self._write_task = asyncio.create_task(
+            self._write_messages(self._writer),
+            name=f"tcp_write_messages|{self._readable_id}",
         )
+        self._tasks = [self._read_task, self._write_task]
 
-    async def stop(self) -> None:
-        if self._stop_event.is_set():
+    async def stop(self, *, flush: bool = True) -> None:
+        if self._stop_event.is_set() and not self._tasks:
             return
 
         self._stop_event.set()
-        await self._out_queue.put(None)
+        self._out_queue.put_nowait(None)
 
+        current = asyncio.current_task()
+        write_task = self._write_task
+        if not flush:
+            write_task = None
         for task in self._tasks:
-            if not task.done():
-                task.cancel()
+            if task is current or task is write_task or task.done():
+                continue
+            task.cancel()
 
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+        others = [task for task in self._tasks if task is not current]
+        if write_task is not None:
+            others = [task for task in others if task is not write_task]
+        if others:
+            await asyncio.gather(*others, return_exceptions=True)
+        if write_task is not None and not write_task.done():
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(write_task), _WRITE_FLUSH_TIMEOUT_S
+                )
+            except TimeoutError:
+                write_task.cancel()
+                await asyncio.gather(write_task, return_exceptions=True)
+            except asyncio.CancelledError:
+                write_task.cancel()
+                await asyncio.gather(write_task, return_exceptions=True)
+                raise
         self._tasks.clear()
+        self._read_task = None
+        self._write_task = None
 
         with contextlib.suppress(Exception):
             self._writer.close()
 
-        logger.debug(f"TcpServerTransport stopped | {self._readable_id}")
+        logger.debug(f"StreamServerTransport stopped | {self._readable_id}")
 
     # ------------------------------------------------------------------
     # Send (call from asyncio loop only — no thread-safe wrapper needed)
@@ -499,9 +578,12 @@ class TcpServerTransport:
         self, message: dict[str, typing.Any], *, hop: HopToken | None = None
     ) -> None:
         """Serialize *message* and enqueue for writing, tracking *hop* stages."""
+        # The Content-Length header counts bytes of the UTF-8 body. ``json.dumps``
+        # keeps its ``ensure_ascii=True`` default here, so the body is ASCII and
+        # the character count equals the byte count.
         body = json.dumps(message)
         header = (
-            f"Content-Length: {len(body)}\r\n"
+            f"Content-Length: {len(body.encode(CHARSET))}\r\n"
             f"Content-Type: {CONTENT_TYPE}; charset={CHARSET}\r\n\r\n"
         )
         data = (header + body).encode(CHARSET)
@@ -510,15 +592,73 @@ class TcpServerTransport:
         if hop is not None:
             self._hop_stage(hop, "submitted", capture_stage_time())
         if self._loop is not None and self._loop.is_running():
-            self._loop.call_soon_threadsafe(self._insert_frame, frame)
+            try:
+                on_loop = asyncio.get_running_loop() is self._loop
+            except RuntimeError:
+                on_loop = False
+            if on_loop:
+                self._insert_frame(frame)
+            else:
+                self._loop.call_soon_threadsafe(self._insert_frame, frame)
         else:
             self._insert_frame(frame)
 
     def _insert_frame(self, frame: OutgoingFrame) -> None:
         """Queue *frame*; runs on the loop so ``enqueued`` means inserted."""
+        if self._limits is not None:
+            if self._queue_failed or self._stop_event.is_set():
+                return
+            if self._queued_bytes + len(frame.data) > self._limits.max_queued_bytes:
+                self._queue_failed = True
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    logger.error(
+                        f"Outgoing queue full, transport stopping | {self._readable_id}"
+                    )
+                    self._drop_queue()
+                    return
+                fail_task = loop.create_task(self._fail_queue_full())
+                self._fail_tasks.add(fail_task)
+                fail_task.add_done_callback(self._fail_tasks.discard)
+                return
+            self._queued_bytes += len(frame.data)
         self._out_queue.put_nowait(frame)
         if frame.hop is not None:
             self._hop_stage(frame.hop, "enqueued", capture_stage_time())
+
+    async def _report_invalid(self, frame: InvalidFrame) -> None:
+        handler = self._on_invalid_frame
+        if handler is None:
+            logger.warning(f"Invalid frame {frame.kind.value} | {self._readable_id}")
+            return
+        try:
+            await handler(frame)
+        except Exception as exc:
+            logger.exception(
+                f"Error in invalid-frame handler | {self._readable_id}: {exc}"
+            )
+
+    def _drop_queue(self) -> None:
+        """Discard every queued frame, closing its hop as failed."""
+        while True:
+            try:
+                item = self._out_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if item is None:
+                continue
+            if item.hop is not None:
+                self._hop_stage(
+                    item.hop, "write_returned", capture_stage_time(), "failed"
+                )
+                self._hop_close(item.hop, "write_failed")
+        self._queued_bytes = 0
+
+    async def _fail_queue_full(self) -> None:
+        self._drop_queue()
+        await self._report_invalid(InvalidFrame(InvalidFrameKind.QUEUE_FULL, None))
+        await self.stop(flush=False)
 
     def _hop_stage(
         self,
@@ -552,6 +692,23 @@ class TcpServerTransport:
         except Exception as exc:
             logger.exception(f"Error in message handler | {self._readable_id}: {exc}")
 
+    async def _decode_limited_body(self, body: bytes) -> dict[str, typing.Any] | None:
+        """Decode one bounded body, reporting NOT_UTF8/NOT_JSON/NOT_OBJECT."""
+        try:
+            text = body.decode(CHARSET)
+        except UnicodeDecodeError:
+            await self._report_invalid(InvalidFrame(InvalidFrameKind.NOT_UTF8, None))
+            return None
+        try:
+            message = json.loads(text)
+        except json.JSONDecodeError:
+            await self._report_invalid(InvalidFrame(InvalidFrameKind.NOT_JSON, None))
+            return None
+        if not isinstance(message, dict):
+            await self._report_invalid(InvalidFrame(InvalidFrameKind.NOT_OBJECT, None))
+            return None
+        return message
+
     # ------------------------------------------------------------------
     # Internal tasks
     # ------------------------------------------------------------------
@@ -563,6 +720,8 @@ class TcpServerTransport:
                 item = await self._out_queue.get()
                 if item is None:
                     break
+                if self._limits is not None:
+                    self._queued_bytes = max(0, self._queued_bytes - len(item.data))
                 hop = item.hop
                 if hop is not None:
                     self._hop_stage(hop, "dequeued", capture_stage_time())
@@ -621,6 +780,17 @@ class TcpServerTransport:
                     match = CONTENT_LENGTH_PATTERN.fullmatch(header)
                     if match:
                         content_length = int(match.group(1))
+                        if (
+                            self._limits is not None
+                            and content_length > self._limits.max_frame_bytes
+                        ):
+                            await self._report_invalid(
+                                InvalidFrame(
+                                    InvalidFrameKind.FRAME_TOO_LARGE, content_length
+                                )
+                            )
+                            await self.stop()
+                            break
                     continue
 
                 if content_length and not header.strip():
@@ -641,15 +811,22 @@ class TcpServerTransport:
 
                     frame_read = capture_stage_time()
 
-                    try:
-                        message = json.loads(body)
-                    except json.JSONDecodeError as exc:
-                        logger.error(f"JSON parse error | {self._readable_id}: {exc}")
-                        continue
+                    if self._limits is not None:
+                        message = await self._decode_limited_body(body)
+                        if message is None:
+                            continue
+                    else:
+                        try:
+                            message = json.loads(body)
+                        except json.JSONDecodeError as exc:
+                            logger.error(
+                                f"JSON parse error | {self._readable_id}: {exc}"
+                            )
+                            continue
 
-                    if not isinstance(message, dict):
-                        logger.error(f"Expected dict message | {self._readable_id}")
-                        continue
+                        if not isinstance(message, dict):
+                            logger.error(f"Expected dict message | {self._readable_id}")
+                            continue
 
                     await self._dispatch_message(message, frame_read)
         except asyncio.CancelledError:
@@ -666,3 +843,24 @@ class TcpServerTransport:
                 await self._on_exit()
             except Exception as exc:
                 logger.exception(f"Error in exit handler | {self._readable_id}: {exc}")
+
+
+class TcpServerTransport(StreamServerTransport):
+    """Server-side transport wrapping a TCP connection accepted by asyncio.start_server.
+
+    Usage::
+
+        async def handle_connection(reader, writer):
+            transport = TcpServerTransport(reader, writer)
+            transport.on_message(...)
+            await transport.start()
+            # transport runs until stop() or client disconnects
+    """
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        readable_id: str = "",
+    ) -> None:
+        super().__init__(reader, writer, readable_id)

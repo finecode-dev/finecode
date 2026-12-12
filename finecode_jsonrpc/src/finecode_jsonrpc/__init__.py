@@ -16,9 +16,18 @@ from .client import (
     StartupTimeline,
 )
 from .error_codes import DEFAULT_REQUEST_CANCELLED as REQUEST_CANCELLED
+from .json_types import JsonObject, JsonValue
 from .jsonrpc_client import JsonRpcError
 from .jsonrpc_server import CancelNotice, JsonRpcHandlerError, JsonRpcServerSession
-from .server_transport import ServerStdioTransport, TcpServerTransport
+from .server_transport import (
+    InvalidFrame,
+    InvalidFrameKind,
+    ServerStdioTransport,
+    StreamServerTransport,
+    TcpServerTransport,
+    TransportLimits,
+)
+from .stream_client import ConnectionClosed, JsonRpcStreamConnection, connect_unix
 from .tracing import (
     CallerOutcome,
     HandlerOutcome,
@@ -32,6 +41,13 @@ from .tracing import (
     StageStatus,
     StageTime,
 )
+from .unix_server import (
+    SocketPathInUse,
+    SocketPathTooLong,
+    UnixServerError,
+    UnixServerHandle,
+    start_unix_server,
+)
 
 __all__ = [
     "AwaitReplyAfterCancel",
@@ -41,6 +57,7 @@ __all__ = [
     "REQUEST_CANCELLED",
     "BaseRunnerRequestException",
     "CallerOutcome",
+    "ConnectionClosed",
     "ErrorOnRequest",
     "HandlerOutcome",
     "HopCloseReason",
@@ -50,19 +67,32 @@ __all__ = [
     "HopToken",
     "IHopObserver",
     "ITracingHooks",
+    "InvalidFrame",
+    "InvalidFrameKind",
     "InvalidResponse",
+    "JsonObject",
     "JsonRpcClient",
     "JsonRpcError",
     "JsonRpcHandlerError",
     "JsonRpcServerSession",
+    "JsonRpcStreamConnection",
+    "JsonValue",
     "RequestCancelledError",
     "ResponseTimeout",
     "ServerExitedBeforePort",
     "ServerFailedToStart",
     "ServerStdioTransport",
     "ServerStoppedError",
+    "SocketPathInUse",
+    "SocketPathTooLong",
     "StageStatus",
     "StageTime",
     "StartupTimeline",
+    "StreamServerTransport",
     "TcpServerTransport",
+    "TransportLimits",
+    "UnixServerError",
+    "UnixServerHandle",
+    "connect_unix",
+    "start_unix_server",
 ]
