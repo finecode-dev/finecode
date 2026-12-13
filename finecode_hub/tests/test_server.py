@@ -120,7 +120,7 @@ async def _started_server(
     task = asyncio.get_running_loop().create_task(
         run_server(
             paths=paths,
-            catalogue=catalogue or release_catalogue(),
+            catalogue=catalogue or release_catalogue(paths),
             release=release,
             idle_grace_s=idle_grace_s,
         )
@@ -158,7 +158,11 @@ async def test_request_before_handshake_refused() -> None:
         )
         listed = await _read_frame(reader)
         assert listed["result"] == {
-            "operations": [{"name": "status", "scope": "query"}]
+            "operations": [
+                {"name": "status", "scope": "query"},
+                {"name": "propose_registration", "scope": "query"},
+                {"name": "propose_layout", "scope": "query"},
+            ]
         }
     finally:
         writer.close()
@@ -549,7 +553,11 @@ async def test_bad_params_answered_with_todays_messages() -> None:
         listed = await _read_frame(reader)
         assert listed["id"] == request_id
         assert listed["result"] == {
-            "operations": [{"name": "status", "scope": "query"}]
+            "operations": [
+                {"name": "status", "scope": "query"},
+                {"name": "propose_registration", "scope": "query"},
+                {"name": "propose_layout", "scope": "query"},
+            ]
         }
     finally:
         writer.close()

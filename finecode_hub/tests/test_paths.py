@@ -25,6 +25,13 @@ def _paths_at(state_dir: Path) -> HubPaths:
     )
 
 
+def test_repositories_dir_under_state_dir(tmp_path: Path) -> None:
+    assert (
+        _paths_at(tmp_path / "state").repositories_dir
+        == tmp_path / "state" / "repositories"
+    )
+
+
 def test_state_dir_from_passwd_not_home_or_xdg(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -110,3 +117,18 @@ def test_socket_path_too_long_refused(tmp_path: Path) -> None:
         install=InstallIdentity(id=install_id, prefix=tmp_path),
     )
     check_socket_path(short)
+
+
+def test_products_staging_and_proposals_dirs_are_under_the_state_directory(
+    tmp_path: Path,
+) -> None:
+    """Product, staging and proposal paths live under the state directory.
+
+    Each install keeps its products, staging list and proposal
+    repositories beside its other state, so one state directory holds
+    everything the Hub owns for every product it registered.
+    """
+    paths = _paths_at(tmp_path / "state")
+    assert paths.products_dir == tmp_path / "state" / "products"
+    assert paths.staging_dir == tmp_path / "state" / "staging"
+    assert paths.proposals_dir == tmp_path / "state" / "repositories" / "proposals"

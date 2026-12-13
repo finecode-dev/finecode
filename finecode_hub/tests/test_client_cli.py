@@ -69,7 +69,7 @@ def _serve_command(
 async def test_server_environment_holds_only_defined_keys() -> None:
     """A Hub-spawned server runs with exactly the defined environment."""
     from finecode_hub.client import ensure_server
-    from finecode_hub.server import server_environment
+    from finecode_hub.paths import server_environment
 
     paths = _paths_at(_short_state_dir("state"))
     os.environ["GIT_DIR"] = "/tmp/should-not-leak"

@@ -289,7 +289,9 @@ async def test_unreadable_registry_refuses_with_cause_status_still_lists(
     assert exc_info.value.concerns.get("path") == str(paths.registry_path)
     assert exc_info.value.concerns.get("cause") == "damaged"
 
-    status_engine = Engine(paths=paths, catalogue=release_catalogue(), release="0.1.0")
+    status_engine = Engine(
+        paths=paths, catalogue=release_catalogue(paths), release="0.1.0"
+    )
     status = await status_engine.call(_call("status"), subscriber=None)
     assert isinstance(status, Answered)
     problems = _result(status)["recordProblems"]
@@ -319,12 +321,24 @@ async def test_hub_config_naming_operation_refused(tmp_path: Path) -> None:
     read_hub_config(paths)
 
 
-async def test_release_catalogue_is_own_code_and_loads_no_extension() -> None:
-    assert release_catalogue().names() == ["status"]
+async def test_release_catalogue_is_own_code_and_loads_no_extension(
+    tmp_path: Path,
+) -> None:
+    paths = _paths_at(tmp_path / "state")
+    assert release_catalogue(paths).names() == [
+        "status",
+        "propose_registration",
+        "propose_layout",
+    ]
     script = (
         "import json, sys;"
         "import finecode_hub.engine, finecode_hub.catalogue;"
-        "names = finecode_hub.catalogue.release_catalogue().names();"
+        "import tempfile;"
+        "from pathlib import Path;"
+        "from finecode_hub.paths import HubPaths, InstallIdentity;"
+        "root = Path(tempfile.mkdtemp());"
+        "catalogue_paths = HubPaths(state_dir=root, install=InstallIdentity(id=chr(48) * 16, prefix=root));"
+        "names = finecode_hub.catalogue.release_catalogue(catalogue_paths).names();"
         "bad = sorted(m for m in sys.modules"
         " if m.split('.')[0] in {'finecode', 'finecode_extension_api',"
         " 'finecode_extension_runner', 'finecode_agents_tooling'});"
@@ -340,7 +354,7 @@ async def test_release_catalogue_is_own_code_and_loads_no_extension() -> None:
     stdout, stderr = await child.communicate()
     assert child.returncode == 0, stderr.decode()
     loaded = json.loads(stdout.decode())
-    assert loaded["names"] == ["status"]
+    assert loaded["names"] == ["status", "propose_registration", "propose_layout"]
     assert loaded["bad"] == []
 
 
@@ -353,8 +367,9 @@ async def test_workspace_config_naming_an_operation_has_no_effect(
         "[tool.finecode]\n[tool.finecode.hub.operations]\n", encoding="utf-8"
     )
     monkeypatch.chdir(workspace)
-    catalogue = release_catalogue()
-    assert catalogue.names() == ["status"]
+    paths = _paths_at(tmp_path / "state")
+    catalogue = release_catalogue(paths)
+    assert catalogue.names() == ["status", "propose_registration", "propose_layout"]
 
 
 async def test_overview_lists_owner_only_for_foreign_products(
@@ -370,7 +385,7 @@ async def test_overview_lists_owner_only_for_foreign_products(
             "p2": {"owner": OTHER_ID, "supported_hub_versions": ">=0.1"},
         },
     )
-    engine = Engine(paths=paths, catalogue=release_catalogue(), release="0.1.0")
+    engine = Engine(paths=paths, catalogue=release_catalogue(paths), release="0.1.0")
     status = await engine.call(_call("status"), subscriber=None)
     products = {view["name"]: view for view in _result(status)["products"]}
     assert products["p1"]["supportedHubVersions"] == ">=0.1"

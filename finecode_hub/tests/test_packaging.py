@@ -74,3 +74,37 @@ def test_jsonrpc_requirement_excludes_releases_declaring_extension_api() -> None
     assert not specifier.contains("0.1.0")
     assert not specifier.contains("0.1.1")
     assert specifier.contains("0.1.2")
+
+
+def test_gitsafe_contract_present() -> None:
+    """Only the Hub git runner may start processes.
+
+    No other module under the ``gitsafe`` safety library may import a
+    process-spawning facility, directly or indirectly, so hostile
+    workspace content can never reach a child process through them.
+    """
+    expected_sources = set()
+    for member in (PACKAGE_DIR / "src" / "finecode_hub" / "gitsafe").iterdir():
+        if member.suffix != ".py" or member.stem in ("runner", "__init__"):
+            continue
+        expected_sources.add(f"finecode_hub.gitsafe.{member.stem}")
+    assert "writer" in {name.rsplit(".", 1)[-1] for name in expected_sources}
+    expected_forbidden = {
+        "subprocess",
+        "asyncio",
+        "multiprocessing",
+        "finecode_hub.gitsafe.runner",
+    }
+    with PYPROJECT.open("rb") as handle:
+        pyproject = tomllib.load(handle)
+    contracts = pyproject.get("tool", {}).get("importlinter", {}).get("contracts", [])
+    matching = [
+        contract
+        for contract in contracts
+        if contract.get("id") == "gitsafe-only-runner-runs-processes"
+    ]
+    assert matching, contracts
+    contract = matching[0]
+    assert contract.get("type") == "forbidden"
+    assert set(contract.get("source_modules", [])) == expected_sources
+    assert set(contract.get("forbidden_modules", [])) == expected_forbidden

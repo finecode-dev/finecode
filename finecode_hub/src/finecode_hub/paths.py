@@ -53,6 +53,10 @@ class HubPaths:
         return self.state_dir / "shared"
 
     @property
+    def repositories_dir(self) -> Path:
+        return self.state_dir / "repositories"
+
+    @property
     def registry_path(self) -> Path:
         return self.shared_dir / "registry.json"
 
