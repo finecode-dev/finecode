@@ -16,6 +16,7 @@ from .api_types import (
     HandshakeParams,
     HandshakeResult,
     InstallRef,
+    MadePathViewWire,
     OperationInfo,
     OperationScope,
     OperationState,
@@ -27,6 +28,8 @@ from .api_types import (
     ProgressEvent,
     StartedCallResult,
     Target,
+    WorkspaceViewWire,
+    WrapperRefWire,
 )
 from .errors import Concerns, HubRefusal
 
@@ -421,6 +424,31 @@ def _parse_product_view(data: object) -> model.ProductView:
     )
 
 
+def _parse_wrapper_ref(entry: object) -> model.WrapperRef | None:
+    if (
+        isinstance(entry, dict)
+        and isinstance(entry.get("product"), str)
+        and isinstance(entry.get("path"), str)
+    ):
+        return model.WrapperRef(product=entry["product"], path=entry["path"])
+    return None
+
+
+def _parse_made_path_view(entry: object) -> model.MadePathView | None:
+    if isinstance(entry, dict) and all(
+        isinstance(entry.get(k), str)
+        for k in ("path", "product", "workspace", "operationId", "phase")
+    ):
+        return model.MadePathView(
+            path=typing.cast(str, entry.get("path")),
+            product=typing.cast(str, entry.get("product")),
+            workspace=typing.cast(str, entry.get("workspace")),
+            operation_id=typing.cast(str, entry.get("operationId")),
+            phase=typing.cast(str, entry.get("phase")),
+        )
+    return None
+
+
 def parse_overview(data: JsonObject) -> model.Overview:
     if not isinstance(data, dict):
         raise WireError("Bad status result: expected an object")
@@ -476,6 +504,30 @@ def parse_overview(data: JsonObject) -> model.Overview:
         if refusal is None:
             continue
         problems.append(refusal)
+    workspaces: list[model.WorkspaceView] = []
+    raw_workspaces = data.get("workspaces")
+    if isinstance(raw_workspaces, list):
+        for entry in raw_workspaces:
+            try:
+                workspaces.append(_parse_workspace_view(entry))
+            except WireError:
+                continue
+    wrappers: list[model.WrapperRef] = []
+    raw_wrappers = data.get("unregisteredWrappers")
+    if isinstance(raw_wrappers, list):
+        wrappers.extend(
+            parsed
+            for entry in raw_wrappers
+            if (parsed := _parse_wrapper_ref(entry)) is not None
+        )
+    made_paths: list[model.MadePathView] = []
+    raw_made = data.get("madePaths")
+    if isinstance(raw_made, list):
+        made_paths.extend(
+            parsed
+            for entry in raw_made
+            if (parsed := _parse_made_path_view(entry)) is not None
+        )
     return model.Overview(
         install=install,
         release=release,
@@ -484,6 +536,41 @@ def parse_overview(data: JsonObject) -> model.Overview:
         operations=tuple(operations),
         outcomes=tuple(outcomes),
         record_problems=tuple(problems),
+        workspaces=tuple(workspaces),
+        unregistered_wrappers=tuple(wrappers),
+        made_paths=tuple(made_paths),
+    )
+
+
+def _parse_workspace_view(entry: object) -> model.WorkspaceView:
+    if not isinstance(entry, dict):
+        raise WireError("Bad workspace view: expected an object")
+    foreign_raw = entry.get("foreign")
+    if not isinstance(foreign_raw, list) or any(
+        not isinstance(item, str) for item in foreign_raw
+    ):
+        raise WireError("Bad workspace view: foreign is not a list of strings")
+    container = entry.get("container")
+    image_id = entry.get("imageId")
+    repo_digest = entry.get("repoDigest")
+    prepared = entry.get("preparedUnderDefinition")
+    disagrees = entry.get("recordDisagrees")
+    for value in (container, image_id, repo_digest, prepared):
+        if value is not None and not isinstance(value, str):
+            raise WireError("Bad workspace view: optional field is not a string")
+    if not isinstance(disagrees, bool):
+        raise WireError("Bad workspace view: recordDisagrees is not a boolean")
+    return model.WorkspaceView(
+        product=_require_str(entry.get("product"), "product"),
+        workspace=_require_str(entry.get("workspace"), "workspace"),
+        phase=_require_str(entry.get("phase"), "phase"),
+        boundary_state=_require_str(entry.get("boundaryState"), "boundaryState"),
+        container=container,
+        foreign=tuple(foreign_raw),
+        record_disagrees=disagrees,
+        image_id=image_id,
+        repo_digest=repo_digest,
+        prepared_under_definition=prepared,
     )
 
 
@@ -584,6 +671,35 @@ def overview_to_wire(value: model.Overview) -> Overview:
         if entry.owned_here:
             view["supportedHubVersions"] = entry.supported_hub_versions
         products.append(view)
+    workspace_views: list[WorkspaceViewWire] = [
+        {
+            "product": item.product,
+            "workspace": item.workspace,
+            "phase": item.phase,
+            "boundaryState": item.boundary_state,
+            "container": item.container,
+            "foreign": list(item.foreign),
+            "recordDisagrees": item.record_disagrees,
+            "imageId": item.image_id,
+            "repoDigest": item.repo_digest,
+            "preparedUnderDefinition": item.prepared_under_definition,
+        }
+        for item in value.workspaces
+    ]
+    wrapper_views: list[WrapperRefWire] = [
+        {"product": item.product, "path": item.path}
+        for item in value.unregistered_wrappers
+    ]
+    made_views: list[MadePathViewWire] = [
+        {
+            "path": item.path,
+            "product": item.product,
+            "workspace": item.workspace,
+            "operationId": item.operation_id,
+            "phase": item.phase,
+        }
+        for item in value.made_paths
+    ]
     return {
         "install": _install_ref_to_wire(value.install),
         "release": value.release,
@@ -592,6 +708,9 @@ def overview_to_wire(value: model.Overview) -> Overview:
         "operations": [operation_state_to_wire(item) for item in value.operations],
         "outcomes": [outcome_to_wire(item) for item in value.outcomes],
         "recordProblems": [item.to_wire() for item in value.record_problems],
+        "workspaces": workspace_views,
+        "unregisteredWrappers": wrapper_views,
+        "madePaths": made_views,
     }
 
 

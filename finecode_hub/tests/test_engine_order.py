@@ -335,6 +335,9 @@ async def test_release_catalogue_is_own_code_and_loads_no_extension(
         "unregister_product",
         "move_ownership",
         "propose_layout",
+        "start",
+        "stop",
+        "recreate",
     ]
     script = (
         "import json, sys;"
@@ -370,6 +373,9 @@ async def test_release_catalogue_is_own_code_and_loads_no_extension(
         "unregister_product",
         "move_ownership",
         "propose_layout",
+        "start",
+        "stop",
+        "recreate",
     ]
     assert loaded["bad"] == []
 
@@ -395,6 +401,9 @@ async def test_workspace_config_naming_an_operation_has_no_effect(
         "unregister_product",
         "move_ownership",
         "propose_layout",
+        "start",
+        "stop",
+        "recreate",
     ]
 
 

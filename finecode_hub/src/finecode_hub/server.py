@@ -24,6 +24,9 @@ from finecode_jsonrpc import (
 from loguru import logger
 
 from . import __version__, model, wire
+from .boundaries.docker import DockerEngine
+from .boundaries.engine import ContainerEngine
+from .boundaries.lifetime import BoundariesRun
 from .catalogue import release_catalogue
 from .config import read_hub_config
 from .engine import Engine, OperationCatalogue, ProgressSink
@@ -190,10 +193,17 @@ class _Server:
         paths: HubPaths,
         catalogue: OperationCatalogue,
         release: str,
+        *,
+        container_engine: ContainerEngine | None = None,
     ) -> None:
         self._paths = paths
         self._release = release
-        self._engine = Engine(paths=paths, catalogue=catalogue, release=release)
+        self._engine = Engine(
+            paths=paths,
+            catalogue=catalogue,
+            release=release,
+            container_engine=container_engine,
+        )
         self._limits = _SERVER_LIMITS
         self._connections: set[_Connection] = set()
         self._shutdown = False
@@ -531,6 +541,7 @@ async def run_server(
     release: str,
     idle_grace_s: float = 30.0,
     lifetime: collections.abc.Sequence[LifetimeCondition] = (),
+    container_engine: ContainerEngine | None = None,
 ) -> int:
     try:
         ensure_state_dir(paths)
@@ -562,7 +573,7 @@ async def run_server(
                 )
         except FileNotFoundError:
             pass
-        server = _Server(paths, catalogue, release)
+        server = _Server(paths, catalogue, release, container_engine=container_engine)
         try:
             with StateLock(paths).hold():
                 paths.start_failure_path.unlink(missing_ok=True)
@@ -610,8 +621,15 @@ def main(argv: collections.abc.Sequence[str] | None = None) -> int:
         state_dir=Path(args.state_dir),
         install=InstallIdentity.of_prefix(Path(args.install_prefix)),
     )
+    engine = DockerEngine.for_server(paths)
     return asyncio.run(
-        run_server(paths, catalogue=release_catalogue(paths), release=__version__)
+        run_server(
+            paths,
+            catalogue=release_catalogue(paths, container_engine=engine),
+            release=__version__,
+            lifetime=(BoundariesRun(paths, engine),),
+            container_engine=engine,
+        )
     )
 
 

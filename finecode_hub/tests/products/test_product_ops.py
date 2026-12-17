@@ -22,6 +22,7 @@ from finecode_jsonrpc import JsonObject
 
 from finecode_hub import engine as _engine_module
 from finecode_hub.api_types import OperationScope
+from finecode_hub.boundaries.docker import DockerEngine
 from finecode_hub.engine import Engine, OperationCatalogue
 from finecode_hub.errors import HubRefusal
 from finecode_hub.gitsafe.runner import HubGit
@@ -47,6 +48,7 @@ from finecode_hub.records import (
     update_registry,
 )
 from tests.support import forge
+from tests.support.definitions import CONTAINER_TABLE
 from tests.support.ops import make_hanging, make_spec
 
 OTHER_ID = "f" * 16
@@ -88,7 +90,7 @@ def _definition(primary_url: str, second_url: str, optional: bool = True) -> byt
         "[[repositories]]\n"
         'path = "extensions/second"\n'
         f'url = "{second_url}"\n'
-        f"optional = {'true' if optional else 'false'}\n"
+        f"optional = {'true' if optional else 'false'}\n" + CONTAINER_TABLE
     ).encode()
 
 
@@ -421,7 +423,12 @@ async def test_an_unparseable_or_missing_range_refuses_every_operation_but_the_e
                     _ops.reconfirm_product_spec(paths, git),
                     _ops.set_credentials_spec(paths),
                     _ops.record_supported_range_spec(paths),
-                    _ops.unregister_product_spec(paths),
+                    _ops.unregister_product_spec(
+                        paths,
+                        DockerEngine(
+                            None, environment={}, work_dir=paths.boundaries_dir
+                        ),
+                    ),
                     _ops.move_ownership_spec(paths),
                     make_spec("ws-op", OperationScope.WORKSPACE),
                 ]
@@ -528,7 +535,12 @@ async def test_unregister_is_refused_while_an_operation_runs_is_interrupted_or_u
             paths=paths,
             catalogue=OperationCatalogue(
                 [
-                    _ops.unregister_product_spec(paths),
+                    _ops.unregister_product_spec(
+                        paths,
+                        DockerEngine(
+                            None, environment={}, work_dir=paths.boundaries_dir
+                        ),
+                    ),
                     make_spec("hold", OperationScope.WORKSPACE, run=make_hanging(gate)),
                 ]
             ),
@@ -667,7 +679,16 @@ async def test_unregister_removes_the_state_this_part_owns_and_keeps_stores_and_
         )
         engine = Engine(
             paths=paths,
-            catalogue=OperationCatalogue([_ops.unregister_product_spec(paths)]),
+            catalogue=OperationCatalogue(
+                [
+                    _ops.unregister_product_spec(
+                        paths,
+                        DockerEngine(
+                            None, environment={}, work_dir=paths.boundaries_dir
+                        ),
+                    )
+                ]
+            ),
             release="0.1.0",
         )
         started = await engine.call(
@@ -724,7 +745,16 @@ async def test_register_again_after_unregister_shows_no_stale_record(
         _set_range(paths, ">=0.0")
         engine = Engine(
             paths=paths,
-            catalogue=OperationCatalogue([_ops.unregister_product_spec(paths)]),
+            catalogue=OperationCatalogue(
+                [
+                    _ops.unregister_product_spec(
+                        paths,
+                        DockerEngine(
+                            None, environment={}, work_dir=paths.boundaries_dir
+                        ),
+                    )
+                ]
+            ),
             release="0.1.0",
         )
         started = await engine.call(
@@ -885,7 +915,12 @@ async def test_product_operations_are_not_cancellable_and_leave_no_interrupted_e
                             _ops.set_credentials_spec(paths),
                             _ops.record_supported_range_spec(paths),
                             _ops.move_ownership_spec(paths),
-                            _ops.unregister_product_spec(paths),
+                            _ops.unregister_product_spec(
+                                paths,
+                                DockerEngine(
+                                    None, environment={}, work_dir=paths.boundaries_dir
+                                ),
+                            ),
                         ]
                     ),
                     release="0.1.0",

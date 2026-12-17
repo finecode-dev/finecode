@@ -21,6 +21,7 @@ from finecode_hub.paths import HubPaths, InstallIdentity, server_environment
 from finecode_hub.products import records
 from finecode_hub.products.definition import definition_digest, parse_definition
 from tests.support import forge
+from tests.support.definitions import CONTAINER_TABLE
 
 
 def _load() -> tuple[ModuleType, ModuleType]:
@@ -87,7 +88,7 @@ def _plain_definition(primary_url: str, second_url: str) -> bytes:
         "[[repositories]]\n"
         'path = "extensions/second"\n'
         f'url = "{second_url}"\n'
-        "optional = true\n"
+        "optional = true\n" + CONTAINER_TABLE
     ).encode()
 
 
@@ -254,7 +255,7 @@ async def test_propose_from_a_changed_file_shows_the_added_command_and_url_and_r
             "[[repositories]]\n"
             'path = "extensions/second"\n'
             f'url = "{base}/other.git"\n'
-            "optional = true\n"
+            "optional = true\n" + CONTAINER_TABLE
         ).encode()
         _ = (primary / "finecode-product.toml").write_bytes(changed)
         extra = primary / "templates" / "extra"

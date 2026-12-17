@@ -7,16 +7,37 @@ listed, never acted on. ``setup`` and ``templates`` stay data here.
 
 from __future__ import annotations
 
+import enum
 import hashlib
 import tomllib
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Final
 
 from finecode_hub.errors import HubRefusal, ReasonName
 from finecode_hub.gitsafe.urls import RemoteUrl, UrlRefused, parse_remote_url
 
 SUPPORTED_FORMAT = 1
+
+
+class Capability(enum.StrEnum):
+    """A Linux capability the Hub may grant a product container."""
+
+    SYS_PTRACE = "SYS_PTRACE"
+
+
+ALLOWED_CAPABILITIES: Final = frozenset(Capability)
+
+
+@dataclass(frozen=True)
+class ContainerSettings:
+    """The ``container`` table: image, user, capabilities and commands."""
+
+    image: str
+    user: str | None
+    capabilities: tuple[Capability, ...]
+    prepare: tuple[tuple[str, ...], ...]
+    start: tuple[tuple[str, ...], ...]
 
 
 @dataclass(frozen=True)
@@ -38,6 +59,7 @@ class ProductDefinition:
     templates: tuple[PurePosixPath, ...]
     setup: tuple[tuple[str, ...], ...]
     unknown_keys: tuple[str, ...]
+    container: ContainerSettings | None = None
 
 
 def definition_digest(data: bytes) -> str:
@@ -67,20 +89,71 @@ def _check_path_list(value: object, key: str) -> tuple[PurePosixPath, ...]:
     return tuple(_check_relative_path(entry, key) for entry in value)
 
 
-def _check_setup(value: object) -> tuple[tuple[str, ...], ...]:
+def _check_commands(value: object, key: str) -> tuple[tuple[str, ...], ...]:
     if value is None:
         return ()
     if not isinstance(value, list):
-        raise _invalid("setup", "Definition key 'setup' is not a list")
+        raise _invalid(key, f"Definition key {key!r} is not a list")
     commands: list[tuple[str, ...]] = []
     for command in value:
         if not isinstance(command, list) or not command:
-            raise _invalid("setup", "Definition setup command is empty")
+            raise _invalid(key, f"Definition key {key!r} command is empty")
         for argument in command:
             if not isinstance(argument, str) or argument == "":
-                raise _invalid("setup", "Definition setup argument is empty")
+                raise _invalid(key, f"Definition key {key!r} argument is empty")
         commands.append(tuple(command))
     return tuple(commands)
+
+
+def _check_setup(value: object) -> tuple[tuple[str, ...], ...]:
+    return _check_commands(value, "setup")
+
+
+def _check_container(value: object, unknown: list[str]) -> ContainerSettings:
+    if value is None:
+        raise _invalid("container", "Definition key 'container' is missing")
+    if not isinstance(value, dict):
+        raise _invalid("container", "Definition key 'container' is not a table")
+    unknown.extend(
+        f"container.{key}"
+        for key in value
+        if key not in ("image", "user", "capabilities", "prepare", "start")
+    )
+    image = value.get("image")
+    if not isinstance(image, str) or image == "":
+        raise _invalid(
+            "container.image", "Definition container image is missing or not a string"
+        )
+    user = value.get("user")
+    if user is not None and (not isinstance(user, str) or user == ""):
+        raise _invalid("container.user", "Definition container user is not a string")
+    raw_capabilities = value.get("capabilities")
+    capabilities: tuple[Capability, ...] = ()
+    if raw_capabilities is not None:
+        if not isinstance(raw_capabilities, list):
+            raise _invalid(
+                "container.capabilities",
+                "Definition container capabilities is not a list",
+            )
+
+        def _capability(entry: object) -> Capability:
+            if not isinstance(entry, str) or entry not in ALLOWED_CAPABILITIES:
+                raise HubRefusal(
+                    ReasonName.DEFINITION_INVALID,
+                    f"Definition capability is not allowed: {entry!r}",
+                    key="container.capabilities",
+                    capability=str(entry),
+                )
+            return Capability(entry)
+
+        capabilities = tuple(_capability(entry) for entry in raw_capabilities)
+    return ContainerSettings(
+        image=image,
+        user=user,
+        capabilities=capabilities,
+        prepare=_check_commands(value.get("prepare"), "container.prepare"),
+        start=_check_commands(value.get("start"), "container.start"),
+    )
 
 
 def parse_definition(data: bytes) -> ProductDefinition:
@@ -108,7 +181,15 @@ def parse_definition(data: bytes) -> ProductDefinition:
     unknown = [
         key
         for key in document
-        if key not in ("format", "repositories", "personal_files", "templates", "setup")
+        if key
+        not in (
+            "format",
+            "repositories",
+            "personal_files",
+            "templates",
+            "setup",
+            "container",
+        )
     ]
 
     format_value: Any = document.get("format")
@@ -177,13 +258,16 @@ def parse_definition(data: bytes) -> ProductDefinition:
             raise _invalid("path", f"Definition repeats repository path: {name!r}")
         seen.add(name)
 
+    setup = _check_setup(document.get("setup"))
+    personal_files = _check_path_list(document.get("personal_files"), "personal_files")
+    templates = _check_path_list(document.get("templates"), "templates")
+    container = _check_container(document.get("container"), unknown)
     return ProductDefinition(
         format=SUPPORTED_FORMAT,
         repositories=tuple(repositories),
-        personal_files=_check_path_list(
-            document.get("personal_files"), "personal_files"
-        ),
-        templates=_check_path_list(document.get("templates"), "templates"),
-        setup=_check_setup(document.get("setup")),
+        personal_files=personal_files,
+        templates=templates,
+        setup=setup,
         unknown_keys=tuple(unknown),
+        container=container,
     )

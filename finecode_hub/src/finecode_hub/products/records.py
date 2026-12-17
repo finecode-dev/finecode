@@ -23,7 +23,13 @@ from finecode_hub.errors import HubRefusal, ReasonName
 from finecode_hub.gitsafe.objects import ObjectId
 from finecode_hub.gitsafe.urls import RemoteUrl, UrlRefused, parse_remote_url
 from finecode_hub.paths import HubPaths
-from finecode_hub.products.definition import ProductDefinition, RepositoryDef
+from finecode_hub.products.definition import (
+    ALLOWED_CAPABILITIES,
+    Capability,
+    ContainerSettings,
+    ProductDefinition,
+    RepositoryDef,
+)
 from finecode_hub.records import (
     RecordLoaded,
     RecordMissing,
@@ -84,6 +90,14 @@ class RepositoryJson(TypedDict):
     optional: bool
 
 
+class ContainerJson(TypedDict):
+    image: str
+    user: str | None
+    capabilities: list[str]
+    prepare: list[list[str]]
+    start: list[list[str]]
+
+
 class DefinitionJson(TypedDict):
     format: int
     repositories: list[RepositoryJson]
@@ -91,6 +105,7 @@ class DefinitionJson(TypedDict):
     templates: list[str]
     setup: list[list[str]]
     unknownKeys: list[str]
+    container: typing.NotRequired[ContainerJson]
 
 
 class CredentialRefJson(TypedDict):
@@ -359,6 +374,9 @@ def _definition_from_json(raw: object) -> ProductDefinition:
             or any(not isinstance(part, str) or part == "" for part in command)
         ):
             raise _Damaged("definition setup command is empty")
+    container = (
+        _container_from_json(raw.get("container")) if "container" in raw else None
+    )
     return ProductDefinition(
         format=PRODUCT_FORMAT,
         repositories=tuple(repositories),
@@ -368,7 +386,65 @@ def _definition_from_json(raw: object) -> ProductDefinition:
         templates=tuple(_require_path(entry, "template") for entry in templates),
         setup=tuple(tuple(command) for command in setup),
         unknown_keys=tuple(unknown),
+        container=container,
     )
+
+
+def _command_list_from_json(value: object, what: str) -> tuple[tuple[str, ...], ...]:
+    if not isinstance(value, list):
+        raise _Damaged(f"{what} is not a list")
+    commands: list[tuple[str, ...]] = []
+    for command in value:
+        if (
+            not isinstance(command, list)
+            or not command
+            or any(not isinstance(part, str) or part == "" for part in command)
+        ):
+            raise _Damaged(f"{what} command is empty")
+        commands.append(tuple(command))
+    return tuple(commands)
+
+
+def _container_from_json(raw: object) -> ContainerSettings | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise _Damaged("definition container is not a table")
+    image = raw.get("image")
+    if not isinstance(image, str) or image == "":
+        raise _Damaged("definition container image is not a string")
+    user = raw.get("user")
+    if user is not None and not isinstance(user, str):
+        raise _Damaged("definition container user is not a string")
+    raw_caps = raw.get("capabilities", [])
+    if not isinstance(raw_caps, list):
+        raise _Damaged("definition container capabilities is not a list")
+    caps: list[Capability] = []
+    for entry in raw_caps:
+        if not isinstance(entry, str) or entry not in ALLOWED_CAPABILITIES:
+            raise _Damaged("definition container capability is not allowed")
+        caps.append(Capability(entry))
+    return ContainerSettings(
+        image=image,
+        user=user,
+        capabilities=tuple(caps),
+        prepare=_command_list_from_json(
+            raw.get("prepare", []), "definition container prepare"
+        ),
+        start=_command_list_from_json(
+            raw.get("start", []), "definition container start"
+        ),
+    )
+
+
+def container_to_json(container: ContainerSettings) -> ContainerJson:
+    return {
+        "image": container.image,
+        "user": container.user,
+        "capabilities": [cap.value for cap in container.capabilities],
+        "prepare": [list(command) for command in container.prepare],
+        "start": [list(command) for command in container.start],
+    }
 
 
 def _credential_from_json(raw: object) -> CredentialRef:
@@ -448,6 +524,27 @@ def _source_to_json(source: Source) -> SourceJson:
     return {"kind": "host-file", "path": source.path, "ref": source.ref}
 
 
+def _definition_to_json_record(definition: ProductDefinition) -> DefinitionJson:
+    result: DefinitionJson = {
+        "format": PRODUCT_FORMAT,
+        "repositories": [
+            {
+                "path": repo.path.as_posix(),
+                "url": repo.url.text,
+                "optional": repo.optional,
+            }
+            for repo in definition.repositories
+        ],
+        "personal_files": [entry.as_posix() for entry in definition.personal_files],
+        "templates": [entry.as_posix() for entry in definition.templates],
+        "setup": [list(command) for command in definition.setup],
+        "unknownKeys": list(definition.unknown_keys),
+    }
+    if definition.container is not None:
+        result["container"] = container_to_json(definition.container)
+    return result
+
+
 def product_data_to_json(data: ProductData) -> ProductDataRecord:
     """The JSON form of a product record, key by key."""
     return {
@@ -457,23 +554,7 @@ def product_data_to_json(data: ProductData) -> ProductDataRecord:
         "source": _source_to_json(data.source),
         "commit": data.commit,
         "definitionDigest": data.definition_digest,
-        "definition": {
-            "format": PRODUCT_FORMAT,
-            "repositories": [
-                {
-                    "path": repo.path.as_posix(),
-                    "url": repo.url.text,
-                    "optional": repo.optional,
-                }
-                for repo in data.definition.repositories
-            ],
-            "personal_files": [
-                entry.as_posix() for entry in data.definition.personal_files
-            ],
-            "templates": [entry.as_posix() for entry in data.definition.templates],
-            "setup": [list(command) for command in data.definition.setup],
-            "unknownKeys": list(data.definition.unknown_keys),
-        },
+        "definition": _definition_to_json_record(data.definition),
         "credentials": [
             {"kind": ref.kind.value, "prefix": ref.prefix, "value": ref.value}
             for ref in data.credentials

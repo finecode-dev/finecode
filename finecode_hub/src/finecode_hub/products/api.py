@@ -27,6 +27,7 @@ from finecode_hub.products.records import (
     SourceJson,
     SourceKind,
     check_product_name,
+    container_to_json,
 )
 
 
@@ -281,7 +282,7 @@ def parse_record_range(params: JsonObject) -> str:
 
 
 def _definition_to_json(definition: ProductDefinition) -> DefinitionJson:
-    return {
+    result: DefinitionJson = {
         "format": 1,
         "repositories": [
             {
@@ -296,6 +297,9 @@ def _definition_to_json(definition: ProductDefinition) -> DefinitionJson:
         "setup": [list(command) for command in definition.setup],
         "unknownKeys": list(definition.unknown_keys),
     }
+    if definition.container is not None:
+        result["container"] = container_to_json(definition.container)
+    return result
 
 
 def source_to_json(source: Source) -> SourceJson:

@@ -121,6 +121,8 @@ async def test_hostile_definition_never_runs_and_names_its_value(
                     "[[repositories]]\n"
                     'path = "."\n'
                     f'url = "{prefix}{root}/primary.git"\n'
+                    "[container]\n"
+                    'image = "example.invalid/hub-test:1"\n'
                 ).encode(),
             )
             code, documents = await _propose(
@@ -223,6 +225,8 @@ async def test_hostile_layout_root_is_shown_or_refused_and_untouched(
             'path = "extensions/second"\n'
             f'url = "{prefix}{root}/second.git"\n'
             "optional = true\n"
+            "[container]\n"
+            'image = "example.invalid/hub-test:1"\n'
         ).encode()
         personal = primary / "templates" / "personal"
         personal.mkdir(parents=True, exist_ok=True)

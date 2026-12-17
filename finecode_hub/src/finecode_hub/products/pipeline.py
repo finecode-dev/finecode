@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from finecode_hub.boundaries import targets
 from finecode_hub.errors import HubRefusal, ReasonName
 from finecode_hub.gitsafe.credentials import GitCredential
 from finecode_hub.gitsafe.errors import GitSafetyError
@@ -511,7 +512,8 @@ async def stage_repositories(
         if entry.missing_reason is None
         and entry.definition.path not in existing_requested
     ]
-    _ = staging_mod.ensure_chain(paths, product, registration_id, specs)
+    async with targets.hold_window(paths, None):
+        _ = staging_mod.ensure_chain(paths, product, registration_id, specs)
     for entry in buildable:
         _append_listed(
             paths,
@@ -925,104 +927,110 @@ async def _place_and_record(
     expected = {
         entry.definition.path.as_posix(): entry for entry in fetched.repositories
     }
-    with StateLock(paths).hold():
-        registry = read_registry(paths.registry_path)
-        owned = registry.products.get(product)
-        if owned is not None:
-            if owned.owner == paths.install.id:
+    async with targets.hold_window(paths, None):
+        with StateLock(paths).hold():
+            registry = read_registry(paths.registry_path)
+            owned = registry.products.get(product)
+            if owned is not None:
+                if owned.owner == paths.install.id:
+                    raise HubRefusal(
+                        ReasonName.ALREADY_REGISTERED,
+                        f"Product {product} is already registered here",
+                        product=product,
+                    )
                 raise HubRefusal(
-                    ReasonName.ALREADY_REGISTERED,
-                    f"Product {product} is already registered here",
+                    ReasonName.NOT_OWNER,
+                    f"Product {product} is owned by another install",
                     product=product,
+                    install=install_wire(registry, owned.owner),
                 )
-            raise HubRefusal(
-                ReasonName.NOT_OWNER,
-                f"Product {product} is owned by another install",
-                product=product,
-                install=install_wire(registry, owned.owner),
+            states = existing_store_state(
+                paths,
+                layout_root,
+                [entry.definition.path for entry in fetched.repositories],
             )
-        states = existing_store_state(
-            paths,
-            layout_root,
-            [entry.definition.path for entry in fetched.repositories],
-        )
-        by_repo = {state.repository.as_posix(): state for state in states}
-        for entry in fetched.repositories:
-            if entry.missing_reason is not None:
-                continue
-            name = entry.definition.path.as_posix()
-            state = by_repo[name]
-            if state.owned_by_product is not None and state.owned_by_product != product:
-                raise HubRefusal(
-                    ReasonName.STORE_CONFLICT,
-                    f"Store path is owned by product "
-                    f"{state.owned_by_product}: {state.path}",
-                    repository=name,
-                    path=os.fspath(state.path),
-                    product=state.owned_by_product,
-                )
-            if (
-                state.state != "absent"
-                and entry.definition.path not in confirmed.existing_stores
-            ):
-                current = await asyncio.to_thread(
-                    _read_tips_quiet, store_path(layout_root, entry.definition.path)
-                )
-                if current is None or current != dict(entry.tips):
+            by_repo = {state.repository.as_posix(): state for state in states}
+            for entry in fetched.repositories:
+                if entry.missing_reason is not None:
+                    continue
+                name = entry.definition.path.as_posix()
+                state = by_repo[name]
+                if (
+                    state.owned_by_product is not None
+                    and state.owned_by_product != product
+                ):
                     raise HubRefusal(
                         ReasonName.STORE_CONFLICT,
-                        f"Store path already exists: {state.path}",
+                        f"Store path is owned by product "
+                        f"{state.owned_by_product}: {state.path}",
                         repository=name,
                         path=os.fspath(state.path),
+                        product=state.owned_by_product,
                     )
-        for definition, status, staged in outcomes:
-            if status is not StoreStatus.PLACED:
-                continue
-            assert staged is not None
-            name = definition.path.as_posix()
-            await _rename_new_store(
+                if (
+                    state.state != "absent"
+                    and entry.definition.path not in confirmed.existing_stores
+                ):
+                    current = await asyncio.to_thread(
+                        _read_tips_quiet, store_path(layout_root, entry.definition.path)
+                    )
+                    if current is None or current != dict(entry.tips):
+                        raise HubRefusal(
+                            ReasonName.STORE_CONFLICT,
+                            f"Store path already exists: {state.path}",
+                            repository=name,
+                            path=os.fspath(state.path),
+                        )
+            for definition, status, staged in outcomes:
+                if status is not StoreStatus.PLACED:
+                    continue
+                assert staged is not None
+                name = definition.path.as_posix()
+                await _rename_new_store(
+                    paths,
+                    product,
+                    registration_id,
+                    git_dir,
+                    staged,
+                    store_path(layout_root, definition.path),
+                    name,
+                    expected[name].tips,
+                )
+            stores, results = await _describe_new_stores(
+                layout_root, fetched.repositories, confirmed
+            )
+            now = datetime.now(UTC).isoformat()
+            write_product_data(
                 paths,
                 product,
-                registration_id,
-                git_dir,
-                staged,
-                store_path(layout_root, definition.path),
-                name,
-                expected[name].tips,
-            )
-        stores, results = await _describe_new_stores(
-            layout_root, fetched.repositories, confirmed
-        )
-        now = datetime.now(UTC).isoformat()
-        write_product_data(
-            paths,
-            product,
-            ProductData(
-                format=1,
-                product=product,
-                layout_root=layout_root,
-                source=confirmed.source,
-                commit=confirmed.commit,
-                definition_digest=confirmed.definition_digest,
-                definition=fetched.definition,
-                credentials=confirmed.credentials,
-                templates_host_dir=confirmed.templates_host_dir,
-                stores=tuple(stores),
-                registered_at=now,
-                updated_at=now,
-            ),
-        )
-
-        def _add(registry: Any) -> None:
-            registry.products[product] = ProductEntry(
-                owner=paths.install.id,
-                supported_hub_versions=None,
-                extra={},
+                ProductData(
+                    format=1,
+                    product=product,
+                    layout_root=layout_root,
+                    source=confirmed.source,
+                    commit=confirmed.commit,
+                    definition_digest=confirmed.definition_digest,
+                    definition=fetched.definition,
+                    credentials=confirmed.credentials,
+                    templates_host_dir=confirmed.templates_host_dir,
+                    stores=tuple(stores),
+                    registered_at=now,
+                    updated_at=now,
+                ),
             )
 
-        update_registry(paths.registry_path, _add)
-        staging_mod.remove_staging_list(paths, product)
-        return registration_result_to_json(str(layout_root), confirmed.commit, results)
+            def _add(registry: Any) -> None:
+                registry.products[product] = ProductEntry(
+                    owner=paths.install.id,
+                    supported_hub_versions=None,
+                    extra={},
+                )
+
+            update_registry(paths.registry_path, _add)
+            staging_mod.remove_staging_list(paths, product)
+            return registration_result_to_json(
+                str(layout_root), confirmed.commit, results
+            )
 
 
 async def run_reconfirmation(
@@ -1126,146 +1134,154 @@ async def _place_new_and_merge(
     expected = {
         entry.definition.path.as_posix(): entry for entry in fetched.repositories
     }
-    with StateLock(paths).hold():
-        registry = read_registry(paths.registry_path)
-        owned = registry.products.get(product)
-        if owned is None:
-            raise HubRefusal(
-                ReasonName.UNKNOWN_PRODUCT,
-                f"Unknown product: {product}",
-                operation="reconfirm_product",
-                product=product,
-            )
-        if owned.owner != paths.install.id:
-            raise HubRefusal(
-                ReasonName.NOT_OWNER,
-                f"Product {product} is owned by another install",
-                product=product,
-                install=install_wire(registry, owned.owner),
-            )
-        record_now = read_product_data(paths, product)
-        if record_now is None:
-            raise HubRefusal(
-                ReasonName.UNKNOWN_PRODUCT,
-                f"Unknown product: {product}",
-                operation="reconfirm_product",
-                product=product,
-            )
-        kept_records = {
-            entry.path.as_posix(): entry
-            for entry in record_now.stores
-            if entry.status in (StoreStatus.PLACED, StoreStatus.EXISTING)
-        }
-        states = existing_store_state(
-            paths,
-            layout_root,
-            [entry.definition.path for entry in fetched.repositories],
-        )
-        by_repo = {state.repository.as_posix(): state for state in states}
-        for entry in fetched.repositories:
-            name = entry.definition.path.as_posix()
-            if name in kept_records:
-                continue
-            if entry.missing_reason is not None:
-                continue
-            state = by_repo[name]
-            if state.owned_by_product is not None and state.owned_by_product != product:
+    async with targets.hold_window(paths, None):
+        with StateLock(paths).hold():
+            registry = read_registry(paths.registry_path)
+            owned = registry.products.get(product)
+            if owned is None:
                 raise HubRefusal(
-                    ReasonName.STORE_CONFLICT,
-                    f"Store path is owned by product "
-                    f"{state.owned_by_product}: {state.path}",
-                    repository=name,
-                    path=os.fspath(state.path),
-                    product=state.owned_by_product,
+                    ReasonName.UNKNOWN_PRODUCT,
+                    f"Unknown product: {product}",
+                    operation="reconfirm_product",
+                    product=product,
                 )
-            if (
-                state.state != "absent"
-                and entry.definition.path not in confirmed.existing_stores
-            ):
-                current = await asyncio.to_thread(
-                    _read_tips_quiet, store_path(layout_root, entry.definition.path)
+            if owned.owner != paths.install.id:
+                raise HubRefusal(
+                    ReasonName.NOT_OWNER,
+                    f"Product {product} is owned by another install",
+                    product=product,
+                    install=install_wire(registry, owned.owner),
                 )
-                if current is None or current != dict(entry.tips):
+            record_now = read_product_data(paths, product)
+            if record_now is None:
+                raise HubRefusal(
+                    ReasonName.UNKNOWN_PRODUCT,
+                    f"Unknown product: {product}",
+                    operation="reconfirm_product",
+                    product=product,
+                )
+            kept_records = {
+                entry.path.as_posix(): entry
+                for entry in record_now.stores
+                if entry.status in (StoreStatus.PLACED, StoreStatus.EXISTING)
+            }
+            states = existing_store_state(
+                paths,
+                layout_root,
+                [entry.definition.path for entry in fetched.repositories],
+            )
+            by_repo = {state.repository.as_posix(): state for state in states}
+            for entry in fetched.repositories:
+                name = entry.definition.path.as_posix()
+                if name in kept_records:
+                    continue
+                if entry.missing_reason is not None:
+                    continue
+                state = by_repo[name]
+                if (
+                    state.owned_by_product is not None
+                    and state.owned_by_product != product
+                ):
                     raise HubRefusal(
                         ReasonName.STORE_CONFLICT,
-                        f"Store path already exists: {state.path}",
+                        f"Store path is owned by product "
+                        f"{state.owned_by_product}: {state.path}",
                         repository=name,
                         path=os.fspath(state.path),
+                        product=state.owned_by_product,
                     )
-        for definition, status, staged in outcomes:
-            if status is not StoreStatus.PLACED:
-                continue
-            assert staged is not None
-            name = definition.path.as_posix()
-            await _rename_new_store(
-                paths,
-                product,
-                registration_id,
-                git_dir,
-                staged,
-                store_path(layout_root, definition.path),
-                name,
-                expected[name].tips,
+                if (
+                    state.state != "absent"
+                    and entry.definition.path not in confirmed.existing_stores
+                ):
+                    current = await asyncio.to_thread(
+                        _read_tips_quiet, store_path(layout_root, entry.definition.path)
+                    )
+                    if current is None or current != dict(entry.tips):
+                        raise HubRefusal(
+                            ReasonName.STORE_CONFLICT,
+                            f"Store path already exists: {state.path}",
+                            repository=name,
+                            path=os.fspath(state.path),
+                        )
+            for definition, status, staged in outcomes:
+                if status is not StoreStatus.PLACED:
+                    continue
+                assert staged is not None
+                name = definition.path.as_posix()
+                await _rename_new_store(
+                    paths,
+                    product,
+                    registration_id,
+                    git_dir,
+                    staged,
+                    store_path(layout_root, definition.path),
+                    name,
+                    expected[name].tips,
+                )
+            new_entries = [
+                entry
+                for entry in fetched.repositories
+                if entry.definition.path.as_posix() not in kept_records
+            ]
+            fresh, fresh_results = await _describe_new_stores(
+                layout_root, new_entries, confirmed
             )
-        new_entries = [
-            entry
-            for entry in fetched.repositories
-            if entry.definition.path.as_posix() not in kept_records
-        ]
-        fresh, fresh_results = await _describe_new_stores(
-            layout_root, new_entries, confirmed
-        )
-        new_by_repo: dict[str, tuple[StoreRecord, StoreResultJson]] = {}
-        for entry, store, result in zip(new_entries, fresh, fresh_results, strict=True):
-            new_by_repo[entry.definition.path.as_posix()] = (store, result)
-        merged: list[StoreRecord] = []
-        results: list[StoreResultJson] = []
-        for entry in fetched.repositories:
-            name = entry.definition.path.as_posix()
-            if name in kept_records:
-                kept_entry = kept_records[name]
-                merged.append(kept_entry)
+            new_by_repo: dict[str, tuple[StoreRecord, StoreResultJson]] = {}
+            for entry, store, result in zip(
+                new_entries, fresh, fresh_results, strict=True
+            ):
+                new_by_repo[entry.definition.path.as_posix()] = (store, result)
+            merged: list[StoreRecord] = []
+            results: list[StoreResultJson] = []
+            for entry in fetched.repositories:
+                name = entry.definition.path.as_posix()
+                if name in kept_records:
+                    kept_entry = kept_records[name]
+                    merged.append(kept_entry)
+                    results.append(
+                        {
+                            "repository": name,
+                            "status": kept_entry.status.value,
+                            "reason": None,
+                        }
+                    )
+                    continue
+                store, result = new_by_repo[name]
+                merged.append(store)
+                results.append(result)
+            recorded = {entry.path.as_posix() for entry in merged}
+            for extra in record_now.stores:
+                if extra.path.as_posix() in recorded:
+                    continue
+                merged.append(extra)
                 results.append(
                     {
-                        "repository": name,
-                        "status": kept_entry.status.value,
-                        "reason": None,
+                        "repository": extra.path.as_posix(),
+                        "status": extra.status.value,
+                        "reason": extra.reason,
                     }
                 )
-                continue
-            store, result = new_by_repo[name]
-            merged.append(store)
-            results.append(result)
-        recorded = {entry.path.as_posix() for entry in merged}
-        for extra in record_now.stores:
-            if extra.path.as_posix() in recorded:
-                continue
-            merged.append(extra)
-            results.append(
-                {
-                    "repository": extra.path.as_posix(),
-                    "status": extra.status.value,
-                    "reason": extra.reason,
-                }
+            now = datetime.now(UTC).isoformat()
+            write_product_data(
+                paths,
+                product,
+                ProductData(
+                    format=1,
+                    product=product,
+                    layout_root=layout_root,
+                    source=confirmed.source,
+                    commit=confirmed.commit,
+                    definition_digest=confirmed.definition_digest,
+                    definition=fetched.definition,
+                    credentials=confirmed.credentials,
+                    templates_host_dir=confirmed.templates_host_dir,
+                    stores=tuple(merged),
+                    registered_at=record_now.registered_at,
+                    updated_at=now,
+                ),
             )
-        now = datetime.now(UTC).isoformat()
-        write_product_data(
-            paths,
-            product,
-            ProductData(
-                format=1,
-                product=product,
-                layout_root=layout_root,
-                source=confirmed.source,
-                commit=confirmed.commit,
-                definition_digest=confirmed.definition_digest,
-                definition=fetched.definition,
-                credentials=confirmed.credentials,
-                templates_host_dir=confirmed.templates_host_dir,
-                stores=tuple(merged),
-                registered_at=record_now.registered_at,
-                updated_at=now,
-            ),
-        )
-        staging_mod.remove_staging_list(paths, product)
-        return registration_result_to_json(str(layout_root), confirmed.commit, results)
+            staging_mod.remove_staging_list(paths, product)
+            return registration_result_to_json(
+                str(layout_root), confirmed.commit, results
+            )

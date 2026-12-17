@@ -1,0 +1,22 @@
+format = 1
+
+setup = [
+  ["sh", ".devcontainer/post-create-dev-workspace.sh"],
+  ["sh", ".devcontainer/setup-shell.sh"],
+]
+
+[[repositories]]
+path = "."
+url = "git@github.com:finecode-dev/finecode.git"
+
+[container]
+image = "mcr.microsoft.com/devcontainers/python:3.14"
+user = "vscode"
+capabilities = ["SYS_PTRACE"]
+prepare = [
+  ["sh", ".devcontainer/setup-node.sh"],
+  ["sh", ".devcontainer/setup-installations.sh"],
+]
+start = [
+  ["env", "FINECODE_WM_AUTOSTART=1", "sh", ".devcontainer/start-wm-server.sh"],
+]

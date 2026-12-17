@@ -51,6 +51,26 @@ class ReasonName(enum.StrEnum):
     PROPOSAL_STALE = "proposal-stale"
     CREDENTIAL_REFUSED = "credential-refused"
     ALREADY_REGISTERED = "already-registered"
+    UNKNOWN_WORKSPACE = "unknown-workspace"
+    WORKSPACE_NOT_REGISTERED = "workspace-not-registered"
+    WORKSPACE_REMOVED = "workspace-removed"
+    WRAPPER_MISSING = "wrapper-missing"
+    ENGINE_UNOBSERVABLE = "engine-unobservable"
+    FOREIGN_BOUNDARY = "foreign-boundary-running"
+    BOUNDARY_PARTLY_STOPPED = "boundary-partly-stopped"
+    BOUNDARY_OUT_OF_DATE = "boundary-out-of-date"
+    BOUNDARY_NOT_STOPPED = "boundary-not-stopped"
+    STOP_FAILED = "stop-failed"
+    START_FAILED = "start-failed"
+    IMAGE_UNAVAILABLE = "image-unavailable"
+    PREPARE_FAILED = "prepare-failed"
+    CONTAINER_USER_MISMATCH = "container-user-mismatch"
+    CONTAINER_LEFTOVER = "container-leftover"
+    BOUNDARY_CONTRACT_FAILED = "boundary-contract-failed"
+    CONTAINER_SETTINGS_MISSING = "container-settings-missing"
+    RECREATE_NOT_ACKNOWLEDGED = "recreate-not-acknowledged"
+    ENDPOINT_DIR_UNSAFE = "endpoint-dir-unsafe"
+    HIDDEN_PATH_UNSAFE = "hidden-path-unsafe"
 
 
 class Concerns(TypedDict, total=False):
@@ -77,6 +97,20 @@ class Concerns(TypedDict, total=False):
     clientApiVersion: ApiVersion
     serverRelease: str
     clientRelease: str
+    container: str
+    boundaryState: str
+    command: list[str]
+    exitStatus: int
+    outputTail: str
+    image: str
+    capability: str
+    change: typing.Literal["definition", "wrapper"]
+    condition: str
+    hostUid: int
+    containerUid: int
+    hostGid: int
+    containerGid: int
+    workspaces: list[str]
 
 
 class Refusal(TypedDict):
@@ -168,6 +202,46 @@ def _check_concerns(raw: dict[str, JsonValue]) -> Concerns:
         concerns["clientApiVersion"] = version
     if (install := _check_install_ref(raw.get("install"))) is not None:
         concerns["install"] = install
+    if isinstance(value := raw.get("container"), str):
+        concerns["container"] = value
+    if isinstance(value := raw.get("boundaryState"), str):
+        concerns["boundaryState"] = value
+    if isinstance(value := raw.get("outputTail"), str):
+        concerns["outputTail"] = value
+    if isinstance(value := raw.get("image"), str):
+        concerns["image"] = value
+    if isinstance(value := raw.get("capability"), str):
+        concerns["capability"] = value
+    if isinstance(value := raw.get("condition"), str):
+        concerns["condition"] = value
+    exit_status = raw.get("exitStatus")
+    if isinstance(exit_status, int) and not isinstance(exit_status, bool):
+        concerns["exitStatus"] = exit_status
+    host_uid = raw.get("hostUid")
+    if isinstance(host_uid, int) and not isinstance(host_uid, bool):
+        concerns["hostUid"] = host_uid
+    container_uid = raw.get("containerUid")
+    if isinstance(container_uid, int) and not isinstance(container_uid, bool):
+        concerns["containerUid"] = container_uid
+    host_gid = raw.get("hostGid")
+    if isinstance(host_gid, int) and not isinstance(host_gid, bool):
+        concerns["hostGid"] = host_gid
+    container_gid = raw.get("containerGid")
+    if isinstance(container_gid, int) and not isinstance(container_gid, bool):
+        concerns["containerGid"] = container_gid
+    command = raw.get("command")
+    if isinstance(command, list) and all(isinstance(item, str) for item in command):
+        concerns["command"] = typing.cast(list[str], list(command))
+    workspaces = raw.get("workspaces")
+    if isinstance(workspaces, list) and all(
+        isinstance(item, str) for item in workspaces
+    ):
+        concerns["workspaces"] = typing.cast(list[str], list(workspaces))
+    change = raw.get("change")
+    if change in ("definition", "wrapper"):
+        concerns["change"] = typing.cast(
+            typing.Literal["definition", "wrapper"], change
+        )
     return concerns
 
 
@@ -207,3 +281,7 @@ class HubRefusal(Exception):
         if not isinstance(raw_concerns, dict):
             return cls(name, message)
         return cls(name, message, **_check_concerns(raw_concerns))
+
+
+class OperationLeftInterrupted(HubRefusal):
+    """Ends an operation interrupted, leaving its half-done work in place."""

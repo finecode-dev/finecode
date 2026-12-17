@@ -32,6 +32,7 @@ from finecode_hub.paths import HubPaths, InstallIdentity, ensure_state_dir
 from finecode_hub.products.records import read_product_data
 from finecode_hub.records import read_operations, read_registry
 from tests.support import forge, spawn_wrapper
+from tests.support.definitions import CONTAINER_TABLE
 
 _SHORT_ROOTS: list[Path] = []
 _KILL_TIMEOUT_S = 60.0
@@ -140,6 +141,7 @@ def _definition(primary_url: str) -> bytes:
         "[[repositories]]\n"
         'path = "."\n'
         f'url = "{primary_url}"\n'
+        + CONTAINER_TABLE
     ).encode()
 
 

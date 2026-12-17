@@ -7,6 +7,7 @@ import asyncio
 import collections.abc
 import contextlib
 import json
+import shlex
 import sys
 import typing
 from pathlib import PurePosixPath
@@ -165,6 +166,17 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = move.add_argument("name", nargs="?", help="the product to move")
     unregister = sub.add_parser("unregister", help="Unregister a product.")
     _ = unregister.add_argument("name", nargs="?", help="the product to remove")
+    start = sub.add_parser("start", help="Start one workspace's container.")
+    _ = start.add_argument("target_args", nargs="*", help="[PRODUCT] WORKSPACE")
+    stop = sub.add_parser("stop", help="Stop one workspace's container.")
+    _ = stop.add_argument("target_args", nargs="*", help="[PRODUCT] WORKSPACE")
+    recreate = sub.add_parser(
+        "recreate", help="Recreate one workspace's container (loses its layer)."
+    )
+    _ = recreate.add_argument("target_args", nargs="*", help="[PRODUCT] WORKSPACE")
+    _ = recreate.add_argument(
+        "--yes", action="store_true", help="acknowledge the layer loss without asking"
+    )
     propose_layout = sub.add_parser(
         "propose-layout", help="Show existing wrappers without a Hub record."
     )
@@ -417,6 +429,26 @@ def _print_status_human(overview: model.Overview) -> None:
         )
     for problem in overview.record_problems:
         print(f"record problem {problem.reason.value} {problem.message}")
+    for view in overview.workspaces:
+        print(
+            f"workspace {view.product}/{view.workspace} {view.boundary_state} "
+            f"container {view.container or '-'}"
+        )
+        if view.foreign:
+            print(f"  foreign: {', '.join(view.foreign)}")
+        if view.record_disagrees:
+            print("  record disagrees")
+        if view.repo_digest:
+            print(f"  image {view.repo_digest}")
+        if view.prepared_under_definition:
+            print("  prepared under an older definition")
+    for wrapper in overview.unregistered_wrappers:
+        print(f"unregistered wrapper {wrapper.product} {wrapper.path}")
+    for made in overview.made_paths:
+        print(
+            f"made path {made.path} workspace {made.product}/{made.workspace} "
+            f"operation {made.operation_id} ({made.phase})"
+        )
 
 
 def _source_from_args(args: argparse.Namespace) -> Source:
@@ -463,6 +495,18 @@ def _print_proposal_human(proposal: products_api.ProposalJson) -> None:
         print(f"templates: {', '.join(proposal['definition']['templates'])}")
     for command in proposal["definition"]["setup"]:
         print(f"setup: {' '.join(command)}")
+    container = proposal["definition"].get("container")
+    if container is not None:
+        print(f"image: {container['image']}")
+        print(
+            f"user: {container['user'] if container['user'] is not None else 'image default'}"
+        )
+        for capability in container["capabilities"]:
+            print(f"capability: {capability}")
+        for command in container["prepare"]:
+            print(f"prepare: {shlex.join(command)}")
+        for command in container["start"]:
+            print(f"start: {shlex.join(command)}")
     if proposal["unknownKeys"]:
         print(f"unknown keys: {', '.join(proposal['unknownKeys'])}")
     for credential in proposal["credentials"]:
@@ -690,6 +734,52 @@ async def _cmd_unregister(
         await client.close()
 
 
+def _confirm_recreate(product: str, workspace: str) -> None:
+    warning = (
+        "recreate loses the container layer of "
+        f"{product}/{workspace} (everything written only in the layer)"
+    )
+    if not sys.stdin.isatty():
+        raise _UsageError(f"{warning}; pass --yes to acknowledge")
+    answer = input(f"{warning}. Type 'yes' to continue: ")
+    if answer.strip() != "yes":
+        raise _UsageError("recreate not confirmed")
+
+
+async def _cmd_boundary(
+    paths: HubPaths,
+    command: collections.abc.Sequence[str] | None,
+    release: str,
+    *,
+    operation: str,
+    target_args: collections.abc.Sequence[str],
+    yes: bool,
+) -> dict[str, typing.Any]:
+    client = await ensure_server(paths, release=release, server_command=command)
+    try:
+        if len(target_args) == 1:
+            product_name: str | None = None
+            workspace = target_args[0]
+        elif len(target_args) == 2:
+            product_name, workspace = target_args[0], target_args[1]
+        else:
+            raise _UsageError("expected [PRODUCT] WORKSPACE")
+        product = await _resolve_product(client, product_name)
+        if operation == "recreate":
+            if not yes:
+                _confirm_recreate(product, workspace)
+            result = await client.recreate(
+                product, workspace, layer_loss_acknowledged=True
+            )
+        elif operation == "start":
+            result = await client.start(product, workspace)
+        else:
+            result = await client.stop(product, workspace)
+        return typing.cast(dict[str, typing.Any], result)
+    finally:
+        await client.close()
+
+
 def main(
     argv: collections.abc.Sequence[str] | None = None,
     *,
@@ -794,6 +884,50 @@ def main(
         else:
             outcome = outcome_event.outcome
             print(f"outcome {outcome.status} {outcome.reason or ''}".rstrip())
+        return _EXIT_OK
+    if args.command in ("start", "stop", "recreate"):
+        try:
+            result = _run_blocking(
+                _cmd_boundary(
+                    hub_paths,
+                    server_command,
+                    release,
+                    operation=args.command,
+                    target_args=list(args.target_args),
+                    yes=bool(getattr(args, "yes", False)),
+                )
+            )
+        except _UsageError as exc:
+            print(f"finecode-hub: error: {exc}", file=sys.stderr)
+            return _EXIT_USAGE
+        except ServerReleaseMismatch as exc:
+            _print_mismatch(exc)
+            return _EXIT_MISMATCH
+        except HubRefusal as exc:
+            if as_json:
+                _print_refusal_json(exc)
+            else:
+                _print_refusal_human(exc)
+            return _EXIT_REFUSAL
+        if as_json:
+            _print_json(result)
+        elif args.command == "start":
+            print(
+                f"boundary {result.get('boundaryState')} container {result.get('container')}"
+            )
+            for report in result.get("startCommands") or []:
+                command_text = " ".join(
+                    str(part) for part in report.get("command") or []
+                )
+                print(
+                    f"start command {command_text}: {report.get('outcome')} exit={report.get('exitStatus')}"
+                )
+        elif args.command == "stop":
+            print(f"boundary {result.get('boundaryState')}")
+        else:
+            print(
+                f"boundary {result.get('boundaryState')} container {result.get('container')}"
+            )
         return _EXIT_OK
     if args.command == "propose":
         try:

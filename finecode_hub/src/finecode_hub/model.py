@@ -123,6 +123,41 @@ class ProductView:
 
 
 @dataclasses.dataclass(frozen=True)
+class WorkspaceView:
+    """One workspace boundary as the overview shows it."""
+
+    product: str
+    workspace: str
+    phase: str
+    boundary_state: str
+    container: str | None
+    foreign: tuple[str, ...]
+    record_disagrees: bool
+    image_id: str | None
+    repo_digest: str | None
+    prepared_under_definition: str | None
+
+
+@dataclasses.dataclass(frozen=True)
+class WrapperRef:
+    """A real directory under a product with no workspace record."""
+
+    product: str
+    path: str
+
+
+@dataclasses.dataclass(frozen=True)
+class MadePathView:
+    """One Hub-made path listed by a window entry."""
+
+    path: str
+    product: str
+    workspace: str
+    operation_id: str
+    phase: str
+
+
+@dataclasses.dataclass(frozen=True)
 class Overview:
     install: InstallRef
     release: str
@@ -131,3 +166,6 @@ class Overview:
     operations: tuple[OperationState, ...]
     outcomes: tuple[Outcome, ...]
     record_problems: tuple[HubRefusal, ...]
+    workspaces: tuple[WorkspaceView, ...] = ()
+    unregistered_wrappers: tuple[WrapperRef, ...] = ()
+    made_paths: tuple[MadePathView, ...] = ()

@@ -28,6 +28,7 @@ from finecode_hub import catalogue, cli
 from finecode_hub.client import ensure_server
 from finecode_hub.paths import HubPaths, InstallIdentity, server_environment
 from tests.support import forge
+from tests.support.definitions import CONTAINER_TABLE
 from tests.support.hub_cli import ThreadedServer, cli_json, short_state_dir
 
 _SHORT_ROOTS: list[Path] = []
@@ -86,6 +87,7 @@ def _definition(primary_url: str, second_url: str) -> bytes:
         'path = "extensions/second"\n'
         f'url = "{second_url}"\n'
         "optional = true\n"
+        + CONTAINER_TABLE
     ).encode()
 
 

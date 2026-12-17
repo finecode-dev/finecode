@@ -21,6 +21,7 @@ import pytest
 from finecode_jsonrpc import JsonObject
 
 from finecode_hub.api_types import OperationScope
+from finecode_hub.boundaries.docker import DockerEngine
 from finecode_hub.engine import Engine, OperationCatalogue, run_status
 from finecode_hub.errors import HubRefusal
 from finecode_hub.gitsafe.runner import HubGit
@@ -44,6 +45,7 @@ from finecode_hub.records import (
     update_registry,
 )
 from tests.support import forge
+from tests.support.definitions import CONTAINER_TABLE
 from tests.support.ops import make_hanging, make_spec
 
 OTHER_ID = "f" * 16
@@ -91,7 +93,7 @@ def _definition(primary_url: str, second_url: str, optional: bool = True) -> byt
         "[[repositories]]\n"
         'path = "extensions/second"\n'
         f'url = "{second_url}"\n'
-        f"optional = {'true' if optional else 'false'}\n"
+        f"optional = {'true' if optional else 'false'}\n" + CONTAINER_TABLE
     ).encode()
 
 
@@ -414,7 +416,16 @@ async def test_interrupted_workspace_entry_moves_with_ownership_and_unreadable_o
         _write_operations([foreign])
         remover = Engine(
             paths=paths_b,
-            catalogue=OperationCatalogue([_ops.unregister_product_spec(paths_b)]),
+            catalogue=OperationCatalogue(
+                [
+                    _ops.unregister_product_spec(
+                        paths_b,
+                        DockerEngine(
+                            None, environment={}, work_dir=paths_b.boundaries_dir
+                        ),
+                    )
+                ]
+            ),
             release="0.1.0",
         )
         started = await remover.call(
@@ -475,7 +486,12 @@ async def test_a_non_owner_lists_but_cannot_change(tmp_path: Path) -> None:
                 [
                     _status_spec(),
                     _ops.set_credentials_spec(paths_b),
-                    _ops.unregister_product_spec(paths_b),
+                    _ops.unregister_product_spec(
+                        paths_b,
+                        DockerEngine(
+                            None, environment={}, work_dir=paths_b.boundaries_dir
+                        ),
+                    ),
                 ]
             ),
             release="0.1.0",

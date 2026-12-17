@@ -131,6 +131,9 @@ format = 1
 [[repositories]]
 path = "."
 url = "git@example.com:finecode/finecode.git"
+
+[container]
+image = "example.invalid/hub-test:1"
 """
     )
     return records.ProductData(

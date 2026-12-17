@@ -6,6 +6,9 @@ import os
 import pwd
 from pathlib import Path
 
+from finecode_hub.boundaries.docker import DockerEngine
+from finecode_hub.boundaries.engine import ContainerEngine
+from finecode_hub.boundaries.ops import boundary_specs
 from finecode_hub.errors import HubRefusal, ReasonName
 from finecode_hub.gitsafe.runner import HubGit
 
@@ -16,7 +19,9 @@ from .products import ops as product_ops
 from .records import IfServerDies
 
 
-def release_catalogue(paths: HubPaths) -> OperationCatalogue:
+def release_catalogue(
+    paths: HubPaths, *, container_engine: ContainerEngine | None = None
+) -> OperationCatalogue:
     """The operations this release serves, closed over the install."""
     # Owner-only from the start: makedirs applies its mode to the leaf
     # alone, so each missing level is created with mode 0700 itself.
@@ -35,6 +40,11 @@ def release_catalogue(paths: HubPaths) -> OperationCatalogue:
                 pass
             else:
                 os.chmod(directory, 0o700)
+    boundary_engine = (
+        container_engine
+        if container_engine is not None
+        else DockerEngine.for_server(paths)
+    )
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
     git = HubGit(
         paths.repositories_dir,
@@ -60,8 +70,9 @@ def release_catalogue(paths: HubPaths) -> OperationCatalogue:
             product_ops.reconfirm_product_spec(paths, git),
             product_ops.set_credentials_spec(paths),
             product_ops.record_supported_range_spec(paths),
-            product_ops.unregister_product_spec(paths),
+            product_ops.unregister_product_spec(paths, boundary_engine),
             product_ops.move_ownership_spec(paths),
             product_ops.propose_layout_spec(paths),
+            *boundary_specs(paths, boundary_engine),
         ]
     )

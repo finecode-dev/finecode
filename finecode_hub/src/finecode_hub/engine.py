@@ -19,8 +19,13 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from . import model, wire
 from .api_types import InstallRef, OperationScope, OperationStatus, OutcomeStatus
-from .errors import Concerns, HubRefusal, ReasonName
+from .boundaries import targets as _boundary_targets
+from .boundaries.engine import ContainerEngine, EngineUnavailable
+from .boundaries.observe import BoundaryState, Observation, observe_containers
+from .boundaries.records import WorkspaceRecord, list_workspace_records
+from .errors import Concerns, HubRefusal, OperationLeftInterrupted, ReasonName
 from .paths import HubPaths
+from .products.records import read_product_data
 from .records import (
     EntryScope,
     ForeignEntry,
@@ -63,9 +68,12 @@ class OperationContext:
         operation_id: str,
         target: model.Target,
         engine: Engine | None = None,
+        *,
+        cleared: tuple[model.OperationState, ...] = (),
     ) -> None:
         self.operation_id = operation_id
         self.target = target
+        self.cleared = cleared
         self._engine = engine
         self._events: list[model.ProgressEvent] = []
 
@@ -203,9 +211,11 @@ class Engine:
         *,
         release: str,
         lock_timeout_s: float = 10.0,
+        container_engine: ContainerEngine | None = None,
     ) -> None:
         self._paths = paths
         self._catalogue = catalogue
+        self._container_engine = container_engine
         self._release = release
         self._lock_timeout_s = lock_timeout_s
         self._server_started = psutil.Process().create_time()
@@ -313,6 +323,132 @@ class Engine:
             products=tuple(products),
             operations=tuple(operation_states),
             outcomes=tuple(outcome_models),
+            record_problems=tuple(problems),
+        )
+
+    async def overview_with_boundaries(self) -> model.Overview:
+        """The overview plus workspace boundary views from one engine listing."""
+        base = self.overview()
+        if self._container_engine is None:
+            return base
+        problems = list(base.record_problems)
+        records: list[WorkspaceRecord] = []
+        for item in list_workspace_records(self._paths):
+            if isinstance(item, HubRefusal):
+                problems.append(item)
+            else:
+                records.append(item)
+        made_views: list[model.MadePathView] = []
+        listed: frozenset[typing.Any] = frozenset()
+        made_unreadable = False
+        try:
+            made_record = _boundary_targets.read_made_paths(self._paths)
+            listed = _boundary_targets.listed_empty_paths(self._paths)
+        except HubRefusal as exc:
+            problems.append(exc)
+            made_unreadable = True
+        else:
+            made_views.extend(
+                model.MadePathView(
+                    path=str(made.path),
+                    product=entry.product,
+                    workspace=entry.workspace,
+                    operation_id=entry.operation_id,
+                    phase=entry.phase.value,
+                )
+                for entry in made_record.windows
+                for made in entry.paths
+            )
+        try:
+            containers = await self._container_engine.list_containers()
+            containers_failed = False
+        except EngineUnavailable:
+            containers = ()
+            containers_failed = True
+        views: list[model.WorkspaceView] = []
+        for record in records:
+            layout_root = record.wrapper.parent.parent
+            if containers_failed:
+                observation = Observation(
+                    own=None,
+                    own_state=BoundaryState.UNOBSERVABLE,
+                    foreign=(),
+                    leftover=(),
+                    state=BoundaryState.UNOBSERVABLE,
+                    record_disagrees=False,
+                )
+            else:
+                observation = observe_containers(
+                    containers, self._paths, record, layout_root
+                )
+            prepared_under: str | None = None
+            if record.container is not None:
+                try:
+                    product_data = read_product_data(self._paths, record.product)
+                except HubRefusal:
+                    product_data = None
+                current_digest = (
+                    product_data.definition_digest if product_data is not None else None
+                )
+                if record.container.product_definition_digest != current_digest:
+                    prepared_under = record.container.product_definition_digest
+            views.append(
+                model.WorkspaceView(
+                    product=record.product,
+                    workspace=record.workspace,
+                    phase=record.phase.value,
+                    boundary_state=observation.state.value,
+                    container=observation.own.id
+                    if observation.own is not None
+                    else (
+                        record.container.container_id
+                        if record.container is not None
+                        else None
+                    ),
+                    foreign=tuple(c.name for c in observation.foreign),
+                    record_disagrees=observation.record_disagrees,
+                    image_id=record.container.image_id if record.container else None,
+                    repo_digest=record.container.repo_digest
+                    if record.container
+                    else None,
+                    prepared_under_definition=prepared_under,
+                )
+            )
+        wrappers: tuple[model.WrapperRef, ...] = ()
+        if not made_unreadable:
+            recorded_keys = {(r.product, r.workspace) for r in records}
+            found_wrappers: list[model.WrapperRef] = []
+            seen_products: set[str] = set()
+            for record in records:
+                seen_products.add(record.product)
+            for product_name in sorted({p.name for p in base.products} | seen_products):
+                try:
+                    product_data = read_product_data(self._paths, product_name)
+                except HubRefusal:
+                    continue
+                if product_data is None:
+                    continue
+                product_dir = product_data.layout_root / product_name
+                try:
+                    entries = sorted(product_dir.iterdir(), key=lambda item: item.name)
+                except OSError:
+                    continue
+                for entry in entries:
+                    if entry.is_symlink() or not entry.is_dir():
+                        continue
+                    if (product_name, entry.name) in recorded_keys:
+                        continue
+                    if entry in listed:
+                        continue
+                    found_wrappers.append(
+                        model.WrapperRef(product=product_name, path=str(entry))
+                    )
+            wrappers = tuple(found_wrappers)
+        return dataclasses.replace(
+            base,
+            workspaces=tuple(views),
+            unregistered_wrappers=wrappers,
+            made_paths=tuple(made_views),
             record_problems=tuple(problems),
         )
 
@@ -593,6 +729,7 @@ class Engine:
             workspace = target.workspace
             record = self._check_ownership(spec, registry, product)
             self._check_version(spec, product, record)
+            cleared: tuple[model.OperationState, ...] = ()
             operations = self._read_operations_locked()
             classified = [
                 (entry, self._classify(entry)) for entry in operations.entries
@@ -662,6 +799,12 @@ class Engine:
                             f"Operation {first_operation} was interrupted",
                             **interrupted_concerns,
                         )
+                    cleared = tuple(
+                        self._operation_state(
+                            entry, _Liveness.INTERRUPTED, last_progress=None
+                        )
+                        for entry in interrupted_here
+                    )
                     doomed = {_entry_id(entry) for entry in interrupted_here}
                     operations.entries = [
                         entry
@@ -704,7 +847,7 @@ class Engine:
         if subscriber is not None and not subscriber.closed:
             _ = self._subscribe_locked(operation_id, subscriber)
         task = asyncio.get_running_loop().create_task(
-            self._execute(spec, operation_id, target, request.params)
+            self._execute(spec, operation_id, target, request.params, cleared=cleared)
         )
         self._running[operation_id] = task
         task.add_done_callback(
@@ -1001,9 +1144,11 @@ class Engine:
         operation_id: str,
         target: model.Target,
         params: JsonObject,
+        *,
+        cleared: tuple[model.OperationState, ...] = (),
     ) -> None:
         context = OperationContext(
-            operation_id=operation_id, target=target, engine=self
+            operation_id=operation_id, target=target, engine=self, cleared=cleared
         )
         target_key = _target_key(target)
         try:
@@ -1015,6 +1160,25 @@ class Engine:
                 )
         except TimeoutError:
             self._finish_timeout(spec, operation_id, target, target_key)
+        except OperationLeftInterrupted as exc:
+            if spec.scope is OperationScope.WORKSPACE:
+                self._finish_left_interrupted(
+                    spec.name,
+                    operation_id,
+                    target,
+                    target_key,
+                    exc.reason.value,
+                    exc.concerns,
+                )
+            else:
+                self._finish_failed(
+                    spec.name,
+                    operation_id,
+                    target,
+                    target_key,
+                    exc.reason.value,
+                    exc.concerns,
+                )
         except HubRefusal as exc:
             self._finish_failed(
                 spec.name,
@@ -1219,6 +1383,46 @@ class Engine:
                 spec.name, operation_id, target, target_key, "operation-timed-out", {}
             )
 
+    def _finish_left_interrupted(
+        self,
+        operation: str,
+        operation_id: str,
+        target: model.Target,
+        target_key: str,
+        reason: str,
+        concerns: Concerns,
+    ) -> None:
+        def mutate(
+            operations: Operations, entry: OperationEntry | ForeignEntry | None
+        ) -> RecordedOutcome | None:
+            if isinstance(entry, OperationEntry):
+                index = next(
+                    position
+                    for position, item in enumerate(operations.entries)
+                    if _entry_id(item) == operation_id
+                )
+                operations.entries[index] = dataclasses.replace(
+                    entry,
+                    status=OperationStatus.INTERRUPTED,
+                    interrupted_reason=reason,
+                )
+            return self._outcome_record(
+                operation,
+                operation_id,
+                target,
+                OutcomeStatus.INTERRUPTED,
+                reason,
+                concerns,
+                None,
+                self._entry_started_at(entry),
+            )
+
+        outcome = self._commit(operation_id, target_key, mutate)
+        if outcome is None:
+            return
+        self._finished_outcomes.add(operation_id)
+        self._schedule_delivery(operation_id, outcome)
+
     def _finish_cancelled(
         self,
         operation: str,
@@ -1333,4 +1537,5 @@ def _release_in_range(release: str, supported: str | None) -> bool:
 async def run_status(context: OperationContext, _params: JsonObject) -> JsonObject:
     """Answer the `status` query with the calling engine's overview."""
     assert context._engine is not None
-    return wire.as_json(wire.overview_to_wire(context._engine.overview()))
+    overview = await context._engine.overview_with_boundaries()
+    return wire.as_json(wire.overview_to_wire(overview))

@@ -73,6 +73,30 @@ class HubPaths:
         return self.state_dir / "products"
 
     @property
+    def workspaces_dir(self) -> Path:
+        return self.state_dir / "workspaces"
+
+    @property
+    def boundaries_dir(self) -> Path:
+        return self.state_dir / "boundaries"
+
+    @property
+    def endpoints_root(self) -> Path:
+        home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+        return home / ".local" / "state" / "finecode-hub-endpoints"
+
+    def endpoint_dir(self, product: str, workspace: str) -> Path:
+        return self.endpoints_root / product / workspace
+
+    @property
+    def made_paths_path(self) -> Path:
+        return self.shared_dir / "made-paths.json"
+
+    @property
+    def window_lock_path(self) -> Path:
+        return self.shared_dir / "window.lock"
+
+    @property
     def staging_dir(self) -> Path:
         return self.state_dir / "staging"
 

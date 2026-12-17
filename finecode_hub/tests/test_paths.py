@@ -132,3 +132,25 @@ def test_products_staging_and_proposals_dirs_are_under_the_state_directory(
     assert paths.products_dir == tmp_path / "state" / "products"
     assert paths.staging_dir == tmp_path / "state" / "staging"
     assert paths.proposals_dir == tmp_path / "state" / "repositories" / "proposals"
+
+
+def test_boundary_paths_lie_where_the_design_puts_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Boundary records sit in the state directory; shared records in the shared dir."""
+    other_home = tmp_path / "home"
+    other_xdg = tmp_path / "xdg"
+    other_home.mkdir()
+    other_xdg.mkdir()
+    monkeypatch.setenv("HOME", str(other_home))
+    monkeypatch.setenv("XDG_STATE_HOME", str(other_xdg))
+    paths = _paths_at(tmp_path / "state")
+    assert paths.workspaces_dir == tmp_path / "state" / "workspaces"
+    assert paths.boundaries_dir == tmp_path / "state" / "boundaries"
+    assert paths.made_paths_path == paths.shared_dir / "made-paths.json"
+    assert paths.window_lock_path == paths.shared_dir / "window.lock"
+    home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+    expected_root = home / ".local" / "state" / "finecode-hub-endpoints"
+    assert paths.endpoints_root == expected_root
+    assert paths.endpoint_dir("finecode", "main") == expected_root / "finecode" / "main"
+    assert not str(paths.endpoints_root).startswith(str(paths.state_dir))

@@ -21,6 +21,7 @@ from loguru import logger
 
 from . import model, wire
 from .api_types import OutcomeStatus, Target
+from .boundaries.ops import RecreateResultJson, StartResultJson, StopResultJson
 from .errors import HubRefusal, ReasonName
 from .model import API_VERSION
 from .paths import HubPaths, server_environment
@@ -528,6 +529,105 @@ class HubClient:
     ) -> None:
         """Move a product's ownership to this install."""
         _ = await self._change("move_ownership", product, {}, timeout=timeout)
+
+    async def _change_workspace(
+        self,
+        operation: str,
+        product: str,
+        workspace: str,
+        params: JsonObject,
+        *,
+        timeout: float | None = None,
+    ) -> JsonObject:
+        started = await self.call(
+            operation,
+            {"product": product, "workspace": workspace},
+            params,
+            timeout=timeout,
+        )
+        if isinstance(started, model.Answered):
+            return started.result
+        await self.subscribe(started.operation_id, timeout=timeout)
+        outcome = (
+            await self.wait_finished(started.operation_id, timeout=timeout)
+        ).outcome
+        if outcome.status is OutcomeStatus.DONE:
+            return outcome.result if outcome.result is not None else {}
+        try:
+            reason = ReasonName(outcome.reason or "operation-failed")
+        except ValueError:
+            reason = ReasonName.OPERATION_FAILED
+        raise HubRefusal(
+            reason,
+            f"Operation {operation} failed: {outcome.reason or 'unknown'}",
+            **outcome.concerns,
+        )
+
+    async def start(
+        self, product: str, workspace: str, *, timeout: float | None = None
+    ) -> StartResultJson:
+        """Start one workspace's container."""
+        result = await self._change_workspace(
+            "start", product, workspace, {}, timeout=timeout
+        )
+        return typing.cast(
+            StartResultJson,
+            _checked_result(
+                result,
+                "start",
+                (
+                    "boundaryState",
+                    "container",
+                    "created",
+                    "prepared",
+                    "startCommands",
+                    "repeated",
+                ),
+            ),
+        )
+
+    async def stop(
+        self, product: str, workspace: str, *, timeout: float | None = None
+    ) -> StopResultJson:
+        """Stop one workspace's container."""
+        result = await self._change_workspace(
+            "stop", product, workspace, {}, timeout=timeout
+        )
+        return typing.cast(
+            StopResultJson,
+            _checked_result(result, "stop", ("boundaryState",)),
+        )
+
+    async def recreate(
+        self,
+        product: str,
+        workspace: str,
+        *,
+        layer_loss_acknowledged: bool,
+        timeout: float | None = None,
+    ) -> RecreateResultJson:
+        """Recreate one workspace's container, acknowledging the layer loss."""
+        result = await self._change_workspace(
+            "recreate",
+            product,
+            workspace,
+            typing.cast(JsonObject, {"layerLossAcknowledged": layer_loss_acknowledged}),
+            timeout=timeout,
+        )
+        return typing.cast(
+            RecreateResultJson,
+            _checked_result(
+                result,
+                "recreate",
+                (
+                    "boundaryState",
+                    "container",
+                    "imageId",
+                    "repoDigest",
+                    "prepareCommands",
+                ),
+            ),
+        )
 
     async def unregister_product(
         self, product: str, *, timeout: float | None = None

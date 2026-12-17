@@ -31,6 +31,9 @@ url = "git@example.com:finecode/finecode.git"
 path = "extensions/fine_knowledge"
 url = "git@example.com:finecode/fine_knowledge.git"
 optional = true
+
+[container]
+image = "example.invalid/hub-test:1"
 """
 
 
@@ -75,6 +78,9 @@ personal_files = ["templates/personal/owner.toml"]
 [[repositories]]
 path = "."
 url = "git@example.com:finecode/finecode.git"
+
+[container]
+image = "example.invalid/hub-test:1"
 """
     )
     assert [path.as_posix() for path in parsed.personal_files] == [
@@ -196,6 +202,9 @@ future_top = "seen"
 path = "."
 url = "git@example.com:finecode/finecode.git"
 mirror = "git@example.com:mirror/finecode.git"
+
+[container]
+image = "example.invalid/hub-test:1"
 """
     )
     assert "future_top" in parsed.unknown_keys

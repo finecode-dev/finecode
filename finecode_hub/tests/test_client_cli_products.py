@@ -50,6 +50,7 @@ from finecode_hub.products.records import (
 )
 from finecode_hub.server import run_server
 from tests.support import forge
+from tests.support.definitions import CONTAINER_TABLE
 
 _SHORT_ROOTS: list[Path] = []
 
@@ -128,7 +129,7 @@ def _definition(primary_url: str, second_url: str) -> bytes:
         "[[repositories]]\n"
         'path = "extensions/second"\n'
         f'url = "{second_url}"\n'
-        "optional = true\n"
+        "optional = true\n" + CONTAINER_TABLE
     ).encode()
 
 
@@ -789,3 +790,44 @@ async def test_waiting_for_an_outcome_ends_when_the_server_connection_closes() -
     closed.set()
     with pytest.raises(ConnectionClosed):
         await asyncio.wait_for(waiting, timeout=10)
+
+
+def test_proposal_shows_image_user_capabilities_and_each_command(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The human proposal shows the container settings one by one."""
+    from finecode_hub.cli import _print_proposal_human
+
+    proposal: products_api.ProposalJson = {
+        "source": {"kind": "host-file", "path": "/p.toml", "ref": None},
+        "commit": "c" * 40,
+        "definition": {
+            "format": 1,
+            "repositories": [
+                {"path": ".", "url": "git@example.com:a/b.git", "optional": False}
+            ],
+            "personal_files": [],
+            "templates": [],
+            "setup": [],
+            "unknownKeys": [],
+            "container": {
+                "image": "img:1",
+                "user": "vscode",
+                "capabilities": ["SYS_PTRACE"],
+                "prepare": [["sh", "a b"]],
+                "start": [["run", "now"]],
+            },
+        },
+        "definitionDigest": "d" * 64,
+        "unknownKeys": [],
+        "credentials": [],
+        "existingStores": [],
+        "layoutRootExists": False,
+    }
+    _print_proposal_human(proposal)
+    out = capsys.readouterr().out
+    assert "image: img:1" in out
+    assert "user: vscode" in out
+    assert "capability: SYS_PTRACE" in out
+    assert "prepare: sh 'a b'" in out
+    assert "start: run now" in out

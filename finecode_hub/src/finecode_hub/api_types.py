@@ -138,6 +138,32 @@ class ProductView(TypedDict):
     supportedHubVersions: NotRequired[str | None]
 
 
+class WorkspaceViewWire(TypedDict):
+    product: str
+    workspace: str
+    phase: str
+    boundaryState: str
+    container: str | None
+    foreign: list[str]
+    recordDisagrees: bool
+    imageId: str | None
+    repoDigest: str | None
+    preparedUnderDefinition: str | None
+
+
+class WrapperRefWire(TypedDict):
+    product: str
+    path: str
+
+
+class MadePathViewWire(TypedDict):
+    path: str
+    product: str
+    workspace: str
+    operationId: str
+    phase: str
+
+
 class Overview(TypedDict):
     install: InstallRef
     release: str
@@ -146,6 +172,9 @@ class Overview(TypedDict):
     operations: list[OperationState]
     outcomes: list[Outcome]
     recordProblems: list[Refusal]
+    workspaces: list[WorkspaceViewWire]
+    unregisteredWrappers: list[WrapperRefWire]
+    madePaths: list[MadePathViewWire]
 
 
 class Reported(TypedDict):

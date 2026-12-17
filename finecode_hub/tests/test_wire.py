@@ -50,6 +50,9 @@ def _overview_sample() -> JsonObject:
         ],
         "operations": [],
         "outcomes": [],
+        "workspaces": [],
+        "unregisteredWrappers": [],
+        "madePaths": [],
         "recordProblems": [
             {
                 "reason": "record-unreadable",

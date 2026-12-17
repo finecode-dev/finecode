@@ -81,6 +81,60 @@ Existing wrappers without a Hub record are proposals only (`propose-layout
 NAME --layout-root L` lists them beside today's records) until personal
 files land.
 
+## Boundaries
+
+`start [PRODUCT] WORKSPACE`, `stop [PRODUCT] WORKSPACE` and
+`recreate [PRODUCT] WORKSPACE [--yes]` start, stop and recreate one
+workspace's container boundary. With exactly one product registered,
+`PRODUCT` may be omitted. `recreate` loses the container layer: it
+warns and asks on a terminal, or takes `--yes`; without a terminal and
+without `--yes` it acts on nothing.
+
+Every boundary container is built from a definition the Hub generates
+from its own templates and the confirmed `container` table of the
+product definition (`image`, `user`, `capabilities`, `prepare` and
+`start` commands) — never from anything under the layout root. It binds
+the layout root once at its host path, mounts a read-only `tmpfs` over
+every other wrapper that existed at creation (hiding it), mounts the
+workspace's empty endpoint directory (outside the layout root and the
+state directory) at `/run/finecode-hub`, carries no published port, no
+fixed name and `restart: "no"`, and runs the image's `sleep infinity`
+under an init. Prepare commands run only in a container the start just
+created; start commands run on every start that starts the container
+(and again on a repeat), never when it already runs. Commands run with
+the defined environment (`HOME`, system `PATH`, a per-workspace
+`TMPDIR`, the shared uv caches, `GIT_TERMINAL_PROMPT=0`, a fixed
+`GIT_SSH_COMMAND` and `LANG=C.UTF-8`); variables from your shell do not
+reach them. Images must provide `sleep`, `id`, `mkdir` and `cat`.
+`devcontainer.json` hooks do not run: the generated definition is the
+Hub's, not the workspace's.
+
+The Hub promises no isolation beyond its mounts: a container that
+already holds the layout root through its own bind is another boundary,
+shown by `status` and never stopped by the Hub. A dead (`dead` state)
+container cannot be stopped by the Hub either; remove it yourself
+(`docker rm`), after which the workspace reads as not started.
+
+Hidden siblings and the engine's mount targets: a container runtime
+re-creates a missing hiding-mount target as a `root:root` directory at
+every start. So, just before each engine start of a Hub container,
+the Hub makes each missing hidden path as your empty 0700 directory,
+starts the container, and removes what it made once the start returns
+— inside a per-host-user window other starts, registrations and
+removals take turns with. Paths left listed by a dead window are shown
+by `status` under `madePaths`, never as unregistered wrappers. Costs
+accepted: a symlink or file planted at a hidden path refuses starts
+until removed; two host users sharing one layout root do not take
+turns with each other; `docker start` by hand on a Hub container can
+leave a `root:root` directory needing `sudo`; a writer changing a
+checked path during the roughly one-second engine start can do the
+same or misplace a hiding mount, which the mount check names; a
+workspace created at a removed hidden path is visible to a running
+container until its next start.
+
+The real-engine tests ran on rootful Docker on Linux; rootless
+Docker, Docker Desktop and Podman are unmeasured.
+
 ## API
 
 The API is JSON-RPC 2.0 over a Unix socket. Find the socket with

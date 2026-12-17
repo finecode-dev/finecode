@@ -35,6 +35,9 @@ url = "git@example.com:finecode/finecode.git"
 path = "extensions/fine_knowledge"
 url = "git@example.com:finecode/fine_knowledge.git"
 optional = true
+
+[container]
+image = "example.invalid/hub-test:1"
 """
 
 

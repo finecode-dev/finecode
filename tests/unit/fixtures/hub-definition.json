@@ -1,0 +1,51 @@
+{
+  "services": {
+    "workspace": {
+      "cap_add": [
+        "SYS_PTRACE"
+      ],
+      "command": [
+        "sleep",
+        "infinity"
+      ],
+      "image": "example.invalid/hub-test:1",
+      "init": true,
+      "labels": {
+        "dev.finecode.hub.definition-digest": "a8e959808a52e655da3a2d3ea1a55f7b99c1518d0722ab0fb632c12d1fb6ce72",
+        "dev.finecode.hub.product": "finecode",
+        "dev.finecode.hub.workspace": "main"
+      },
+      "restart": "no",
+      "user": "vscode",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": false
+          },
+          "source": "/workspaces/finecode-layout",
+          "target": "/workspaces/finecode-layout",
+          "type": "bind"
+        },
+        {
+          "read_only": true,
+          "target": "/workspaces/finecode-layout/finecode/other",
+          "type": "tmpfs"
+        },
+        {
+          "read_only": true,
+          "target": "/workspaces/finecode-layout/otherprod",
+          "type": "tmpfs"
+        },
+        {
+          "bind": {
+            "create_host_path": false
+          },
+          "source": "/home/vscode/.local/state/finecode-hub-endpoints/finecode/main",
+          "target": "/run/finecode-hub",
+          "type": "bind"
+        }
+      ],
+      "working_dir": "/workspaces/finecode-layout/finecode/main/source"
+    }
+  }
+}

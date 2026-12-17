@@ -24,6 +24,7 @@ from finecode_hub.paths import HubPaths, InstallIdentity, server_environment
 from finecode_hub.products import api
 from finecode_hub.products import staging as staging_mod
 from tests.support import forge
+from tests.support.definitions import CONTAINER_TABLE
 
 
 def _load() -> ModuleType:
@@ -67,6 +68,7 @@ def _definition(primary_url: str, second_url: str, optional: bool = True) -> byt
         'path = "extensions/second"\n'
         f'url = "{second_url}"\n'
         f"optional = {'true' if optional else 'false'}\n"
+        + CONTAINER_TABLE
     ).encode()
 
 

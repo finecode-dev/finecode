@@ -168,6 +168,9 @@ async def test_request_before_handshake_refused() -> None:
                 {"name": "unregister_product", "scope": "product"},
                 {"name": "move_ownership", "scope": "product"},
                 {"name": "propose_layout", "scope": "query"},
+                {"name": "start", "scope": "workspace"},
+                {"name": "stop", "scope": "workspace"},
+                {"name": "recreate", "scope": "workspace"},
             ]
         }
     finally:
@@ -569,6 +572,9 @@ async def test_bad_params_answered_with_todays_messages() -> None:
                 {"name": "unregister_product", "scope": "product"},
                 {"name": "move_ownership", "scope": "product"},
                 {"name": "propose_layout", "scope": "query"},
+                {"name": "start", "scope": "workspace"},
+                {"name": "stop", "scope": "workspace"},
+                {"name": "recreate", "scope": "workspace"},
             ]
         }
     finally:

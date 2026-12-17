@@ -13,6 +13,9 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from finecode_hub import model, wire
 from finecode_hub.api_types import OperationScope, OperationStatus
+from finecode_hub.boundaries.engine import ContainerEngine
+from finecode_hub.boundaries.observe import BoundaryState, observe
+from finecode_hub.boundaries.records import WorkspaceRecord, list_workspace_records
 from finecode_hub.engine import OperationContext, OperationSpec
 from finecode_hub.errors import Concerns, HubRefusal, ReasonName
 from finecode_hub.gitsafe.runner import HubGit
@@ -376,13 +379,50 @@ def _deletable_dir(path: Path) -> bool:
     return True
 
 
-def unregister_product_spec(paths: HubPaths) -> OperationSpec:
+def unregister_product_spec(paths: HubPaths, engine: ContainerEngine) -> OperationSpec:
     """The unregistration product operation: refuse, commit, then delete."""
 
     async def run(context: OperationContext, params: JsonObject) -> JsonObject:
         _ = params
         product = context.target.product
         assert product is not None
+        product_data = read_product_data(paths, product)
+        if product_data is not None:
+            blockers: list[str] = []
+            unobservable = False
+            for item in list_workspace_records(paths):
+                if not isinstance(item, WorkspaceRecord):
+                    continue
+                if item.product != product or item.container is None:
+                    continue
+                observation = await observe(
+                    engine, paths, item, product_data.layout_root
+                )
+                if observation.own_state is BoundaryState.UNOBSERVABLE:
+                    unobservable = True
+                    blockers.append(item.workspace)
+                elif observation.own_state in (
+                    BoundaryState.RUNNING,
+                    BoundaryState.PARTLY_STOPPED,
+                ):
+                    blockers.append(item.workspace)
+            if blockers:
+                commands = "; ".join(
+                    f"finecode-hub stop {product} {workspace}" for workspace in blockers
+                )
+                if unobservable:
+                    raise HubRefusal(
+                        ReasonName.ENGINE_UNOBSERVABLE,
+                        f"Boundary state is unobservable; stop each running boundary first: {commands}",
+                        product=product,
+                        workspaces=blockers,
+                    )
+                raise HubRefusal(
+                    ReasonName.BOUNDARY_NOT_STOPPED,
+                    f"Boundaries are still running; stop each first: {commands}",
+                    product=product,
+                    workspaces=blockers,
+                )
         with StateLock(paths).hold():
             registry = read_registry(paths.registry_path)
             owned = registry.products.get(product)

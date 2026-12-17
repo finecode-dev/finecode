@@ -45,6 +45,7 @@ from finecode_hub.products.records import (
 )
 from finecode_hub.records import read_registry
 from tests.support import forge
+from tests.support.definitions import CONTAINER_TABLE
 
 
 def _load() -> tuple[ModuleType, ModuleType]:
@@ -92,6 +93,7 @@ def _definition(primary_url: str, second_url: str, optional: bool = True) -> byt
         'path = "extensions/second"\n'
         f'url = "{second_url}"\n'
         f"optional = {'true' if optional else 'false'}\n"
+        + CONTAINER_TABLE
     ).encode()
 
 
