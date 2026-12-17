@@ -35,6 +35,52 @@ Command `finecode-hub`:
 stdout. Exit codes: 0 success; 1 refusal or failure; 2 usage; 3
 server-release-mismatch; 130 Ctrl-C.
 
+## Products
+
+A product is registered from one `finecode-product.toml` at the primary
+repository's root: `format = 1`, one `[[repositories]]` entry with
+`path = "."` naming the primary URL, further entries with POSIX relative
+paths, `personal_files`, `templates` and `setup` commands. Unknown keys
+are shown and never acted on. A URL outside the rule (`ext::`, `file://`,
+a local path, another helper, a `-` host or user) is refused before any
+git process starts.
+
+Registration is two calls. `propose --url URL [--ref R] | --file PATH
+--layout-root L` shows the definition at the resolved commit, its digest,
+the credential references it proposes, and the store paths it found — and
+records nothing. `register NAME ... --confirm-digest DIGEST` confirms
+exactly the shown digest (or confirms at a terminal prompt, default no)
+and follows the operation to its outcome. The Hub re-reads the definition
+at the confirmed commit and refuses `proposal-stale` when it changed.
+`reconfirm NAME … --layout-root L` repeats the flow: the proposal is
+shown against `L`, while the confirmation always records at the recorded
+layout root, and retries repositories recorded missing; placed and
+confirmed-existing stores are never replaced. With exactly one product registered, `NAME` may be
+omitted; with none or several it is required, and the refusal lists the
+registered names.
+
+A credential reference names where a credential is by URL prefix, never
+the secret itself: an ssh key or ssh config file for ssh URLs, an agent
+socket for ssh URLs, a helper for https URLs. References under the layout
+root, through a symlink or missing are refused. The proposal offers only
+references from the host user's own `~/.ssh` files (`id_ed25519`,
+`id_ecdsa`, `id_rsa`, `config`); anything else is named explicitly with
+`--credential KIND:PREFIX=VALUE`, and `--accept-proposed-credentials`
+confirms what the proposal showed. A first ssh registration needs its
+known hosts in that confirmed ssh config: a key reference alone fails
+`unknown-host-key` naming the host.
+
+Every registration first lists each path it will create in the staging
+list `<state>/staging/<product>.json`, then creates it. Killing the
+server at any point leaves the product not registered or wholly
+registered; rerunning the registration completes it, and a planted entry
+at a listed path refuses naming it. `unregister` deletes the product
+record, its staging list and its Hub-owned repositories and lists what it
+removed; the layout root and its stores stay — they are the user's.
+Existing wrappers without a Hub record are proposals only (`propose-layout
+NAME --layout-root L` lists them beside today's records) until personal
+files land.
+
 ## API
 
 The API is JSON-RPC 2.0 over a Unix socket. Find the socket with

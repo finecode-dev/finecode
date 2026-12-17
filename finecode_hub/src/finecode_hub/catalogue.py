@@ -2,13 +2,45 @@
 
 from __future__ import annotations
 
+import os
+import pwd
+from pathlib import Path
+
+from finecode_hub.errors import HubRefusal, ReasonName
+from finecode_hub.gitsafe.runner import HubGit
+
 from .api_types import OperationScope
 from .engine import OperationCatalogue, OperationSpec, run_status
+from .paths import HubPaths, server_environment
+from .products import ops as product_ops
 from .records import IfServerDies
 
 
-def release_catalogue() -> OperationCatalogue:
-    """The operations this release serves."""
+def release_catalogue(paths: HubPaths) -> OperationCatalogue:
+    """The operations this release serves, closed over the install."""
+    # Owner-only from the start: makedirs applies its mode to the leaf
+    # alone, so each missing level is created with mode 0700 itself.
+    # ensure_state_dir rightly refuses anything else at startup.
+    for directory in (paths.state_dir, paths.repositories_dir):
+        if os.path.islink(directory):
+            raise HubRefusal(
+                ReasonName.STATE_DIR_UNSAFE,
+                f"State directory entry is a symlink: {directory}",
+                path=str(directory),
+            )
+        if not directory.exists():
+            try:
+                directory.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            else:
+                os.chmod(directory, 0o700)
+    home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+    git = HubGit(
+        paths.repositories_dir,
+        environment=server_environment(paths),
+        user_home=home,
+    )
     return OperationCatalogue(
         [
             OperationSpec(
@@ -22,6 +54,14 @@ def release_catalogue() -> OperationCatalogue:
                 allowed_outside_version_range=True,
                 initial_workspace_exclusion=False,
                 run=run_status,
-            )
+            ),
+            product_ops.propose_registration_spec(paths, git, home),
+            product_ops.register_product_spec(paths, git),
+            product_ops.reconfirm_product_spec(paths, git),
+            product_ops.set_credentials_spec(paths),
+            product_ops.record_supported_range_spec(paths),
+            product_ops.unregister_product_spec(paths),
+            product_ops.move_ownership_spec(paths),
+            product_ops.propose_layout_spec(paths),
         ]
     )

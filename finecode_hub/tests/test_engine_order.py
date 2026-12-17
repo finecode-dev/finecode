@@ -328,6 +328,12 @@ async def test_release_catalogue_is_own_code_and_loads_no_extension(
     assert release_catalogue(paths).names() == [
         "status",
         "propose_registration",
+        "register_product",
+        "reconfirm_product",
+        "set_credentials",
+        "record_supported_range",
+        "unregister_product",
+        "move_ownership",
         "propose_layout",
     ]
     script = (
@@ -354,7 +360,17 @@ async def test_release_catalogue_is_own_code_and_loads_no_extension(
     stdout, stderr = await child.communicate()
     assert child.returncode == 0, stderr.decode()
     loaded = json.loads(stdout.decode())
-    assert loaded["names"] == ["status", "propose_registration", "propose_layout"]
+    assert loaded["names"] == [
+        "status",
+        "propose_registration",
+        "register_product",
+        "reconfirm_product",
+        "set_credentials",
+        "record_supported_range",
+        "unregister_product",
+        "move_ownership",
+        "propose_layout",
+    ]
     assert loaded["bad"] == []
 
 
@@ -369,7 +385,17 @@ async def test_workspace_config_naming_an_operation_has_no_effect(
     monkeypatch.chdir(workspace)
     paths = _paths_at(tmp_path / "state")
     catalogue = release_catalogue(paths)
-    assert catalogue.names() == ["status", "propose_registration", "propose_layout"]
+    assert catalogue.names() == [
+        "status",
+        "propose_registration",
+        "register_product",
+        "reconfirm_product",
+        "set_credentials",
+        "record_supported_range",
+        "unregister_product",
+        "move_ownership",
+        "propose_layout",
+    ]
 
 
 async def test_overview_lists_owner_only_for_foreign_products(

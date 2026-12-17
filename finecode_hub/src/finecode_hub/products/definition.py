@@ -1,0 +1,189 @@
+"""The product definition file: parsing and digest, no interpretation.
+
+``parse_definition`` reads TOML with ``tomllib`` as data and builds a
+``ProductDefinition``. Every refusal is a ``HubRefusal``; an unknown key is
+listed, never acted on. ``setup`` and ``templates`` stay data here.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import tomllib
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from typing import Any
+
+from finecode_hub.errors import HubRefusal, ReasonName
+from finecode_hub.gitsafe.urls import RemoteUrl, UrlRefused, parse_remote_url
+
+SUPPORTED_FORMAT = 1
+
+
+@dataclass(frozen=True)
+class RepositoryDef:
+    """One repository of the definition: ``path`` is ``.`` for the primary."""
+
+    path: PurePosixPath
+    url: RemoteUrl
+    optional: bool
+
+
+@dataclass(frozen=True)
+class ProductDefinition:
+    """The parsed ``finecode-product.toml``: data only, nothing interpreted."""
+
+    format: int
+    repositories: tuple[RepositoryDef, ...]
+    personal_files: tuple[PurePosixPath, ...]
+    templates: tuple[PurePosixPath, ...]
+    setup: tuple[tuple[str, ...], ...]
+    unknown_keys: tuple[str, ...]
+
+
+def definition_digest(data: bytes) -> str:
+    """The SHA-256 hex of the definition file bytes."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def _invalid(key: str, message: str) -> HubRefusal:
+    return HubRefusal(ReasonName.DEFINITION_INVALID, message, key=key)
+
+
+def _check_relative_path(text: object, key: str) -> PurePosixPath:
+    """A POSIX relative path with no ``..`` part; the caller names ``key``."""
+    if not isinstance(text, str) or text == "":
+        raise _invalid(key, f"Definition path is not a relative path: {text!r}")
+    path = PurePosixPath(text)
+    if path.is_absolute() or ".." in path.parts:
+        raise _invalid(key, f"Definition path escapes the product: {text!r}")
+    return path
+
+
+def _check_path_list(value: object, key: str) -> tuple[PurePosixPath, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise _invalid(key, f"Definition key {key!r} is not a list")
+    return tuple(_check_relative_path(entry, key) for entry in value)
+
+
+def _check_setup(value: object) -> tuple[tuple[str, ...], ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise _invalid("setup", "Definition key 'setup' is not a list")
+    commands: list[tuple[str, ...]] = []
+    for command in value:
+        if not isinstance(command, list) or not command:
+            raise _invalid("setup", "Definition setup command is empty")
+        for argument in command:
+            if not isinstance(argument, str) or argument == "":
+                raise _invalid("setup", "Definition setup argument is empty")
+        commands.append(tuple(command))
+    return tuple(commands)
+
+
+def parse_definition(data: bytes) -> ProductDefinition:
+    """Parse definition file bytes; refuse anything malformed.
+
+    Every refusal is ``definition-invalid`` naming the key, except an
+    unsupported ``format`` (``definition-format-unsupported`` naming both
+    versions) and a URL outside the rule (``url-refused`` naming the URL).
+    """
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _invalid(
+            "finecode-product.toml", f"Definition file is not UTF-8: {exc}"
+        ) from exc
+    try:
+        document = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise _invalid(
+            "finecode-product.toml", f"Definition file is not valid TOML: {exc}"
+        ) from exc
+    if not isinstance(document, dict):
+        raise _invalid("finecode-product.toml", "Definition file is not a TOML table")
+
+    unknown = [
+        key
+        for key in document
+        if key not in ("format", "repositories", "personal_files", "templates", "setup")
+    ]
+
+    format_value: Any = document.get("format")
+    if format_value is None or isinstance(format_value, bool):
+        raise _invalid("format", "Definition key 'format' is missing or not an integer")
+    if not isinstance(format_value, int):
+        raise _invalid("format", "Definition key 'format' is not an integer")
+    if format_value != SUPPORTED_FORMAT:
+        raise HubRefusal(
+            ReasonName.DEFINITION_FORMAT_UNSUPPORTED,
+            f"Definition format {format_value} is not supported "
+            f"(supported: {SUPPORTED_FORMAT})",
+            format=format_value,
+            supportedFormat=SUPPORTED_FORMAT,
+        )
+
+    raw_repositories = document.get("repositories")
+    if not isinstance(raw_repositories, list):
+        raise _invalid("repositories", "Definition key 'repositories' is not a list")
+
+    repositories: list[RepositoryDef] = []
+    for entry in raw_repositories:
+        if not isinstance(entry, dict):
+            raise _invalid("repositories", "Definition repository is not a table")
+        for key in entry:
+            if key not in ("path", "url", "optional"):
+                path_hint = entry.get("path")
+                unknown.append(f"{path_hint}:{key}" if path_hint else str(key))
+        raw_path = entry.get("path")
+        if not isinstance(raw_path, str):
+            raise _invalid("path", "Definition repository has no path")
+        path = _check_relative_path(raw_path, "path")
+        raw_url = entry.get("url")
+        if not isinstance(raw_url, str):
+            raise _invalid("url", f"Definition repository {raw_path!r} has no url")
+        try:
+            url = parse_remote_url(raw_url)
+        except UrlRefused as exc:
+            raise HubRefusal(
+                ReasonName.URL_REFUSED,
+                f"Definition url is refused: {exc.url} ({exc.detail})",
+                url=exc.url,
+            ) from exc
+        raw_optional = entry.get("optional", False)
+        if not isinstance(raw_optional, bool):
+            raise _invalid(
+                "optional",
+                f"Definition repository {raw_path!r} optional is not a boolean",
+            )
+        repositories.append(RepositoryDef(path=path, url=url, optional=raw_optional))
+
+    primaries = [repo for repo in repositories if repo.path.as_posix() == "."]
+    if not primaries:
+        raise _invalid("repositories", "Definition names no primary repository ('.')")
+    if len(primaries) > 1:
+        raise _invalid(
+            "repositories", "Definition names two primary repositories ('.')"
+        )
+    if primaries[0].optional:
+        raise _invalid("optional", "Definition primary repository is marked optional")
+
+    seen: set[str] = set()
+    for repo in repositories:
+        name = repo.path.as_posix()
+        if name in seen:
+            raise _invalid("path", f"Definition repeats repository path: {name!r}")
+        seen.add(name)
+
+    return ProductDefinition(
+        format=SUPPORTED_FORMAT,
+        repositories=tuple(repositories),
+        personal_files=_check_path_list(
+            document.get("personal_files"), "personal_files"
+        ),
+        templates=_check_path_list(document.get("templates"), "templates"),
+        setup=_check_setup(document.get("setup")),
+        unknown_keys=tuple(unknown),
+    )

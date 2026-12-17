@@ -15,6 +15,18 @@ from .errors import HubRefusal, ReasonName
 SOCKET_PATH_LIMIT = 107
 
 
+def server_environment(paths: HubPaths) -> dict[str, str]:
+    """The exact environment Hub-started processes run with."""
+    _ = paths
+    home = pwd.getpwuid(os.geteuid()).pw_dir
+    return {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": home,
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+    }
+
+
 @dataclass(frozen=True)
 class InstallIdentity:
     """Identifies one Hub install by the realpath of its prefix."""
@@ -55,6 +67,18 @@ class HubPaths:
     @property
     def repositories_dir(self) -> Path:
         return self.state_dir / "repositories"
+
+    @property
+    def products_dir(self) -> Path:
+        return self.state_dir / "products"
+
+    @property
+    def staging_dir(self) -> Path:
+        return self.state_dir / "staging"
+
+    @property
+    def proposals_dir(self) -> Path:
+        return self.repositories_dir / "proposals"
 
     @property
     def registry_path(self) -> Path:

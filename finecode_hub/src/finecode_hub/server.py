@@ -8,7 +8,6 @@ import collections.abc
 import contextlib
 import fcntl
 import os
-import pwd
 import stat
 import sys
 import typing
@@ -46,17 +45,6 @@ METHOD_NOT_FOUND_CODE = -32601
 _SERVER_LIMITS = TransportLimits(
     max_frame_bytes=1024 * 1024, max_queued_bytes=4 * 1024 * 1024
 )
-
-
-def server_environment(paths: HubPaths) -> dict[str, str]:
-    """The exact environment Hub-started processes run with."""
-    home = pwd.getpwuid(os.geteuid()).pw_dir
-    return {
-        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        "HOME": home,
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-    }
 
 
 class LifetimeCondition(typing.Protocol):
@@ -623,7 +611,7 @@ def main(argv: collections.abc.Sequence[str] | None = None) -> int:
         install=InstallIdentity.of_prefix(Path(args.install_prefix)),
     )
     return asyncio.run(
-        run_server(paths, catalogue=release_catalogue(), release=__version__)
+        run_server(paths, catalogue=release_catalogue(paths), release=__version__)
     )
 
 

@@ -10,6 +10,7 @@ import sys
 import typing
 
 from finecode_jsonrpc import (
+    ConnectionClosed,
     JsonObject,
     JsonRpcError,
     JsonRpcStreamConnection,
@@ -19,12 +20,21 @@ from finecode_jsonrpc import (
 from loguru import logger
 
 from . import model, wire
-from .api_types import Target
+from .api_types import OutcomeStatus, Target
 from .errors import HubRefusal, ReasonName
 from .model import API_VERSION
-from .paths import HubPaths
+from .paths import HubPaths, server_environment
+from .products import api as products_api
+from .products.api import (
+    ConfirmedRegistration,
+    LayoutProposalJson,
+    ProposalJson,
+    RegistrationResultJson,
+    UnregisterResultJson,
+)
+from .products.credential_refs import refs_to_json
+from .products.records import CredentialRef, Source
 from .records import RecordLoaded, read_record
-from .server import server_environment
 
 _HANDSHAKE_TIMEOUT = 10.0
 _REQUEST_TIMEOUT = 30.0
@@ -49,6 +59,24 @@ class ServerReleaseMismatch(Exception):
 
 def _refusal_from_data(data: typing.Any) -> HubRefusal | None:
     return HubRefusal.from_wire(typing.cast(JsonValue, data))
+
+
+def _bad_result(operation: str) -> HubRefusal:
+    return HubRefusal(
+        ReasonName.INVALID_REQUEST, f"Bad {operation} result from the server"
+    )
+
+
+def _checked_result(
+    result: JsonValue, operation: str, keys: collections.abc.Collection[str]
+) -> JsonObject:
+    """A result naming every key the release reads, or a typed refusal."""
+    if not isinstance(result, dict):
+        raise _bad_result(operation)
+    for key in keys:
+        if key not in result:
+            raise _bad_result(operation)
+    return result
 
 
 class HubClient:
@@ -170,9 +198,22 @@ class HubClient:
         loop = asyncio.get_running_loop()
         waiter: asyncio.Future[model.FinishedEvent] = loop.create_future()
         self._finished_waiters.setdefault(operation_id, []).append(waiter)
-        if timeout is None:
-            return await waiter
-        return await asyncio.wait_for(waiter, timeout)
+        closed = asyncio.ensure_future(self._connection.wait_closed())
+        try:
+            _ = await asyncio.wait(
+                {waiter, closed}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            _ = closed.cancel()
+        if waiter.done():
+            return waiter.result()
+        waiters = self._finished_waiters.get(operation_id, [])
+        if waiter in waiters:
+            waiters.remove(waiter)
+        _ = waiter.cancel()
+        if closed.done() and not closed.cancelled():
+            raise ConnectionClosed(closed.result())
+        raise TimeoutError
 
     async def request_raw(
         self, method: str, params: JsonObject | None, *, timeout: float | None = None
@@ -296,6 +337,207 @@ class HubClient:
             return wire.parse_overview(answered.result)
         except wire.WireError:
             raise HubRefusal(ReasonName.INVALID_REQUEST, "Bad status result") from None
+
+    async def _query(
+        self, operation: str, params: JsonObject, *, timeout: float | None = None
+    ) -> JsonObject:
+        answered = await self.call(
+            operation, {"product": None, "workspace": None}, params, timeout=timeout
+        )
+        if not isinstance(answered, model.Answered):
+            raise _bad_result(operation)
+        return answered.result
+
+    async def _change(
+        self,
+        operation: str,
+        product: str,
+        params: JsonObject,
+        *,
+        timeout: float | None = None,
+    ) -> JsonObject:
+        """Run a product operation to its outcome, refusing on failure.
+
+        The subscribe registers the connection for the finished event;
+        the server replays a recorded outcome when the operation already
+        finished between the call and the subscribe.
+        """
+        started = await self.call(
+            operation,
+            {"product": product, "workspace": None},
+            params,
+            timeout=timeout,
+        )
+        if isinstance(started, model.Answered):
+            return started.result
+        await self.subscribe(started.operation_id, timeout=timeout)
+        outcome = (
+            await self.wait_finished(started.operation_id, timeout=timeout)
+        ).outcome
+        if outcome.status is OutcomeStatus.DONE:
+            return outcome.result if outcome.result is not None else {}
+        try:
+            reason = ReasonName(outcome.reason or "operation-failed")
+        except ValueError:
+            reason = ReasonName.OPERATION_FAILED
+        raise HubRefusal(
+            reason,
+            f"Operation {operation} failed: {outcome.reason or 'unknown'}",
+            **outcome.concerns,
+        )
+
+    async def propose_registration(
+        self,
+        source: Source,
+        layout_root: str,
+        credentials: collections.abc.Sequence[CredentialRef] = (),
+        *,
+        timeout: float | None = None,
+    ) -> ProposalJson:
+        """Propose a registration; records nothing."""
+        result = await self._query(
+            "propose_registration",
+            typing.cast(
+                JsonObject,
+                {
+                    "source": products_api.source_to_json(source),
+                    "layoutRoot": layout_root,
+                    "credentials": refs_to_json(credentials),
+                },
+            ),
+            timeout=timeout,
+        )
+        return typing.cast(
+            ProposalJson,
+            _checked_result(
+                result,
+                "propose_registration",
+                (
+                    "source",
+                    "commit",
+                    "definition",
+                    "definitionDigest",
+                    "unknownKeys",
+                    "credentials",
+                    "existingStores",
+                    "layoutRootExists",
+                ),
+            ),
+        )
+
+    async def propose_layout(
+        self, layout_root: str, product: str, *, timeout: float | None = None
+    ) -> LayoutProposalJson:
+        """Propose registering existing wrappers; registers nothing."""
+        result = await self._query(
+            "propose_layout",
+            {"layoutRoot": layout_root, "product": product},
+            timeout=timeout,
+        )
+        return typing.cast(
+            LayoutProposalJson,
+            _checked_result(
+                result,
+                "propose_layout",
+                ("wrappersWithoutRecord", "completeness", "ownership"),
+            ),
+        )
+
+    async def register_product(
+        self,
+        product: str,
+        confirmed: ConfirmedRegistration,
+        *,
+        timeout: float | None = None,
+    ) -> RegistrationResultJson:
+        """Register a product from its confirmation, following it to completion."""
+        result = await self._change(
+            "register_product",
+            product,
+            typing.cast(
+                JsonObject,
+                products_api.confirmed_registration_to_json(confirmed),
+            ),
+            timeout=timeout,
+        )
+        return typing.cast(
+            RegistrationResultJson,
+            _checked_result(
+                result, "register_product", ("layoutRoot", "commit", "stores")
+            ),
+        )
+
+    async def reconfirm_product(
+        self,
+        product: str,
+        confirmed: ConfirmedRegistration,
+        *,
+        timeout: float | None = None,
+    ) -> RegistrationResultJson:
+        """Re-confirm a product, following it to completion.
+
+        The confirmation's layout root is not sent: the server uses the
+        recorded one and refuses when they differ.
+        """
+        result = await self._change(
+            "reconfirm_product",
+            product,
+            typing.cast(
+                JsonObject,
+                products_api.confirmed_registration_to_json(
+                    confirmed, include_layout_root=False
+                ),
+            ),
+            timeout=timeout,
+        )
+        return typing.cast(
+            RegistrationResultJson,
+            _checked_result(
+                result, "reconfirm_product", ("layoutRoot", "commit", "stores")
+            ),
+        )
+
+    async def set_credentials(
+        self,
+        product: str,
+        credentials: collections.abc.Sequence[CredentialRef],
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        """Replace one product's credential references atomically."""
+        _ = await self._change(
+            "set_credentials",
+            product,
+            typing.cast(JsonObject, {"credentials": refs_to_json(credentials)}),
+            timeout=timeout,
+        )
+
+    async def record_supported_range(
+        self, product: str, specifier: str, *, timeout: float | None = None
+    ) -> None:
+        """Write one product's supported Hub versions to the registry."""
+        _ = await self._change(
+            "record_supported_range",
+            product,
+            {"supportedHubVersions": specifier},
+            timeout=timeout,
+        )
+
+    async def move_ownership(
+        self, product: str, *, timeout: float | None = None
+    ) -> None:
+        """Move a product's ownership to this install."""
+        _ = await self._change("move_ownership", product, {}, timeout=timeout)
+
+    async def unregister_product(
+        self, product: str, *, timeout: float | None = None
+    ) -> UnregisterResultJson:
+        """Unregister a product, deleting the state this part owns."""
+        result = await self._change("unregister_product", product, {}, timeout=timeout)
+        return typing.cast(
+            UnregisterResultJson,
+            _checked_result(result, "unregister_product", ("removed",)),
+        )
 
     async def close(self) -> None:
         await self._connection.close()

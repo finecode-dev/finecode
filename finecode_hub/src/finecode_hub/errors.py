@@ -40,6 +40,17 @@ class ReasonName(enum.StrEnum):
     OPERATION_TIMED_OUT = "operation-timed-out"
     OPERATION_CANCELLED = "operation-cancelled"
     OPERATION_FAILED = "operation-failed"
+    DEFINITION_INVALID = "definition-invalid"
+    DEFINITION_FORMAT_UNSUPPORTED = "definition-format-unsupported"
+    URL_REFUSED = "url-refused"
+    LAYOUT_ROOT_UNSAFE = "layout-root-unsafe"
+    LAYOUT_ROOT_MISMATCH = "layout-root-mismatch"
+    STORE_CONFLICT = "store-conflict"
+    STAGING_CONFLICT = "staging-conflict"
+    FETCH_FAILED = "fetch-failed"
+    PROPOSAL_STALE = "proposal-stale"
+    CREDENTIAL_REFUSED = "credential-refused"
+    ALREADY_REGISTERED = "already-registered"
 
 
 class Concerns(TypedDict, total=False):
@@ -52,8 +63,13 @@ class Concerns(TypedDict, total=False):
     install: InstallRef
     path: str
     key: str
+    url: str
+    repository: str
+    layoutRoot: str
+    otherPath: str
     release: str
     range: str | None
+    supportedFormat: int
     format: JsonValue
     cause: str
     limit: int
@@ -118,6 +134,14 @@ def _check_concerns(raw: dict[str, JsonValue]) -> Concerns:
         concerns["path"] = value
     if isinstance(value := raw.get("key"), str):
         concerns["key"] = value
+    if isinstance(value := raw.get("url"), str):
+        concerns["url"] = value
+    if isinstance(value := raw.get("repository"), str):
+        concerns["repository"] = value
+    if isinstance(value := raw.get("layoutRoot"), str):
+        concerns["layoutRoot"] = value
+    if isinstance(value := raw.get("otherPath"), str):
+        concerns["otherPath"] = value
     if isinstance(value := raw.get("release"), str):
         concerns["release"] = value
     if isinstance(value := raw.get("cause"), str):
@@ -133,6 +157,9 @@ def _check_concerns(raw: dict[str, JsonValue]) -> Concerns:
     limit = raw.get("limit")
     if isinstance(limit, int) and not isinstance(limit, bool):
         concerns["limit"] = limit
+    supported = raw.get("supportedFormat")
+    if isinstance(supported, int) and not isinstance(supported, bool):
+        concerns["supportedFormat"] = supported
     if "format" in raw:
         concerns["format"] = raw["format"]
     if (version := _check_api_version(raw.get("serverApiVersion"))) is not None:

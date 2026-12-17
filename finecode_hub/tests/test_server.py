@@ -161,6 +161,12 @@ async def test_request_before_handshake_refused() -> None:
             "operations": [
                 {"name": "status", "scope": "query"},
                 {"name": "propose_registration", "scope": "query"},
+                {"name": "register_product", "scope": "product"},
+                {"name": "reconfirm_product", "scope": "product"},
+                {"name": "set_credentials", "scope": "product"},
+                {"name": "record_supported_range", "scope": "product"},
+                {"name": "unregister_product", "scope": "product"},
+                {"name": "move_ownership", "scope": "product"},
                 {"name": "propose_layout", "scope": "query"},
             ]
         }
@@ -556,6 +562,12 @@ async def test_bad_params_answered_with_todays_messages() -> None:
             "operations": [
                 {"name": "status", "scope": "query"},
                 {"name": "propose_registration", "scope": "query"},
+                {"name": "register_product", "scope": "product"},
+                {"name": "reconfirm_product", "scope": "product"},
+                {"name": "set_credentials", "scope": "product"},
+                {"name": "record_supported_range", "scope": "product"},
+                {"name": "unregister_product", "scope": "product"},
+                {"name": "move_ownership", "scope": "product"},
                 {"name": "propose_layout", "scope": "query"},
             ]
         }
