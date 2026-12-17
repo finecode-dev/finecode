@@ -177,6 +177,28 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = recreate.add_argument(
         "--yes", action="store_true", help="acknowledge the layer loss without asking"
     )
+    services = sub.add_parser("services", help="Start or stop a product's services.")
+    services_sub = services.add_subparsers(dest="services_command", required=True)
+    services_start = services_sub.add_parser(
+        "start", help="Start a product's services."
+    )
+    _ = services_start.add_argument("name", nargs="?", help="the product")
+    _ = services_start.add_argument(
+        "--service",
+        action="append",
+        default=None,
+        metavar="NAME",
+        help="a service to start (repeatable)",
+    )
+    services_stop = services_sub.add_parser("stop", help="Stop a product's services.")
+    _ = services_stop.add_argument("name", nargs="?", help="the product")
+    _ = services_stop.add_argument(
+        "--service",
+        action="append",
+        default=None,
+        metavar="NAME",
+        help="a service to stop (repeatable)",
+    )
     propose_layout = sub.add_parser(
         "propose-layout", help="Show existing wrappers without a Hub record."
     )
@@ -427,6 +449,15 @@ def _print_status_human(overview: model.Overview) -> None:
             f"outcome {outcome.operation_id} {outcome.operation} "
             f"{outcome.status} {outcome.reason or ''}".rstrip()
         )
+        if outcome.operation == "start" and outcome.result is not None:
+            raw_services = outcome.result.get("services")
+            if isinstance(raw_services, list):
+                for report in raw_services:
+                    if isinstance(report, dict) and report.get("outcome") == "failed":
+                        print(
+                            f"  service {report.get('service')} failed: "
+                            f"{report.get('detail') or ''}"
+                        )
     for problem in overview.record_problems:
         print(f"record problem {problem.reason.value} {problem.message}")
     for view in overview.workspaces:
@@ -442,6 +473,11 @@ def _print_status_human(overview: model.Overview) -> None:
             print(f"  image {view.repo_digest}")
         if view.prepared_under_definition:
             print("  prepared under an older definition")
+    for view in overview.services:
+        print(
+            f"service {view.product}/{view.service} {view.state} "
+            f"container {view.container or '-'}"
+        )
     for wrapper in overview.unregistered_wrappers:
         print(f"unregistered wrapper {wrapper.product} {wrapper.path}")
     for made in overview.made_paths:
@@ -449,6 +485,50 @@ def _print_status_human(overview: model.Overview) -> None:
             f"made path {made.path} workspace {made.product}/{made.workspace} "
             f"operation {made.operation_id} ({made.phase})"
         )
+
+
+def _print_service_report(report: typing.Any) -> None:
+    if not isinstance(report, dict):
+        return
+    line = (
+        f"service {report.get('service')} {report.get('outcome')} "
+        f"{report.get('state')} {report.get('container') or '-'}"
+    )
+    detail = report.get("detail")
+    if detail:
+        line = f"{line} {detail}"
+    print(line)
+
+
+def _print_service_reports(result: dict[str, typing.Any]) -> None:
+    raw_services = result.get("services")
+    if isinstance(raw_services, list):
+        for report in raw_services:
+            _print_service_report(report)
+    forwarder = result.get("forwarder")
+    if isinstance(forwarder, dict):
+        _print_service_report(forwarder)
+
+
+async def _cmd_services(
+    paths: HubPaths,
+    command: collections.abc.Sequence[str] | None,
+    release: str,
+    *,
+    action: str,
+    name: str | None,
+    services: list[str] | None,
+) -> dict[str, typing.Any]:
+    client = await ensure_server(paths, release=release, server_command=command)
+    try:
+        product = await _resolve_product(client, name)
+        if action == "start":
+            result = await client.start_services(product, services)
+        else:
+            result = await client.stop_services(product, services)
+        return typing.cast(dict[str, typing.Any], result)
+    finally:
+        await client.close()
 
 
 def _source_from_args(args: argparse.Namespace) -> Source:
@@ -885,6 +965,35 @@ def main(
             outcome = outcome_event.outcome
             print(f"outcome {outcome.status} {outcome.reason or ''}".rstrip())
         return _EXIT_OK
+    if args.command == "services":
+        try:
+            result = _run_blocking(
+                _cmd_services(
+                    hub_paths,
+                    server_command,
+                    release,
+                    action=args.services_command,
+                    name=args.name,
+                    services=list(args.service) if args.service else None,
+                )
+            )
+        except _UsageError as exc:
+            print(f"finecode-hub: error: {exc}", file=sys.stderr)
+            return _EXIT_USAGE
+        except ServerReleaseMismatch as exc:
+            _print_mismatch(exc)
+            return _EXIT_MISMATCH
+        except HubRefusal as exc:
+            if as_json:
+                _print_refusal_json(exc)
+            else:
+                _print_refusal_human(exc)
+            return _EXIT_REFUSAL
+        if as_json:
+            _print_json(result)
+        else:
+            _print_service_reports(result)
+        return _EXIT_OK
     if args.command in ("start", "stop", "recreate"):
         try:
             result = _run_blocking(
@@ -915,6 +1024,7 @@ def main(
             print(
                 f"boundary {result.get('boundaryState')} container {result.get('container')}"
             )
+            _print_service_reports(result)
             for report in result.get("startCommands") or []:
                 command_text = " ".join(
                     str(part) for part in report.get("command") or []
@@ -924,6 +1034,7 @@ def main(
                 )
         elif args.command == "stop":
             print(f"boundary {result.get('boundaryState')}")
+            _print_service_reports(result)
         else:
             print(
                 f"boundary {result.get('boundaryState')} container {result.get('container')}"

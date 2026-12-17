@@ -23,6 +23,13 @@ def _key(argv: list[str]) -> str:
         return "compose"
     if argv[0] == "image" and len(argv) > 1 and argv[1] == "inspect":
         return "image_inspect"
+    if argv[0] == "network" and len(argv) > 1:
+        if argv[1] == "inspect":
+            return "network_inspect"
+        if argv[1] == "create":
+            return "network_create"
+        if argv[1] == "rm":
+            return "network_rm"
     return argv[0]
 
 

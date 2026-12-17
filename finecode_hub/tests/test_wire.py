@@ -51,6 +51,7 @@ def _overview_sample() -> JsonObject:
         "operations": [],
         "outcomes": [],
         "workspaces": [],
+        "services": [],
         "unregisteredWrappers": [],
         "madePaths": [],
         "recordProblems": [
@@ -315,3 +316,24 @@ def test_supported_versions_only_for_owned_products() -> None:
     by_name = {entry["name"]: entry for entry in document["products"]}
     assert by_name["p"].get("supportedHubVersions") is None
     assert "supportedHubVersions" not in by_name["q"]
+
+
+def test_overview_wire_round_trips_services_and_tolerates_absence() -> None:
+    """Service views round-trip; an older server without services parses to empty."""
+    from finecode_hub import wire
+
+    overview = _overview_sample()
+    overview["services"] = [
+        {
+            "product": "p",
+            "service": "falkordb",
+            "state": "running",
+            "container": "svc-1",
+        }
+    ]
+    parsed = wire.parse_overview(overview)
+    assert parsed.services[0].service == "falkordb"
+    assert wire.overview_to_wire(parsed) == overview
+    older = _overview_sample()
+    _ = older.pop("services")
+    assert wire.parse_overview(older).services == ()

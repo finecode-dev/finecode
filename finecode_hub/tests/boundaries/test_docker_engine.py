@@ -13,6 +13,7 @@ import pytest
 from finecode_hub.boundaries.docker import DockerEngine, find_docker
 from finecode_hub.boundaries.engine import (
     ComposeProject,
+    EngineAbsent,
     EngineCommandFailed,
     EngineUnavailable,
 )
@@ -172,3 +173,78 @@ async def test_pull_refusal_names_the_image_with_the_output_tail(
         _ = await engine.pull("img:1")
     assert "manifest unknown" in exc_info.value.output_tail
     assert "pull" in exc_info.value.argv
+
+
+async def test_hub_labels_are_parsed_and_others_ignored(tmp_path: Path) -> None:
+    """Hub labels are exposed sorted so services can be found by product."""
+    payload = json.dumps(
+        [
+            {
+                "Id": "cid1",
+                "Name": "/x",
+                "Image": "sha256:abc",
+                "State": {"Status": "running"},
+                "Config": {
+                    "Labels": {
+                        "dev.finecode.hub.service-product": "p1",
+                        "dev.finecode.hub.service": "falkordb",
+                        "com.docker.compose.project": "fchs-abc",
+                        "other": 1,
+                    }
+                },
+                "Mounts": [],
+            }
+        ]
+    )
+    engine, _log, _work = _setup(
+        tmp_path, {"ps": {"stdout": "cid1\n"}, "inspect": {"stdout": payload}}
+    )
+    containers = await engine.list_containers()
+    assert containers[0].hub_labels == (
+        ("dev.finecode.hub.service", "falkordb"),
+        ("dev.finecode.hub.service-product", "p1"),
+    )
+
+
+async def test_missing_docker_raises_engine_absent(tmp_path: Path) -> None:
+    """An absent docker program is distinguishable from an unanswering engine."""
+    engine = DockerEngine(None, environment={}, work_dir=tmp_path)
+    with pytest.raises(EngineAbsent):
+        _ = await engine.list_containers()
+    with pytest.raises(EngineUnavailable):
+        _ = await engine.list_containers()
+
+
+async def test_ensure_network_creates_with_labels_then_accepts_it(
+    tmp_path: Path,
+) -> None:
+    """The services network is created once with the product label."""
+    engine, log, _work = _setup(
+        tmp_path,
+        {
+            "network_inspect": {"exit": 1, "stderr": "Error: No such network: fchs-x"},
+            "network_create": {"stdout": "abc\n"},
+        },
+    )
+    await engine.ensure_network("fchs-x", {"dev.finecode.hub.service-product": "p"})
+    labelled = json.dumps(
+        [{"Name": "fchs-x", "Labels": {"dev.finecode.hub.service-product": "p"}}]
+    )
+    _ = (tmp_path / "fixture.json").write_text(
+        json.dumps({"network_inspect": {"stdout": labelled}}), encoding="utf-8"
+    )
+    await engine.ensure_network("fchs-x", {"dev.finecode.hub.service-product": "p"})
+    argv_seen = [typing.cast(list[str], e["argv"]) for e in _log_entries(log)]
+    creates = [a for a in argv_seen if a[:2] == ["network", "create"]]
+    assert creates == [
+        ["network", "create", "--label", "dev.finecode.hub.service-product=p", "fchs-x"]
+    ]
+
+
+async def test_ensure_network_refuses_a_foreign_network(tmp_path: Path) -> None:
+    """A network of the same name without the label must not be reused."""
+    payload = json.dumps([{"Name": "fchs-x", "Labels": {"other": "1"}}])
+    engine, _log, _work = _setup(tmp_path, {"network_inspect": {"stdout": payload}})
+    with pytest.raises(EngineCommandFailed) as exc:
+        await engine.ensure_network("fchs-x", {"dev.finecode.hub.service-product": "p"})
+    assert "fchs-x" in exc.value.output_tail or "fchs-x" in " ".join(exc.value.argv)

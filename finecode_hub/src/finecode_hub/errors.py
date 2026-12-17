@@ -71,6 +71,9 @@ class ReasonName(enum.StrEnum):
     RECREATE_NOT_ACKNOWLEDGED = "recreate-not-acknowledged"
     ENDPOINT_DIR_UNSAFE = "endpoint-dir-unsafe"
     HIDDEN_PATH_UNSAFE = "hidden-path-unsafe"
+    SERVICE_FAILED = "service-failed"
+    UNKNOWN_SERVICE = "unknown-service"
+    SERVICE_RUNNING = "service-running"
 
 
 class Concerns(TypedDict, total=False):
@@ -111,6 +114,8 @@ class Concerns(TypedDict, total=False):
     hostGid: int
     containerGid: int
     workspaces: list[str]
+    service: str
+    services: list[str]
 
 
 class Refusal(TypedDict):
@@ -237,6 +242,13 @@ def _check_concerns(raw: dict[str, JsonValue]) -> Concerns:
         isinstance(item, str) for item in workspaces
     ):
         concerns["workspaces"] = typing.cast(list[str], list(workspaces))
+    if isinstance(value := raw.get("service"), str):
+        concerns["service"] = value
+    services_concern = raw.get("services")
+    if isinstance(services_concern, list) and all(
+        isinstance(item, str) for item in services_concern
+    ):
+        concerns["services"] = typing.cast(list[str], list(services_concern))
     change = raw.get("change")
     if change in ("definition", "wrapper"):
         concerns["change"] = typing.cast(

@@ -49,6 +49,14 @@ class ContainerInfo:
     project: str | None
     mounts: tuple[MountInfo, ...]
     image_id: str
+    hub_labels: tuple[tuple[str, str], ...] = ()
+
+
+def label_of(container: ContainerInfo, key: str) -> str | None:
+    for label_key, value in container.hub_labels:
+        if label_key == key:
+            return value
+    return None
 
 
 @dataclass(frozen=True)
@@ -86,6 +94,10 @@ class EngineUnavailable(Exception):
         self.cause = cause
 
 
+class EngineAbsent(EngineUnavailable):
+    """The engine's command-line program is not found on the server's PATH."""
+
+
 class EngineCommandFailed(Exception):
     """The engine answered and refused the command."""
 
@@ -116,6 +128,8 @@ class ContainerEngine(Protocol):
     async def remove(self, container_id: str) -> None: ...
 
     async def remove_network(self, name: str) -> None: ...
+
+    async def ensure_network(self, name: str, labels: Mapping[str, str]) -> None: ...
 
     async def exec(
         self,

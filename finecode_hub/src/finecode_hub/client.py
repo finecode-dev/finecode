@@ -22,6 +22,7 @@ from loguru import logger
 from . import model, wire
 from .api_types import OutcomeStatus, Target
 from .boundaries.ops import RecreateResultJson, StartResultJson, StopResultJson
+from .boundaries.services import ServicesResultJson
 from .errors import HubRefusal, ReasonName
 from .model import API_VERSION
 from .paths import HubPaths, server_environment
@@ -627,6 +628,42 @@ class HubClient:
                     "prepareCommands",
                 ),
             ),
+        )
+
+    async def start_services(
+        self,
+        product: str,
+        services: collections.abc.Sequence[str] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> ServicesResultJson:
+        """Start a product's services."""
+        params: dict[str, typing.Any] = {}
+        if services is not None:
+            params["services"] = list(services)
+        result = await self._change(
+            "start_services", product, typing.cast(JsonObject, params), timeout=timeout
+        )
+        return typing.cast(
+            ServicesResultJson, _checked_result(result, "start_services", ("services",))
+        )
+
+    async def stop_services(
+        self,
+        product: str,
+        services: collections.abc.Sequence[str] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> ServicesResultJson:
+        """Stop a product's services."""
+        params: dict[str, typing.Any] = {}
+        if services is not None:
+            params["services"] = list(services)
+        result = await self._change(
+            "stop_services", product, typing.cast(JsonObject, params), timeout=timeout
+        )
+        return typing.cast(
+            ServicesResultJson, _checked_result(result, "stop_services", ("services",))
         )
 
     async def unregister_product(

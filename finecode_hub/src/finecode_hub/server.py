@@ -27,6 +27,7 @@ from . import __version__, model, wire
 from .boundaries.docker import DockerEngine
 from .boundaries.engine import ContainerEngine
 from .boundaries.lifetime import BoundariesRun
+from .boundaries.telemetry import delete_retired, sweep
 from .catalogue import release_catalogue
 from .config import read_hub_config
 from .engine import Engine, OperationCatalogue, ProgressSink
@@ -37,6 +38,7 @@ from .records import (
     InstallEntry,
     Registry,
     StateLock,
+    read_registry,
     start_failure_to_json,
     update_registry,
     write_record_atomic,
@@ -574,6 +576,7 @@ async def run_server(
         except FileNotFoundError:
             pass
         server = _Server(paths, catalogue, release, container_engine=container_engine)
+        retired: tuple[Path, ...] = ()
         try:
             with StateLock(paths).hold():
                 paths.start_failure_path.unlink(missing_ok=True)
@@ -588,9 +591,14 @@ async def run_server(
                     )
 
                 update_registry(paths.registry_path, _record_install)
+                registered = frozenset(read_registry(paths.registry_path).products)
+                retired = sweep(paths, registered)
         except HubRefusal as exc:
             os.close(lock_fd)
             return _write_start_failure(paths, exc)
+        for retired_path in retired:
+            if not delete_retired(retired_path):
+                logger.warning(f"telemetry sweep: could not delete {retired_path}")
         handle = await start_unix_server(
             paths.socket_path,
             server.on_connection,

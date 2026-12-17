@@ -135,11 +135,29 @@ async def _call(
 
 
 def _cleanup_containers(_paths: HubPaths) -> None:
-    listed = _docker("ps", "-aq").stdout.splitlines()
-    for container_id in listed:
+    """Remove the `fch-` containers and the networks they were attached to.
+
+    Each workspace start creates a `<project>_default` network; leaving them
+    exhausts the engine's default address pool after a few runs.
+    """
+    networks: set[str] = set()
+    for container_id in _docker("ps", "-aq").stdout.splitlines():
         name = _docker("inspect", "-f", "{{.Name}}", container_id).stdout.strip()
         if "fch-" in name:
+            attached = _docker(
+                "inspect",
+                "-f",
+                "{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}\n{{end}}",
+                container_id,
+            )
+            networks |= {
+                network.strip()
+                for network in attached.stdout.splitlines()
+                if network.strip() not in ("", "bridge", "host", "none")
+            }
             _ = _docker("rm", "-f", container_id, timeout=60)
+    for network in sorted(networks):
+        _ = _docker("network", "rm", network, timeout=60)
 
 
 def _container_ip(container_id: str) -> str:

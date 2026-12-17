@@ -338,6 +338,8 @@ async def test_release_catalogue_is_own_code_and_loads_no_extension(
         "start",
         "stop",
         "recreate",
+        "start_services",
+        "stop_services",
     ]
     script = (
         "import json, sys;"
@@ -376,6 +378,8 @@ async def test_release_catalogue_is_own_code_and_loads_no_extension(
         "start",
         "stop",
         "recreate",
+        "start_services",
+        "stop_services",
     ]
     assert loaded["bad"] == []
 
@@ -404,6 +408,8 @@ async def test_workspace_config_naming_an_operation_has_no_effect(
         "start",
         "stop",
         "recreate",
+        "start_services",
+        "stop_services",
     ]
 
 

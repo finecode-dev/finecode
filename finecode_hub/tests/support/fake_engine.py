@@ -53,6 +53,10 @@ class FakeEngine:
         self.exec_results: dict[tuple[str, ...], ExecResult] = {}
         self.on_exec: Callable[[tuple[str, ...]], None] | None = None
         self.stop_leaves_running: set[str] = set()
+        self.network_labels: dict[str, dict[str, str]] = {}
+        self.pull_failures: set[str] = set()
+        self.start_failures: set[str] = set()
+        self.start_failures_once: set[str] = set()
         self.engine_made: list[Path] = []
         self._counter = 0
 
@@ -116,6 +120,8 @@ class FakeEngine:
     async def pull(self, image: str) -> ImageInfo:
         await self._enter("pull")
         self._log("pull", image)
+        if image in self.pull_failures:
+            raise EngineCommandFailed(("pull", image), 1, f"pull failed for {image}")
         digest = hashlib.sha256(image.encode()).hexdigest()
         info = ImageInfo(
             reference=image,
@@ -138,8 +144,39 @@ class FakeEngine:
         except (OSError, json.JSONDecodeError):
             parsed = typing.cast(dict[str, object], {})
         services = parsed.get("services") if isinstance(parsed, dict) else None
-        service = services.get("workspace") if isinstance(services, dict) else None
+        service_key = "workspace"
+        service: object = None
+        if isinstance(services, dict):
+            if "workspace" in services:
+                service = services.get("workspace")
+            elif services:
+                service_key = next(iter(services))
+                service = services.get(service_key)
+        # External networks named by the compose file must already exist.
+        networks_decl = parsed.get("networks") if isinstance(parsed, dict) else None
+        if isinstance(networks_decl, dict):
+            for net_value in networks_decl.values():
+                if isinstance(net_value, dict) and net_value.get("external") is True:
+                    net_name = net_value.get("name")
+                    if (
+                        isinstance(net_name, str)
+                        and net_name not in self.networks
+                        and net_name not in self.network_labels
+                    ):
+                        raise EngineCommandFailed(
+                            ("create", project.name), 1, f"network {net_name} not found"
+                        )
+        hub_labels: tuple[tuple[str, str], ...] = ()
         if isinstance(service, dict):
+            raw_labels = service.get("labels")
+            if isinstance(raw_labels, dict):
+                hub_labels = tuple(
+                    sorted(
+                        (k, v)
+                        for k, v in raw_labels.items()
+                        if isinstance(k, str) and isinstance(v, str)
+                    )
+                )
             image_ref = service.get("image")
             if isinstance(image_ref, str) and image_ref in self.images:
                 image_id = self.images[image_ref].image_id
@@ -171,22 +208,47 @@ class FakeEngine:
         self.networks.add(f"{project.name}_default")
         self.containers[container_id] = ContainerInfo(
             id=container_id,
-            name=f"{project.name}-workspace-1",
+            name=f"{project.name}-{service_key}-1",
             status=ContainerStatus.CREATED,
             project=project.name,
             mounts=tuple(mounts),
             image_id=image_id,
+            hub_labels=hub_labels,
         )
         return container_id
 
     async def start(self, container_id: str) -> None:
         await self._enter("start")
         self._log("start", container_id)
-        if not self._window_held():
-            raise AssertionError("engine start outside a window")
         container = self.containers.get(container_id)
         if container is None:
             raise EngineCommandFailed(("start", container_id), 1, "no such container")
+        _exempt = any(
+            k
+            in (
+                "dev.finecode.hub.service-product",
+                "dev.finecode.hub.forwarder-product",
+            )
+            for k, _v in container.hub_labels
+        )
+        if not _exempt and not self._window_held():
+            raise AssertionError("engine start outside a window")
+        if (
+            container.project is not None
+            and container.project in self.start_failures_once
+        ):
+            self.start_failures_once.discard(container.project)
+            raise EngineCommandFailed(
+                ("start", container_id),
+                1,
+                f"start failed for project {container.project}",
+            )
+        if container.project is not None and container.project in self.start_failures:
+            raise EngineCommandFailed(
+                ("start", container_id),
+                1,
+                f"start failed for project {container.project}",
+            )
         self.containers[container_id] = dataclasses.replace(
             container,
             status=ContainerStatus.RUNNING,
@@ -228,6 +290,24 @@ class FakeEngine:
         await self._enter("remove_network")
         self._log("remove_network", name)
         self.networks.discard(name)
+        _ = self.network_labels.pop(name, None)
+
+    async def ensure_network(self, name: str, labels: Mapping[str, str]) -> None:
+        await self._enter("ensure_network")
+        self._log("ensure_network", name, dict(labels))
+        existing = self.network_labels.get(name)
+        if name in self.networks or existing is not None:
+            current = existing or {}
+            if any(current.get(k) != v for k, v in labels.items()):
+                raise EngineCommandFailed(
+                    ("network", "inspect", name),
+                    1,
+                    f"network {name} exists without the required labels",
+                )
+            _ = self.network_labels.setdefault(name, dict(labels))
+            return
+        self.networks.add(name)
+        self.network_labels[name] = dict(labels)
 
     def mountinfo_text(self, container: ContainerInfo) -> str:
         lines = ["0 0 0:1 / / rw,relatime - ext4 /dev/root rw"]

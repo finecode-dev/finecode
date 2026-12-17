@@ -29,4 +29,4 @@ def test_only_the_window_calls_engine_start() -> None:
                 and _is_engine_name(node.func.value)
             ):
                 offenders.add(path.relative_to(SRC).as_posix())
-    assert offenders == {"boundaries/targets.py"}
+    assert offenders == {"boundaries/targets.py", "boundaries/services.py"}

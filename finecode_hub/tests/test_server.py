@@ -171,6 +171,8 @@ async def test_request_before_handshake_refused() -> None:
                 {"name": "start", "scope": "workspace"},
                 {"name": "stop", "scope": "workspace"},
                 {"name": "recreate", "scope": "workspace"},
+                {"name": "start_services", "scope": "product"},
+                {"name": "stop_services", "scope": "product"},
             ]
         }
     finally:
@@ -575,6 +577,8 @@ async def test_bad_params_answered_with_todays_messages() -> None:
                 {"name": "start", "scope": "workspace"},
                 {"name": "stop", "scope": "workspace"},
                 {"name": "recreate", "scope": "workspace"},
+                {"name": "start_services", "scope": "product"},
+                {"name": "stop_services", "scope": "product"},
             ]
         }
     finally:

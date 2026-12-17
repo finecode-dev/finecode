@@ -135,6 +135,39 @@ container until its next start.
 The real-engine tests ran on rootful Docker on Linux; rootless
 Docker, Docker Desktop and Podman are unmeasured.
 
+## Product services
+
+Each product gets one FalkorDB container outside every workspace
+boundary, defined only by the Hub release's templates and found by
+the Hub's service label (`dev.finecode.hub.service-product`). It
+publishes no host port; a workspace reaches it at `falkordb:6379` from
+inside its container, through a per-workspace forwarder container
+that sits on the workspace's own network (alias `falkordb`) and on
+the product's services network and forwards only to FalkorDB. No
+service shares a network with a workspace container, so nothing
+reaches another workspace's container through a service.
+
+A workspace start whose container ends running starts FalkorDB when
+it is not running, before the workspace's start commands, and never
+fails because of FalkorDB; the start's result and `status` name a
+failure. A workspace stop stops only its own forwarder, never
+FalkorDB. `finecode-hub services start [PRODUCT] [--service NAME]...`
+and `finecode-hub services stop [PRODUCT] [--service NAME]...` start
+and stop a product's services; the stop is refused while a workspace
+of the product runs. FalkorDB's data lives in its own volume: it does
+not come from (or go to) the devcontainer's FalkorDB volume, so a
+graph you built in the devcontainer workspace is not here until
+FineCode rebuilds it.
+
+Unregistering a product is refused while a service container
+carrying its label runs (the refusal names
+`finecode-hub services stop <product>`); stopped service containers,
+their data volume and the services network are kept, so registering
+the same product name again reclaims them. Each product's telemetry
+copy lives at `~/.local/state/finecode-hub-telemetry/<product>/`
+(fixed for good, independent of which install owns the product);
+unregistration deletes it.
+
 ## API
 
 The API is JSON-RPC 2.0 over a Unix socket. Find the socket with

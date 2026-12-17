@@ -29,6 +29,7 @@ from .definition import (
     generate,
     is_hidden,
     list_hidden,
+    project_name,
     write_definition,
 )
 from .engine import (
@@ -48,6 +49,13 @@ from .records import (
     list_workspace_records,
     read_workspace_record,
     write_workspace_record,
+)
+from .services import (
+    ProductServices,
+    ServiceReportJson,
+    remove_forwarder,
+    report_json,
+    services_specs,
 )
 
 PREPARE_COMMAND_BOUND_S: Final = 1800.0
@@ -77,10 +85,13 @@ class StartResultJson(TypedDict):
     prepared: bool
     startCommands: list[CommandReportJson]
     repeated: bool
+    services: list[ServiceReportJson]
+    forwarder: ServiceReportJson
 
 
 class StopResultJson(TypedDict):
     boundaryState: BoundaryState
+    forwarder: ServiceReportJson | None
 
 
 class RecreateResultJson(TypedDict):
@@ -116,6 +127,7 @@ def _layout_root(paths: HubPaths, product: str) -> Path:
 async def _run_stop(
     paths: HubPaths,
     engine: ContainerEngine,
+    services: ProductServices,
     context: OperationContext,
     _params: JsonObject,
 ) -> JsonObject:
@@ -170,6 +182,7 @@ async def _run_stop(
                 product=product,
                 workspace=workspace,
             )
+    forwarder_report = await services.stop_forwarder(product, workspace)
     for foreign in observation.foreign:
         if state_of(foreign.status) is BoundaryState.RUNNING:
             raise HubRefusal(
@@ -182,15 +195,22 @@ async def _run_stop(
     final_state = combine_states(
         [after_state, *[state_of(c.status) for c in observation.foreign]]
     )
-    result: StopResultJson = {"boundaryState": final_state}
+    result: StopResultJson = {
+        "boundaryState": final_state,
+        "forwarder": report_json(forwarder_report)
+        if forwarder_report is not None
+        else None,
+    }
     return typing.cast(JsonObject, result)
 
 
-def stop_spec(paths: HubPaths, engine: ContainerEngine) -> OperationSpec:
+def stop_spec(
+    paths: HubPaths, engine: ContainerEngine, services: ProductServices
+) -> OperationSpec:
     """The stop operation over one workspace's own container."""
 
     async def run(context: OperationContext, params: JsonObject) -> JsonObject:
-        return await _run_stop(paths, engine, context, params)
+        return await _run_stop(paths, engine, services, context, params)
 
     return OperationSpec(
         name="stop",
@@ -298,6 +318,16 @@ async def _window_start(
     )
 
 
+async def _services_fields(
+    services: ProductServices, product: str, workspace: str, workspace_project: str
+) -> tuple[list[ServiceReportJson], ServiceReportJson]:
+    ensured = await services.ensure_for_workspace(product, workspace, workspace_project)
+    return (
+        [report_json(item) for item in ensured.services],
+        report_json(ensured.forwarder),
+    )
+
+
 async def _rollback_created(
     paths: HubPaths,
     engine: ContainerEngine,
@@ -314,6 +344,7 @@ async def _rollback_created(
     left (record written without a container); False when unreachable.
     """
     network = f"{project}_default"
+    await remove_forwarder(engine, project)
     try:
         with contextlib.suppress(EngineUnavailable, EngineCommandFailed):
             await engine.stop(container_id, STOP_GRACE_S)
@@ -674,6 +705,7 @@ async def _create_and_prepare(
 async def _start_existing_container(
     paths: HubPaths,
     engine: ContainerEngine,
+    services: ProductServices,
     context: OperationContext,
     *,
     record: WorkspaceRecord,
@@ -682,7 +714,7 @@ async def _start_existing_container(
     workspace: str,
     settings: typing.Any,
     container_id: str,
-) -> list[CommandReportJson]:
+) -> tuple[list[CommandReportJson], list[ServiceReportJson], ServiceReportJson]:
     assert record.container is not None
     wrapper = layout_root / product / workspace
     _ = ensure_endpoint_dir(paths, product, workspace)
@@ -740,8 +772,11 @@ async def _start_existing_container(
             product=product,
             workspace=workspace,
         ) from exc
+    service_reports, forwarder_report = await _services_fields(
+        services, product, workspace, record.container.project
+    )
     env = command_environment(wrapper, layout_root)
-    return await _run_start_commands(
+    reports = await _run_start_commands(
         engine,
         container_id,
         settings.start,
@@ -749,6 +784,7 @@ async def _start_existing_container(
         workdir=os.fspath(wrapper / "source"),
         env=env,
     )
+    return reports, service_reports, forwarder_report
 
 
 def _out_of_date_refusal(
@@ -821,6 +857,7 @@ async def _remove_for_repeat(
 async def _create_and_launch(
     paths: HubPaths,
     engine: ContainerEngine,
+    services: ProductServices,
     context: OperationContext,
     *,
     record: WorkspaceRecord,
@@ -831,7 +868,7 @@ async def _create_and_launch(
     product_digest: str,
 ) -> JsonObject:
     wrapper = layout_root / product / workspace
-    container_id, _container_record, _reports = await _create_and_prepare(
+    container_id, container_record, _reports = await _create_and_prepare(
         paths,
         engine,
         context,
@@ -841,6 +878,9 @@ async def _create_and_launch(
         workspace=workspace,
         settings=settings,
         product_digest=product_digest,
+    )
+    service_reports, forwarder_report = await _services_fields(
+        services, product, workspace, container_record.project
     )
     env = command_environment(wrapper, layout_root)
     reports = await _run_start_commands(
@@ -858,6 +898,8 @@ async def _create_and_launch(
         "prepared": True,
         "startCommands": reports,
         "repeated": bool(context.cleared),
+        "services": service_reports,
+        "forwarder": forwarder_report,
     }
     return typing.cast(JsonObject, result)
 
@@ -865,6 +907,7 @@ async def _create_and_launch(
 async def _run_start_repeat(
     paths: HubPaths,
     engine: ContainerEngine,
+    services: ProductServices,
     context: OperationContext,
     *,
     record: WorkspaceRecord,
@@ -910,6 +953,7 @@ async def _run_start_repeat(
         return await _create_and_launch(
             paths,
             engine,
+            services,
             context,
             record=record,
             layout_root=layout_root,
@@ -926,6 +970,7 @@ async def _run_start_repeat(
         return await _create_and_launch(
             paths,
             engine,
+            services,
             context,
             record=record,
             layout_root=layout_root,
@@ -938,6 +983,7 @@ async def _run_start_repeat(
         return await _create_and_launch(
             paths,
             engine,
+            services,
             context,
             record=record,
             layout_root=layout_root,
@@ -966,7 +1012,12 @@ async def _run_start_repeat(
             inspected.status if inspected is not None else ContainerStatus.EXITED
         )
     env = command_environment(wrapper, layout_root)
+    service_reports: list[ServiceReportJson] = []
+    forwarder_report: ServiceReportJson
     if current_status is ContainerStatus.RUNNING:
+        service_reports, forwarder_report = await _services_fields(
+            services, product, workspace, record.container.project
+        )
         reports = await _run_start_commands(
             engine,
             own.id,
@@ -980,9 +1031,14 @@ async def _run_start_repeat(
         if refusal is not None:
             raise refusal
         try:
-            reports = await _start_existing_container(
+            (
+                reports,
+                service_reports,
+                forwarder_report,
+            ) = await _start_existing_container(
                 paths,
                 engine,
+                services,
                 context,
                 record=record,
                 layout_root=layout_root,
@@ -1009,6 +1065,8 @@ async def _run_start_repeat(
         "prepared": True,
         "startCommands": reports,
         "repeated": True,
+        "services": service_reports,
+        "forwarder": forwarder_report,
     }
     return typing.cast(JsonObject, result)
 
@@ -1016,6 +1074,7 @@ async def _run_start_repeat(
 async def _run_start(
     paths: HubPaths,
     engine: ContainerEngine,
+    services: ProductServices,
     context: OperationContext,
     _params: JsonObject,
 ) -> JsonObject:
@@ -1059,6 +1118,7 @@ async def _run_start(
         return await _run_start_repeat(
             paths,
             engine,
+            services,
             context,
             record=record,
             layout_root=layout_root,
@@ -1080,6 +1140,14 @@ async def _run_start(
             record.container is not None
             and record.container.prepare is PrepareState.COMPLETED
         )
+        service_reports, forwarder_report = await _services_fields(
+            services,
+            product,
+            workspace,
+            record.container.project
+            if record.container is not None
+            else project_name(product, workspace),
+        )
         result: StartResultJson = {
             "boundaryState": BoundaryState.RUNNING,
             "container": observation.own.id,
@@ -1087,6 +1155,8 @@ async def _run_start(
             "prepared": prepared,
             "startCommands": [],
             "repeated": bool(context.cleared),
+            "services": service_reports,
+            "forwarder": forwarder_report,
         }
         return typing.cast(JsonObject, result)
     if observation.leftover:
@@ -1112,9 +1182,10 @@ async def _run_start(
                 product=product,
                 workspace=workspace,
             )
-        reports = await _start_existing_container(
+        reports, service_reports, forwarder_report = await _start_existing_container(
             paths,
             engine,
+            services,
             context,
             record=record,
             layout_root=layout_root,
@@ -1123,16 +1194,18 @@ async def _run_start(
             settings=settings,
             container_id=observation.own.id,
         )
-        result = {
+        result: StartResultJson = {
             "boundaryState": BoundaryState.RUNNING,
             "container": observation.own.id,
             "created": False,
             "prepared": True,
             "startCommands": reports,
             "repeated": bool(context.cleared),
+            "services": service_reports,
+            "forwarder": forwarder_report,
         }
         return typing.cast(JsonObject, result)
-    container_id, _container_record, _prepare_reports = await _create_and_prepare(
+    container_id, container_record, _prepare_reports = await _create_and_prepare(
         paths,
         engine,
         context,
@@ -1143,6 +1216,9 @@ async def _run_start(
         settings=settings,
         product_digest=data.definition_digest,
     )
+    service_reports, forwarder_report = await _services_fields(
+        services, product, workspace, container_record.project
+    )
     reports = await _run_start_commands(
         engine,
         container_id,
@@ -1151,22 +1227,26 @@ async def _run_start(
         workdir=os.fspath(wrapper / "source"),
         env=env,
     )
-    result = {
+    result: StartResultJson = {
         "boundaryState": BoundaryState.RUNNING,
         "container": container_id,
         "created": True,
         "prepared": True,
         "startCommands": reports,
         "repeated": bool(context.cleared),
+        "services": service_reports,
+        "forwarder": forwarder_report,
     }
     return typing.cast(JsonObject, result)
 
 
-def start_spec(paths: HubPaths, engine: ContainerEngine) -> OperationSpec:
+def start_spec(
+    paths: HubPaths, engine: ContainerEngine, services: ProductServices
+) -> OperationSpec:
     """The start operation over one workspace's container."""
 
     async def run(context: OperationContext, params: JsonObject) -> JsonObject:
-        return await _run_start(paths, engine, context, params)
+        return await _run_start(paths, engine, services, context, params)
 
     return OperationSpec(
         name="start",
@@ -1463,8 +1543,10 @@ def recreate_spec(paths: HubPaths, engine: ContainerEngine) -> OperationSpec:
 
 def boundary_specs(paths: HubPaths, engine: ContainerEngine) -> list[OperationSpec]:
     """Every boundary operation."""
+    services = ProductServices(paths, engine)
     return [
-        start_spec(paths, engine),
-        stop_spec(paths, engine),
+        start_spec(paths, engine, services),
+        stop_spec(paths, engine, services),
         recreate_spec(paths, engine),
+        *services_specs(paths, engine, services),
     ]

@@ -23,6 +23,7 @@ from .engine import (
     ComposeProject,
     ContainerInfo,
     ContainerStatus,
+    EngineAbsent,
     EngineCommandFailed,
     EngineUnavailable,
     ExecResult,
@@ -76,7 +77,7 @@ class DockerEngine:
         mode: OutputMode = OutputMode.TAIL,
     ) -> ProcessResult:
         if self._docker is None:
-            raise EngineUnavailable("docker not found")
+            raise EngineAbsent("docker not found")
         self._work_dir.mkdir(parents=True, exist_ok=True)
         argv = (str(self._docker), *args)
         return await run_bounded(
@@ -145,6 +146,7 @@ class DockerEngine:
                 f"inconsistent answer: unknown container status {status_value!r}"
             ) from exc
         project: str | None = None
+        hub_labels: tuple[tuple[str, str], ...] = ()
         config = entry.get("Config")
         if isinstance(config, dict):
             labels = config.get("Labels")
@@ -152,6 +154,15 @@ class DockerEngine:
                 label_value = labels.get("com.docker.compose.project")
                 if isinstance(label_value, str):
                     project = label_value
+                hub_labels = tuple(
+                    sorted(
+                        (key, value)
+                        for key, value in labels.items()
+                        if isinstance(key, str)
+                        and isinstance(value, str)
+                        and key.startswith("dev.finecode.hub.")
+                    )
+                )
         mounts: list[MountInfo] = []
         raw_mounts: object = entry.get("Mounts")
         if raw_mounts is None:
@@ -189,6 +200,7 @@ class DockerEngine:
             project=project,
             mounts=tuple(mounts),
             image_id=image_id,
+            hub_labels=hub_labels,
         )
 
     async def list_containers(self) -> tuple[ContainerInfo, ...]:
@@ -338,6 +350,48 @@ class DockerEngine:
             result.exit_status,
             decode_tail(result.stderr_tail),
         )
+
+    async def ensure_network(self, name: str, labels: Mapping[str, str]) -> None:
+        result = await self._run(
+            ("network", "inspect", name),
+            bound_s=self._call_bound_s,
+            mode=OutputMode.WHOLE,
+        )
+        if result.exit_status != 0:
+            text = (result.stdout + result.stderr_tail).decode("utf-8", "replace")
+            if "no such" in text.lower() or "not found" in text.lower():
+                args: list[str] = ["network", "create"]
+                for key in sorted(labels):
+                    args.extend(["--label", f"{key}={labels[key]}"])
+                args.append(name)
+                _ = await self._run_checked(tuple(args))
+                return
+            raise EngineUnavailable(
+                f"network inspect failed ({result.exit_status}): {decode_tail(result.stderr_tail)}"
+            )
+        try:
+            parsed = json.loads(result.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise EngineUnavailable(
+                f"inconsistent answer: network inspect is not JSON: {exc}"
+            ) from exc
+        entries = parsed if isinstance(parsed, list) else [parsed]
+        if not entries or not isinstance(entries[0], dict):
+            raise EngineUnavailable("inconsistent answer: network inspect shape")
+        raw_labels = entries[0].get("Labels")
+        existing: dict[str, str] = {}
+        if isinstance(raw_labels, dict):
+            existing = {
+                k: v
+                for k, v in raw_labels.items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+        if any(existing.get(key) != value for key, value in labels.items()):
+            raise EngineCommandFailed(
+                self._argv(("network", "inspect", name)),
+                1,
+                f"network {name} exists without the required labels",
+            )
 
     async def exec(
         self,

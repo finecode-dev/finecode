@@ -107,3 +107,22 @@ def test_boundary_concerns_are_kept_when_typed_and_dropped_otherwise() -> None:
     assert "workspaces" not in bad.concerns
     assert "change" not in bad.concerns
     assert "hostUid" not in bad.concerns
+
+
+def test_service_reasons_and_concerns_round_trip() -> None:
+    """Service refusal reasons and their concerns survive a wire round trip."""
+    cases: list[tuple[ReasonName, Concerns]] = [
+        (ReasonName.SERVICE_FAILED, {"product": "finecode", "services": ["falkordb"]}),
+        (ReasonName.UNKNOWN_SERVICE, {"service": "bogus"}),
+        (
+            ReasonName.SERVICE_RUNNING,
+            {"product": "finecode", "services": ["falkordb"], "container": "abc"},
+        ),
+    ]
+    for reason, concerns in cases:
+        refusal = HubRefusal(reason, "a message", **concerns)
+        wire = refusal.to_wire()
+        parsed = HubRefusal.from_wire(typing.cast(JsonValue, wire))
+        assert parsed is not None, reason
+        assert parsed.reason is reason
+        assert parsed.concerns == concerns, reason

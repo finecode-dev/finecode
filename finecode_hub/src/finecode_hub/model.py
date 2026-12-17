@@ -158,6 +158,16 @@ class MadePathView:
 
 
 @dataclasses.dataclass(frozen=True)
+class ServiceView:
+    """One product service as the overview shows it."""
+
+    product: str
+    service: str
+    state: str
+    container: str | None
+
+
+@dataclasses.dataclass(frozen=True)
 class Overview:
     install: InstallRef
     release: str
@@ -169,3 +179,4 @@ class Overview:
     workspaces: tuple[WorkspaceView, ...] = ()
     unregistered_wrappers: tuple[WrapperRef, ...] = ()
     made_paths: tuple[MadePathView, ...] = ()
+    services: tuple[ServiceView, ...] = ()

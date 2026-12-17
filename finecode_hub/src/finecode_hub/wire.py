@@ -26,6 +26,7 @@ from .api_types import (
     Overview,
     ProductView,
     ProgressEvent,
+    ServiceViewWire,
     StartedCallResult,
     Target,
     WorkspaceViewWire,
@@ -528,6 +529,14 @@ def parse_overview(data: JsonObject) -> model.Overview:
             for entry in raw_made
             if (parsed := _parse_made_path_view(entry)) is not None
         )
+    services: list[model.ServiceView] = []
+    raw_services = data.get("services")
+    if isinstance(raw_services, list):
+        for entry in raw_services:
+            try:
+                services.append(_parse_service_view(entry))
+            except WireError:
+                continue
     return model.Overview(
         install=install,
         release=release,
@@ -539,6 +548,7 @@ def parse_overview(data: JsonObject) -> model.Overview:
         workspaces=tuple(workspaces),
         unregistered_wrappers=tuple(wrappers),
         made_paths=tuple(made_paths),
+        services=tuple(services),
     )
 
 
@@ -571,6 +581,20 @@ def _parse_workspace_view(entry: object) -> model.WorkspaceView:
         image_id=image_id,
         repo_digest=repo_digest,
         prepared_under_definition=prepared,
+    )
+
+
+def _parse_service_view(entry: object) -> model.ServiceView:
+    if not isinstance(entry, dict):
+        raise WireError("Bad service view: expected an object")
+    container = entry.get("container")
+    if container is not None and not isinstance(container, str):
+        raise WireError("Bad service view: container is not a string")
+    return model.ServiceView(
+        product=_require_str(entry.get("product"), "product"),
+        service=_require_str(entry.get("service"), "service"),
+        state=_require_str(entry.get("state"), "state"),
+        container=container,
     )
 
 
@@ -700,6 +724,15 @@ def overview_to_wire(value: model.Overview) -> Overview:
         }
         for item in value.made_paths
     ]
+    service_views: list[ServiceViewWire] = [
+        {
+            "product": item.product,
+            "service": item.service,
+            "state": item.state,
+            "container": item.container,
+        }
+        for item in value.services
+    ]
     return {
         "install": _install_ref_to_wire(value.install),
         "release": value.release,
@@ -711,6 +744,7 @@ def overview_to_wire(value: model.Overview) -> Overview:
         "workspaces": workspace_views,
         "unregisteredWrappers": wrapper_views,
         "madePaths": made_views,
+        "services": service_views,
     }
 
 

@@ -164,6 +164,13 @@ class MadePathViewWire(TypedDict):
     phase: str
 
 
+class ServiceViewWire(TypedDict):
+    product: str
+    service: str
+    state: str
+    container: str | None
+
+
 class Overview(TypedDict):
     install: InstallRef
     release: str
@@ -175,6 +182,7 @@ class Overview(TypedDict):
     workspaces: list[WorkspaceViewWire]
     unregisteredWrappers: list[WrapperRefWire]
     madePaths: list[MadePathViewWire]
+    services: list[ServiceViewWire]
 
 
 class Reported(TypedDict):

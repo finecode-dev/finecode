@@ -21,8 +21,15 @@ from . import model, wire
 from .api_types import InstallRef, OperationScope, OperationStatus, OutcomeStatus
 from .boundaries import targets as _boundary_targets
 from .boundaries.engine import ContainerEngine, EngineUnavailable
-from .boundaries.observe import BoundaryState, Observation, observe_containers
+from .boundaries.observe import (
+    BoundaryState,
+    Observation,
+    combine_states,
+    observe_containers,
+    state_of,
+)
 from .boundaries.records import WorkspaceRecord, list_workspace_records
+from .boundaries.service_templates import KNOWN_SERVICES
 from .errors import Concerns, HubRefusal, OperationLeftInterrupted, ReasonName
 from .paths import HubPaths
 from .products.records import read_product_data
@@ -328,6 +335,8 @@ class Engine:
 
     async def overview_with_boundaries(self) -> model.Overview:
         """The overview plus workspace boundary views from one engine listing."""
+        from .boundaries.services import observe_services  # noqa: PLC0415
+
         base = self.overview()
         if self._container_engine is None:
             return base
@@ -444,12 +453,66 @@ class Engine:
                         model.WrapperRef(product=product_name, path=str(entry))
                     )
             wrappers = tuple(found_wrappers)
+        service_views: list[model.ServiceView] = []
+        known_values = {template.service.value for template in KNOWN_SERVICES}
+        for product_view in base.products:
+            if not product_view.owned_here:
+                continue
+            product_name = product_view.name
+            if containers_failed:
+                service_views.extend(
+                    model.ServiceView(
+                        product=product_name,
+                        service=template.service.value,
+                        state=BoundaryState.UNOBSERVABLE.value,
+                        container=None,
+                    )
+                    for template in KNOWN_SERVICES
+                )
+                continue
+            observation = observe_services(containers, product_name)
+            for template in KNOWN_SERVICES:
+                matches = [
+                    item.container
+                    for item in observation.services
+                    if item.service == template.service.value
+                ]
+                if not matches:
+                    service_views.append(
+                        model.ServiceView(
+                            product=product_name,
+                            service=template.service.value,
+                            state=BoundaryState.NOT_STARTED.value,
+                            container=None,
+                        )
+                    )
+                else:
+                    state = combine_states([state_of(c.status) for c in matches])
+                    service_views.append(
+                        model.ServiceView(
+                            product=product_name,
+                            service=template.service.value,
+                            state=state.value,
+                            container=matches[0].id,
+                        )
+                    )
+            service_views.extend(
+                model.ServiceView(
+                    product=product_name,
+                    service=item.service,
+                    state=state_of(item.container.status).value,
+                    container=item.container.id,
+                )
+                for item in observation.services
+                if item.service not in known_values
+            )
         return dataclasses.replace(
             base,
             workspaces=tuple(views),
             unregistered_wrappers=wrappers,
             made_paths=tuple(made_views),
             record_problems=tuple(problems),
+            services=tuple(service_views),
         )
 
     def _read_operations_best_effort(

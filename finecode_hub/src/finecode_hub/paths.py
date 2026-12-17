@@ -89,6 +89,18 @@ class HubPaths:
         return self.endpoints_root / product / workspace
 
     @property
+    def telemetry_root(self) -> Path:
+        home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+        return home / ".local" / "state" / "finecode-hub-telemetry"
+
+    def telemetry_dir(self, product: str) -> Path:
+        return self.telemetry_root / product
+
+    @property
+    def telemetry_trash_dir(self) -> Path:
+        return self.telemetry_root / ".trash"
+
+    @property
     def made_paths_path(self) -> Path:
         return self.shared_dir / "made-paths.json"
 

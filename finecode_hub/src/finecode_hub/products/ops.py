@@ -13,9 +13,15 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from finecode_hub import model, wire
 from finecode_hub.api_types import OperationScope, OperationStatus
-from finecode_hub.boundaries.engine import ContainerEngine
-from finecode_hub.boundaries.observe import BoundaryState, observe
+from finecode_hub.boundaries.engine import (
+    ContainerEngine,
+    EngineAbsent,
+    EngineUnavailable,
+)
+from finecode_hub.boundaries.observe import BoundaryState, observe, state_of
 from finecode_hub.boundaries.records import WorkspaceRecord, list_workspace_records
+from finecode_hub.boundaries.services import observe_services
+from finecode_hub.boundaries.telemetry import delete_retired, retire_copy
 from finecode_hub.engine import OperationContext, OperationSpec
 from finecode_hub.errors import Concerns, HubRefusal, ReasonName
 from finecode_hub.gitsafe.runner import HubGit
@@ -423,6 +429,60 @@ def unregister_product_spec(paths: HubPaths, engine: ContainerEngine) -> Operati
                     product=product,
                     workspaces=blockers,
                 )
+        try:
+            containers = await engine.list_containers()
+        except EngineAbsent:
+            containers = ()
+        except EngineUnavailable as exc:
+            raise HubRefusal(
+                ReasonName.ENGINE_UNOBSERVABLE,
+                f"Engine is unobservable: {exc.cause}",
+                product=product,
+            ) from exc
+        else:
+            services_obs = observe_services(containers, product)
+            running_services = [
+                item
+                for item in services_obs.services
+                if state_of(item.container.status)
+                in (BoundaryState.RUNNING, BoundaryState.PARTLY_STOPPED)
+            ]
+            if running_services:
+                detail = "; ".join(
+                    f"{item.service} ({item.container.id}): "
+                    f"finecode-hub services stop {product} --service {item.service}"
+                    for item in running_services
+                )
+                first = running_services[0]
+                raise HubRefusal(
+                    ReasonName.SERVICE_RUNNING,
+                    f"Services are still running; stop each first: {detail}",
+                    product=product,
+                    services=[
+                        item.service for item in running_services if item.service
+                    ],
+                    container=first.container.id,
+                )
+            running_forwarder_workspaces = sorted(
+                {
+                    workspace
+                    for workspace, container in services_obs.forwarders
+                    if state_of(container.status)
+                    in (BoundaryState.RUNNING, BoundaryState.PARTLY_STOPPED)
+                }
+            )
+            if running_forwarder_workspaces:
+                commands = "; ".join(
+                    f"finecode-hub stop {product} {workspace}"
+                    for workspace in running_forwarder_workspaces
+                )
+                raise HubRefusal(
+                    ReasonName.BOUNDARY_NOT_STOPPED,
+                    f"Forwarders are still running; stop each first: {commands}",
+                    product=product,
+                    workspaces=running_forwarder_workspaces,
+                )
+        retired_copy: Path | None = None
         with StateLock(paths).hold():
             registry = read_registry(paths.registry_path)
             owned = registry.products.get(product)
@@ -452,6 +512,7 @@ def unregister_product_spec(paths: HubPaths, engine: ContainerEngine) -> Operati
                 del registry.products[product]
 
             update_registry(paths.registry_path, _pop)
+            retired_copy = retire_copy(paths, product, context.operation_id)
         removed: list[str] = []
         if record_gone:
             delete_product_data(paths, product)
@@ -464,6 +525,8 @@ def unregister_product_spec(paths: HubPaths, engine: ContainerEngine) -> Operati
         if repositories_gone:
             shutil.rmtree(repositories)
             removed.append("repositories")
+        if retired_copy is not None and delete_retired(retired_copy):
+            removed.append("telemetry-copy")
         return wire.as_json(api.unregister_result_to_json(removed))
 
     return OperationSpec(

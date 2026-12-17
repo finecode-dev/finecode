@@ -60,7 +60,10 @@ async def test_existing_container_starts_without_prepare_and_runs_start_commands
     exec_argvs = [call[2] for call in fake.calls if call[0] == "exec" and len(call) > 2]
     assert ("sh", "start.sh") in exec_argvs
     assert ("sh", "prepare.sh") not in exec_argvs
-    assert all(call[0] != "create" for call in fake.calls)
+    assert all(
+        not (len(call) > 1 and call[0] == "create" and call[1] == "fch-proj")
+        for call in fake.calls
+    )
     assert fake.containers["cid-1"].status is ContainerStatus.RUNNING
 
 
