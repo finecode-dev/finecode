@@ -339,6 +339,7 @@ async def test_release_catalogue_is_own_code_and_loads_no_extension(
         "start",
         "stop",
         "recreate",
+        "migrate_remote",
         "start_services",
         "stop_services",
     ]
@@ -380,6 +381,7 @@ async def test_release_catalogue_is_own_code_and_loads_no_extension(
         "start",
         "stop",
         "recreate",
+        "migrate_remote",
         "start_services",
         "stop_services",
     ]
@@ -411,6 +413,7 @@ async def test_workspace_config_naming_an_operation_has_no_effect(
         "start",
         "stop",
         "recreate",
+        "migrate_remote",
         "start_services",
         "stop_services",
     ]

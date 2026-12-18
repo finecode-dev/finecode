@@ -577,6 +577,34 @@ def _parse_workspace_view(entry: object) -> model.WorkspaceView:
             raise WireError("Bad workspace view: optional field is not a string")
     if not isinstance(disagrees, bool):
         raise WireError("Bad workspace view: recordDisagrees is not a boolean")
+    migration_raw = entry.get("remoteMigration", [])
+    if not isinstance(migration_raw, list):
+        raise WireError("Bad workspace view: remoteMigration is not a list")
+    migration: list[model.CloneMigrationView] = []
+    for item in migration_raw:
+        if not isinstance(item, dict):
+            raise WireError(
+                "Bad workspace view: remoteMigration entry is not an object"
+            )
+        optional: dict[str, str | None] = {}
+        for key in ("reason", "cause", "boundaryState", "container", "path"):
+            value = item.get(key)
+            if value is not None and not isinstance(value, str):
+                raise WireError(
+                    f"Bad workspace view: remoteMigration {key} is not a string"
+                )
+            optional[key] = value
+        migration.append(
+            model.CloneMigrationView(
+                repository=_require_str(item.get("repository"), "repository"),
+                state=_require_str(item.get("state"), "state"),
+                reason=optional["reason"],
+                cause=optional["cause"],
+                boundary_state=optional["boundaryState"],
+                container=optional["container"],
+                path=optional["path"],
+            )
+        )
     return model.WorkspaceView(
         product=_require_str(entry.get("product"), "product"),
         workspace=_require_str(entry.get("workspace"), "workspace"),
@@ -588,6 +616,7 @@ def _parse_workspace_view(entry: object) -> model.WorkspaceView:
         image_id=image_id,
         repo_digest=repo_digest,
         prepared_under_definition=prepared,
+        remote_migration=tuple(migration),
     )
 
 
@@ -707,8 +736,9 @@ def overview_to_wire(value: model.Overview) -> Overview:
         if entry.owned_here:
             view["supportedHubVersions"] = entry.supported_hub_versions
         products.append(view)
-    workspace_views: list[WorkspaceViewWire] = [
-        {
+    workspace_views: list[WorkspaceViewWire] = []
+    for item in value.workspaces:
+        workspace_view: WorkspaceViewWire = {
             "product": item.product,
             "workspace": item.workspace,
             "phase": item.phase,
@@ -720,8 +750,20 @@ def overview_to_wire(value: model.Overview) -> Overview:
             "repoDigest": item.repo_digest,
             "preparedUnderDefinition": item.prepared_under_definition,
         }
-        for item in value.workspaces
-    ]
+        if item.remote_migration:
+            workspace_view["remoteMigration"] = [
+                {
+                    "repository": migration.repository,
+                    "state": migration.state,
+                    "reason": migration.reason,
+                    "cause": migration.cause,
+                    "boundaryState": migration.boundary_state,
+                    "container": migration.container,
+                    "path": migration.path,
+                }
+                for migration in item.remote_migration
+            ]
+        workspace_views.append(workspace_view)
     wrapper_views: list[WrapperRefWire] = [
         {"product": item.product, "path": item.path}
         for item in value.unregistered_wrappers

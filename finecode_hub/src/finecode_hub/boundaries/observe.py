@@ -99,6 +99,22 @@ def holds(container: ContainerInfo, wrapper: Path) -> bool:
     return False
 
 
+def holder_states(
+    containers: tuple[ContainerInfo, ...], wrapper: Path
+) -> tuple[tuple[ContainerInfo, BoundaryState], ...]:
+    """Every container holding ``wrapper``, with its boundary state.
+
+    Unlike :func:`observe_containers`, Hub-started containers of other
+    workspaces count: any container that holds the wrapper, and does
+    not hide it, keeps its clones from being edited under it.
+    """
+    return tuple(
+        (container, state_of(container.status))
+        for container in containers
+        if holds(container, wrapper)
+    )
+
+
 async def observe(
     engine: ContainerEngine,
     paths: HubPaths,

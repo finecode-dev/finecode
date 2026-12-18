@@ -45,6 +45,7 @@ id = "gitsafe-only-runner-runs-processes"
 name = "only the Hub git runner starts processes"
 type = "forbidden"
 source_modules = [
+  "finecode_hub.gitsafe.config",
   "finecode_hub.gitsafe.credentials",
   "finecode_hub.gitsafe.errors",
   "finecode_hub.gitsafe.fs",
@@ -53,6 +54,7 @@ source_modules = [
   "finecode_hub.gitsafe.objects",
   "finecode_hub.gitsafe.refs",
   "finecode_hub.gitsafe.removal",
+  "finecode_hub.gitsafe.remote_rename",
   "finecode_hub.gitsafe.repository",
   "finecode_hub.gitsafe.transfer",
   "finecode_hub.gitsafe.urls",

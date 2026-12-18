@@ -18,10 +18,10 @@ from finecode_hub.engine import OperationContext, OperationSpec
 from finecode_hub.errors import HubRefusal, OperationLeftInterrupted, ReasonName
 from finecode_hub.paths import HubPaths
 from finecode_hub.process import decode_tail
-from finecode_hub.products.records import read_product_data
+from finecode_hub.products.records import ProductData, read_product_data
 from finecode_hub.records import IfServerDies
 
-from . import targets
+from . import remote_migration, targets
 from .definition import (
     check_generated,
     definition_digest,
@@ -87,6 +87,7 @@ class StartResultJson(TypedDict):
     repeated: bool
     services: list[ServiceReportJson]
     forwarder: ServiceReportJson
+    remoteMigration: list[remote_migration.CloneMigrationJson]
 
 
 class StopResultJson(TypedDict):
@@ -866,6 +867,7 @@ async def _create_and_launch(
     workspace: str,
     settings: typing.Any,
     product_digest: str,
+    migration_entries: list[remote_migration.CloneMigrationJson] | None = None,
 ) -> JsonObject:
     wrapper = layout_root / product / workspace
     container_id, container_record, _reports = await _create_and_prepare(
@@ -900,8 +902,36 @@ async def _create_and_launch(
         "repeated": bool(context.cleared),
         "services": service_reports,
         "forwarder": forwarder_report,
+        "remoteMigration": migration_entries or [],
     }
     return typing.cast(JsonObject, result)
+
+
+async def _start_migration(
+    paths: HubPaths,
+    engine: ContainerEngine,
+    context: OperationContext,
+    *,
+    record: WorkspaceRecord,
+    layout_root: Path,
+    product: str,
+    workspace: str,
+    data: ProductData,
+) -> list[remote_migration.CloneMigrationJson]:
+    """The migration step of a start (D13.when): journaled, never refusing."""
+    entries, _journal = await remote_migration.migration_step(
+        paths,
+        engine,
+        product=product,
+        workspace=workspace,
+        wrapper=layout_root / product / workspace,
+        repositories=tuple(repo.path for repo in data.definition.repositories),
+        record=record,
+        progress=context.progress,
+        for_start=True,
+        skip_terminal=True,
+    )
+    return [remote_migration.clone_to_json(entry) for entry in entries]
 
 
 async def _run_start_repeat(
@@ -916,6 +946,7 @@ async def _run_start_repeat(
     workspace: str,
     settings: typing.Any,
     product_digest: str,
+    data: ProductData,
 ) -> JsonObject:
     wrapper = layout_root / product / workspace
     observation = await observe(engine, paths, record, layout_root)
@@ -944,6 +975,18 @@ async def _run_start_repeat(
         and record.container.container_id == own.id
         and record.container.prepare is PrepareState.COMPLETED
     )
+    migration_entries: list[remote_migration.CloneMigrationJson] = []
+    if own is None or not completed:
+        migration_entries = await _start_migration(
+            paths,
+            engine,
+            context,
+            record=record,
+            layout_root=layout_root,
+            product=product,
+            workspace=workspace,
+            data=data,
+        )
     if own is not None and not completed:
         await _remove_for_repeat(engine, own.id, own.status, product, workspace)
         for leftover in observation.leftover:
@@ -961,6 +1004,7 @@ async def _run_start_repeat(
             workspace=workspace,
             settings=settings,
             product_digest=product_digest,
+            migration_entries=migration_entries,
         )
     if own is None and observation.leftover:
         for leftover in observation.leftover:
@@ -978,6 +1022,7 @@ async def _run_start_repeat(
             workspace=workspace,
             settings=settings,
             product_digest=product_digest,
+            migration_entries=migration_entries,
         )
     if own is None:
         return await _create_and_launch(
@@ -991,6 +1036,7 @@ async def _run_start_repeat(
             workspace=workspace,
             settings=settings,
             product_digest=product_digest,
+            migration_entries=migration_entries,
         )
     # Branch (c): the recorded COMPLETED container.
     assert record.container is not None
@@ -1030,6 +1076,16 @@ async def _run_start_repeat(
         refusal = _out_of_date_refusal(paths, record, layout_root, settings)
         if refusal is not None:
             raise refusal
+        migration_entries = await _start_migration(
+            paths,
+            engine,
+            context,
+            record=record,
+            layout_root=layout_root,
+            product=product,
+            workspace=workspace,
+            data=data,
+        )
         try:
             (
                 reports,
@@ -1067,6 +1123,7 @@ async def _run_start_repeat(
         "repeated": True,
         "services": service_reports,
         "forwarder": forwarder_report,
+        "remoteMigration": migration_entries,
     }
     return typing.cast(JsonObject, result)
 
@@ -1126,6 +1183,7 @@ async def _run_start(
             workspace=workspace,
             settings=settings,
             product_digest=data.definition_digest,
+            data=data,
         )
     if observation.own_state is BoundaryState.PARTLY_STOPPED:
         raise HubRefusal(
@@ -1157,6 +1215,7 @@ async def _run_start(
             "repeated": bool(context.cleared),
             "services": service_reports,
             "forwarder": forwarder_report,
+            "remoteMigration": [],
         }
         return typing.cast(JsonObject, result)
     if observation.leftover:
@@ -1182,6 +1241,16 @@ async def _run_start(
                 product=product,
                 workspace=workspace,
             )
+        migration_entries = await _start_migration(
+            paths,
+            engine,
+            context,
+            record=record,
+            layout_root=layout_root,
+            product=product,
+            workspace=workspace,
+            data=data,
+        )
         reports, service_reports, forwarder_report = await _start_existing_container(
             paths,
             engine,
@@ -1203,8 +1272,19 @@ async def _run_start(
             "repeated": bool(context.cleared),
             "services": service_reports,
             "forwarder": forwarder_report,
+            "remoteMigration": migration_entries,
         }
         return typing.cast(JsonObject, result)
+    migration_entries = await _start_migration(
+        paths,
+        engine,
+        context,
+        record=record,
+        layout_root=layout_root,
+        product=product,
+        workspace=workspace,
+        data=data,
+    )
     container_id, container_record, _prepare_reports = await _create_and_prepare(
         paths,
         engine,
@@ -1236,6 +1316,7 @@ async def _run_start(
         "repeated": bool(context.cleared),
         "services": service_reports,
         "forwarder": forwarder_report,
+        "remoteMigration": migration_entries,
     }
     return typing.cast(JsonObject, result)
 
@@ -1541,6 +1622,26 @@ def recreate_spec(paths: HubPaths, engine: ContainerEngine) -> OperationSpec:
     )
 
 
+def migrate_remote_spec(paths: HubPaths, engine: ContainerEngine) -> OperationSpec:
+    """The migrate_remote operation over one workspace's clones."""
+
+    async def run(context: OperationContext, _params: JsonObject) -> JsonObject:
+        return await remote_migration.run_migrate_remote(paths, engine, context)
+
+    return OperationSpec(
+        name="migrate_remote",
+        scope=OperationScope.WORKSPACE,
+        time_bound_s=900.0,
+        if_server_dies=IfServerDies.DISCARDED,
+        may_clear=lambda state: False,
+        requires_registered_product=True,
+        exempt_from_ownership=False,
+        allowed_outside_version_range=False,
+        initial_workspace_exclusion=False,
+        run=run,
+    )
+
+
 def boundary_specs(paths: HubPaths, engine: ContainerEngine) -> list[OperationSpec]:
     """Every boundary operation."""
     services = ProductServices(paths, engine)
@@ -1548,5 +1649,6 @@ def boundary_specs(paths: HubPaths, engine: ContainerEngine) -> list[OperationSp
         start_spec(paths, engine, services),
         stop_spec(paths, engine, services),
         recreate_spec(paths, engine),
+        migrate_remote_spec(paths, engine),
         *services_specs(paths, engine, services),
     ]

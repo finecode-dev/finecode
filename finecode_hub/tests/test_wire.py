@@ -7,6 +7,8 @@ import typing
 import pytest
 from finecode_jsonrpc import JsonObject
 
+from finecode_hub import model, wire
+
 
 def _install() -> JsonObject:
     return {
@@ -372,3 +374,64 @@ def test_overview_wire_round_trips_otel_on_and_url_and_tolerates_absence() -> No
     bad: typing.Any = _overview_sample()
     bad["products"] = [{**bad["products"][0], "otelOn": "yes"}]
     assert wire.parse_overview(bad).products == ()
+
+
+def test_workspace_view_round_trips_remote_migration_and_tolerates_absence() -> None:
+    """remoteMigration round-trips; an older server without it parses to empty."""
+    entry: JsonObject = {
+        "repository": "sub",
+        "state": "refused",
+        "reason": "boundary-not-stopped",
+        "cause": None,
+        "boundaryState": "partly-stopped",
+        "container": "cid-9",
+        "path": None,
+    }
+    workspace_view: JsonObject = {
+        "product": "p",
+        "workspace": "main",
+        "phase": "complete",
+        "boundaryState": "stopped",
+        "container": "cid-1",
+        "foreign": [],
+        "recordDisagrees": False,
+        "imageId": None,
+        "repoDigest": None,
+        "preparedUnderDefinition": None,
+        "remoteMigration": [entry],
+    }
+    overview = _overview_sample()
+    overview["workspaces"] = [workspace_view]
+    parsed = wire.parse_overview(overview)
+    assert parsed.workspaces[0].remote_migration == (
+        model.CloneMigrationView(
+            repository="sub",
+            state="refused",
+            reason="boundary-not-stopped",
+            cause=None,
+            boundary_state="partly-stopped",
+            container="cid-9",
+            path=None,
+        ),
+    )
+    assert wire.overview_to_wire(parsed) == overview
+    older = _overview_sample()
+    older_view: JsonObject = {
+        key: value for key, value in workspace_view.items() if key != "remoteMigration"
+    }
+    older["workspaces"] = [older_view]
+    assert wire.parse_overview(older).workspaces[0].remote_migration == ()
+    direct = model.WorkspaceView(
+        product="p",
+        workspace="main",
+        phase="complete",
+        boundary_state="stopped",
+        container=None,
+        foreign=(),
+        record_disagrees=False,
+        image_id=None,
+        repo_digest=None,
+        prepared_under_definition=None,
+        remote_migration=(),
+    )
+    assert direct.remote_migration == ()

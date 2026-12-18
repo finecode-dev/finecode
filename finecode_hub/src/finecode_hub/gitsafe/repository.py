@@ -1,8 +1,8 @@
 """Opening bare repositories without following anything untrusted.
 
-The repository's own config is parsed here, once, into a module-private
-value; no other module reads config. Includes are not followed, and any
-extension outside the accepted set refuses the repository.
+The repository's own config is parsed by `gitsafe.config`, the one parser;
+no other module parses git config bytes. Includes are not followed, and
+any extension outside the accepted set refuses the repository.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Self
 
+from .config import ConfigDocument, parse_config
 from .errors import GitSafetyError, ReadRefusalCause
 from .fs import read_regular_file
 from .limits import Budget, Limits
@@ -32,108 +33,16 @@ class _Extension(enum.Enum):
     RELATIVEWORKTREES = "relativeworktrees"
 
 
-def _join_continued(data: bytes) -> list[bytes]:
-    """Split into lines, joining backslash continuations."""
-    lines: list[bytes] = []
-    pending = b""
-    for raw in data.split(b"\n"):
-        stripped = raw.strip()
-        trailing = len(stripped) - len(stripped.rstrip(b"\\"))
-        if trailing % 2 == 1:
-            pending += stripped[:-1]
-            continue
-        pending += stripped
-        lines.append(pending)
-        pending = b""
-    if pending:
-        lines.append(pending)
-    return lines
-
-
-def _unescape(value: bytes) -> bytes:
-    escapes = {b"\\": b"\\", b'"': b'"', b"n": b"\n", b"t": b"\t", b"b": b"\b"}
-    out = bytearray()
-    iterator = iter(range(len(value)))
-    for pos in iterator:
-        char = value[pos : pos + 1]
-        if char == b"\\" and pos + 1 < len(value):
-            out += escapes.get(value[pos + 1 : pos + 2], value[pos + 1 : pos + 2])
-            _ = next(iterator, None)
-        else:
-            out += char
-    return bytes(out)
-
-
-def _parse_config(
-    data: bytes, path: Path
-) -> dict[tuple[bytes, bytes | None], dict[bytes, bytes]]:
-    """Parse git config syntax; anything unparsable is corrupt."""
-    sections: dict[tuple[bytes, bytes | None], dict[bytes, bytes]] = {}
-    current: tuple[bytes, bytes | None] | None = None
-    try:
-        for line in _join_continued(data):
-            if not line or line[:1] in (b"#", b";"):
-                continue
-            if line[:1] == b"[":
-                if not line.endswith(b"]"):
-                    raise ValueError("malformed section header")
-                inner = line[1:-1].strip()
-                if b'"' in inner:
-                    name, _, quoted = inner.partition(b'"')
-                    name = name.strip().lower()
-                    if not quoted.endswith(b'"'):
-                        raise ValueError("malformed subsection")
-                    _ = sections.setdefault((name, _unescape(quoted[:-1])), {})
-                    current = (name, _unescape(quoted[:-1]))
-                else:
-                    name = inner.lower()
-                    if not name or b" " in name or b"\t" in name:
-                        raise ValueError("malformed section header")
-                    _ = sections.setdefault((name, None), {})
-                    current = (name, None)
-                continue
-            if current is None:
-                raise ValueError("key outside any section")
-            if b"=" in line:
-                key, _, value = line.partition(b"=")
-                key = key.strip().lower()
-                value = value.strip()
-                if value[:1] == b'"':
-                    if len(value) < 2 or not value.endswith(b'"'):
-                        raise ValueError("malformed quoted value")
-                    value = _unescape(value[1:-1])
-                else:
-                    for marker in (b" ;", b"\t;", b" #", b"\t#"):
-                        cut, found, _ = value.partition(marker)
-                        if found:
-                            value = cut.strip()
-                            break
-            else:
-                key, value = line.strip().lower(), b"true"
-            if not key or b" " in key or b"\t" in key:
-                raise ValueError("malformed key")
-            sections[current][key] = value
-    except (ValueError, IndexError) as exc:
-        raise GitSafetyError(
-            ReadRefusalCause.CORRUPT, path, f"malformed config: {exc}"
-        ) from exc
-    return sections
-
-
-def _validate_config(
-    sections: dict[tuple[bytes, bytes | None], dict[bytes, bytes]], path: Path
-) -> None:
+def _validate_config(document: ConfigDocument, path: Path) -> None:
     """Refuse formats the reader cannot serve: sha256, reftable, partial."""
-    for section, _subsection in sections:
-        if section in (b"include", b"includeif"):
-            raise GitSafetyError(
-                ReadRefusalCause.UNSUPPORTED_FORMAT,
-                path,
-                "config includes are not followed",
-            )
-    core = sections.get((b"core", None), {})
+    if document.has_include:
+        raise GitSafetyError(
+            ReadRefusalCause.UNSUPPORTED_FORMAT,
+            path,
+            "config includes are not followed",
+        )
     try:
-        version = int(core.get(b"repositoryformatversion", b"0"))
+        version = int(document.last(b"core", None, b"repositoryformatversion") or b"0")
     except ValueError as exc:
         raise GitSafetyError(
             ReadRefusalCause.CORRUPT, path, f"malformed repository version: {exc}"
@@ -148,7 +57,11 @@ def _validate_config(
             path,
             f"unsupported repository version {version}",
         )
-    extensions = sections.get((b"extensions", None), {})
+    extensions = {
+        entry.key: entry.value
+        for entry in document.entries
+        if entry.section == b"extensions" and entry.subsection is None
+    }
     for name, value in extensions.items():
         try:
             member = _Extension(name.decode("ascii").lower())
@@ -263,7 +176,7 @@ def _validate_git_dir(git_dir: Path, *, limits: Limits, budget: Budget) -> None:
         raise GitSafetyError(
             ReadRefusalCause.NOT_A_REPOSITORY, config_path, "not a repository"
         ) from exc
-    _validate_config(_parse_config(config_bytes, config_path), config_path)
+    _validate_config(parse_config(config_bytes, config_path), config_path)
     if os.path.lexists(git_dir / "shallow"):
         raise GitSafetyError(
             ReadRefusalCause.UNSUPPORTED_FORMAT,

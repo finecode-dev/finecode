@@ -75,6 +75,8 @@ class ReasonName(enum.StrEnum):
     OTEL_OFF = "otel-off"
     UNKNOWN_SERVICE = "unknown-service"
     SERVICE_RUNNING = "service-running"
+    REMOTE_MIGRATION_REFUSED = "remote-migration-refused"
+    REMOTE_MIGRATION_UNFINISHED = "remote-migration-unfinished"
 
 
 class Concerns(TypedDict, total=False):

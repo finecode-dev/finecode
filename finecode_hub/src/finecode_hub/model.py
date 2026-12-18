@@ -124,6 +124,19 @@ class ProductView:
 
 
 @dataclasses.dataclass(frozen=True)
+class CloneMigrationView:
+    """One clone's refused or unfinished remote migration, as shown."""
+
+    repository: str
+    state: str
+    reason: str | None
+    cause: str | None
+    boundary_state: str | None
+    container: str | None
+    path: str | None
+
+
+@dataclasses.dataclass(frozen=True)
 class WorkspaceView:
     """One workspace boundary as the overview shows it."""
 
@@ -137,6 +150,7 @@ class WorkspaceView:
     image_id: str | None
     repo_digest: str | None
     prepared_under_definition: str | None
+    remote_migration: tuple[CloneMigrationView, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)

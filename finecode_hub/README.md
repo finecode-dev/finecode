@@ -135,6 +135,28 @@ container until its next start.
 The real-engine tests ran on rootful Docker on Linux; rootless
 Docker, Docker Desktop and Podman are unmeasured.
 
+## Remote `store`
+
+A clone's remote to the product's store is named `store`. A workspace
+whose clones still carry the remote `hub` has each clone migrated by
+the Hub's own code: every ref, reflog and setting moves from `hub` to
+`store` and nothing is lost, nested clones included. The migration
+runs before the Hub next starts the workspace's boundary, or when you
+ask with `finecode-hub migrate-remote [PRODUCT] WORKSPACE` (or
+`--all` for every workspace of a product, one call per workspace).
+Only clones the product's definition lists are migrated.
+
+The rename is refused while any container holds the workspace —
+including a devcontainer the Hub did not start — and while another
+operation runs on it. While a migration is unfinished the clone
+carries both namespaces meanwhile: refs and reflogs exist under both
+`hub` and `store`, with the config naming exactly one of them, and a
+rerun finishes it. Once migrated, `git fetch hub` stops working
+(use `git fetch store`); `checkout.defaultRemote` and
+`clone.defaultRemoteName` are not rewritten. `status` names every
+refused or unfinished clone and the command that retries it; a
+refused migration never stops a start.
+
 ## Product services
 
 Each product gets one FalkorDB container outside every workspace

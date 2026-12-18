@@ -22,6 +22,7 @@ from loguru import logger
 from . import model, wire
 from .api_types import OutcomeStatus, Target
 from .boundaries.ops import RecreateResultJson, StartResultJson, StopResultJson
+from .boundaries.remote_migration import MigrateRemoteResultJson
 from .boundaries.services import ServicesResultJson
 from .errors import HubRefusal, ReasonName
 from .model import API_VERSION
@@ -638,6 +639,18 @@ class HubClient:
                     "prepareCommands",
                 ),
             ),
+        )
+
+    async def migrate_remote(
+        self, product: str, workspace: str, *, timeout: float | None = None
+    ) -> MigrateRemoteResultJson:
+        """Rename one workspace's clones' hub remote to store."""
+        result = await self._change_workspace(
+            "migrate_remote", product, workspace, {}, timeout=timeout
+        )
+        return typing.cast(
+            MigrateRemoteResultJson,
+            _checked_result(result, "migrate_remote", ("clones",)),
         )
 
     async def start_services(

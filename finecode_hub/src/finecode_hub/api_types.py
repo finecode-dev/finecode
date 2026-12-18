@@ -139,6 +139,18 @@ class ProductView(TypedDict):
     otelOn: NotRequired[bool]
 
 
+class CloneMigrationWire(TypedDict):
+    """One clone's refused or unfinished remote migration on the wire."""
+
+    repository: str
+    state: str
+    reason: str | None
+    cause: str | None
+    boundaryState: str | None
+    container: str | None
+    path: str | None
+
+
 class WorkspaceViewWire(TypedDict):
     product: str
     workspace: str
@@ -150,6 +162,7 @@ class WorkspaceViewWire(TypedDict):
     imageId: str | None
     repoDigest: str | None
     preparedUnderDefinition: str | None
+    remoteMigration: NotRequired[list[CloneMigrationWire]]
 
 
 class WrapperRefWire(TypedDict):

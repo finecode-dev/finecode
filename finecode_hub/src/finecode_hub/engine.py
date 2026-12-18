@@ -107,7 +107,14 @@ class OperationContext:
 
 @dataclasses.dataclass(frozen=True)
 class OperationSpec:
-    """One operation the Hub can run: its shape, limits and code."""
+    """One operation the Hub can run: its shape, limits and code.
+
+    A workspace operation declared `IfServerDies.DISCARDED` is never
+    left interrupted: a cancel ends it `failed` with
+    `operation-cancelled`, a timeout `failed` with
+    `operation-timed-out`, and an `OperationLeftInterrupted` it raises
+    `failed` with its reason. Its entry is removed in each case.
+    """
 
     name: str
     scope: OperationScope
@@ -336,6 +343,10 @@ class Engine:
 
     async def overview_with_boundaries(self) -> model.Overview:
         """The overview plus workspace boundary views from one engine listing."""
+        from .boundaries.remote_migration import (  # noqa: PLC0415
+            CloneMigrationState,
+            read_journal,
+        )
         from .boundaries.services import observe_services  # noqa: PLC0415
 
         base = self.overview()
@@ -402,6 +413,36 @@ class Engine:
                 )
                 if record.container.product_definition_digest != current_digest:
                     prepared_under = record.container.product_definition_digest
+            migration_views: tuple[model.CloneMigrationView, ...] = ()
+            try:
+                journal = read_journal(self._paths, record.product, record.workspace)
+            except HubRefusal as exc:
+                problems.append(exc)
+            else:
+                if journal is not None:
+                    migration_views = tuple(
+                        model.CloneMigrationView(
+                            repository=clone.repository.as_posix(),
+                            state=clone.state.value,
+                            reason=clone.reason.value
+                            if clone.reason is not None
+                            else None,
+                            cause=clone.cause.value
+                            if clone.cause is not None
+                            else None,
+                            boundary_state=clone.boundary_state.value
+                            if clone.boundary_state is not None
+                            else None,
+                            container=clone.container,
+                            path=clone.path,
+                        )
+                        for clone in journal.clones.values()
+                        if clone.state
+                        in (
+                            CloneMigrationState.REFUSED,
+                            CloneMigrationState.UNFINISHED,
+                        )
+                    )
             views.append(
                 model.WorkspaceView(
                     product=record.product,
@@ -422,6 +463,7 @@ class Engine:
                     if record.container
                     else None,
                     prepared_under_definition=prepared_under,
+                    remote_migration=migration_views,
                 )
             )
         wrappers: tuple[model.WrapperRef, ...] = ()
@@ -1119,6 +1161,11 @@ class Engine:
             operation_id,
             target,
             _target_key(target),
+            discarded=(
+                isinstance(entry, OperationEntry)
+                and entry.scope is EntryScope.WORKSPACE
+                and entry.if_server_dies is IfServerDies.DISCARDED
+            ),
         )
         _ = task.cancel()
 
@@ -1237,7 +1284,10 @@ class Engine:
         except TimeoutError:
             self._finish_timeout(spec, operation_id, target, target_key)
         except OperationLeftInterrupted as exc:
-            if spec.scope is OperationScope.WORKSPACE:
+            if (
+                spec.scope is OperationScope.WORKSPACE
+                and spec.if_server_dies is IfServerDies.INTERRUPTED
+            ):
                 self._finish_left_interrupted(
                     spec.name,
                     operation_id,
@@ -1267,7 +1317,16 @@ class Engine:
         except asyncio.CancelledError:
             if operation_id in self._finished_outcomes:
                 raise
-            self._finish_cancelled(spec.name, operation_id, target, target_key)
+            self._finish_cancelled(
+                spec.name,
+                operation_id,
+                target,
+                target_key,
+                discarded=(
+                    spec.scope is OperationScope.WORKSPACE
+                    and spec.if_server_dies is IfServerDies.DISCARDED
+                ),
+            )
             raise
         except Exception:  # noqa: BLE001
             logger.exception(f"Operation {operation_id} failed")
@@ -1422,7 +1481,10 @@ class Engine:
         target: model.Target,
         target_key: str,
     ) -> None:
-        if spec.scope is OperationScope.WORKSPACE:
+        if (
+            spec.scope is OperationScope.WORKSPACE
+            and spec.if_server_dies is IfServerDies.INTERRUPTED
+        ):
 
             def mutate(
                 operations: Operations, entry: OperationEntry | ForeignEntry | None
@@ -1505,10 +1567,24 @@ class Engine:
         operation_id: str,
         target: model.Target,
         target_key: str,
+        *,
+        discarded: bool = False,
     ) -> None:
         def mutate(
             operations: Operations, entry: OperationEntry | ForeignEntry | None
         ) -> RecordedOutcome | None:
+            if discarded:
+                self._remove_entry(operations, operation_id)
+                return self._outcome_record(
+                    operation,
+                    operation_id,
+                    target,
+                    OutcomeStatus.FAILED,
+                    "operation-cancelled",
+                    {},
+                    None,
+                    self._entry_started_at(entry),
+                )
             if isinstance(entry, OperationEntry):
                 index = next(
                     position

@@ -81,6 +81,10 @@ class HubPaths:
         return self.state_dir / "boundaries"
 
     @property
+    def migrations_dir(self) -> Path:
+        return self.state_dir / "migrations"
+
+    @property
     def endpoints_root(self) -> Path:
         home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
         return home / ".local" / "state" / "finecode-hub-endpoints"

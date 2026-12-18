@@ -249,3 +249,37 @@ async def test_several_boundaries_combine_as_d5_several(tmp_path: Path) -> None:
     result2 = await observe.observe(fake2, paths, pending, layout_root)
     assert result2.record_disagrees is True
     _ = WorkspacePhase.COMPLETE
+
+
+def test_holder_states_include_other_hub_containers_not_hiding_the_wrapper(
+    tmp_path: Path,
+) -> None:
+    observe = _observe()
+    paths = _paths(tmp_path)
+    layout_root = _layout(tmp_path)
+    _ = _record_with_container(paths, layout_root, "own-1")
+    wrapper = layout_root / "finecode" / "main"
+    _ = wrapper.mkdir(parents=True, exist_ok=True)
+    bind_layout = MountInfo(MountKind.BIND, str(layout_root), str(layout_root))
+    direct = MountInfo(MountKind.BIND, str(wrapper), str(wrapper))
+    tmpfs = MountInfo(MountKind.TMPFS, None, str(wrapper))
+    containers = (
+        # Another workspace's Hub-started container binding the layout
+        # root does not hide this wrapper: it holds it.
+        _container("hub-other", ContainerStatus.RUNNING, mounts=(bind_layout,)),
+        # Binding the layout root with a tmpfs over the wrapper hides
+        # it: not a holder.
+        _container("hidden", ContainerStatus.RUNNING, mounts=(bind_layout, tmpfs)),
+        # The workspace's own container.
+        _container("own-1", ContainerStatus.PAUSED, mounts=(direct,)),
+        # A foreign container binding the wrapper directly.
+        _container("foreign-1", ContainerStatus.EXITED, mounts=(direct,)),
+        # No mount over the wrapper: not a holder.
+        _container("elsewhere", ContainerStatus.RUNNING),
+    )
+    holders = observe.holder_states(containers, wrapper)
+    assert [(c.id, state.value) for c, state in holders] == [
+        ("hub-other", "running"),
+        ("own-1", "partly-stopped"),
+        ("foreign-1", "stopped"),
+    ]

@@ -183,6 +183,15 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = recreate.add_argument(
         "--yes", action="store_true", help="acknowledge the layer loss without asking"
     )
+    migrate = sub.add_parser(
+        "migrate-remote", help="Rename one workspace's clones' hub remote to store."
+    )
+    _ = migrate.add_argument("target_args", nargs="*", help="[PRODUCT] WORKSPACE")
+    _ = migrate.add_argument(
+        "--all",
+        action="store_true",
+        help="migrate every registered workspace of the product, one call each",
+    )
     services = sub.add_parser("services", help="Start or stop a product's services.")
     services_sub = services.add_subparsers(dest="services_command", required=True)
     services_start = services_sub.add_parser(
@@ -476,6 +485,15 @@ def _print_status_human(overview: model.Overview) -> None:
             print(f"  foreign: {', '.join(view.foreign)}")
         if view.record_disagrees:
             print("  record disagrees")
+        for migration in view.remote_migration:
+            line = f"  remote migration {migration.repository}: {migration.state}"
+            if migration.reason:
+                line += f" {migration.reason}"
+            if migration.cause:
+                line += f" cause={migration.cause}"
+            print(line)
+        if view.remote_migration:
+            print(f"  finecode-hub migrate-remote {view.product} {view.workspace}")
         if view.repo_digest:
             print(f"  image {view.repo_digest}")
         if view.prepared_under_definition:
@@ -861,6 +879,68 @@ def _confirm_recreate(product: str, workspace: str) -> None:
         raise _UsageError("recreate not confirmed")
 
 
+def _migration_clone_line(workspace: str | None, entry: typing.Any) -> str:
+    if not isinstance(entry, dict):
+        return str(entry)
+    where = f"{workspace} " if workspace else ""
+    line = f"remote migration {where}{entry.get('repository')}: {entry.get('state')}"
+    if entry.get("reason"):
+        line += f" {entry['reason']}"
+    if entry.get("cause"):
+        line += f" cause={entry['cause']}"
+    return line
+
+
+async def _cmd_migrate_remote(
+    paths: HubPaths,
+    command: collections.abc.Sequence[str] | None,
+    release: str,
+    *,
+    target_args: collections.abc.Sequence[str],
+    all_workspaces: bool,
+) -> list[tuple[str, dict[str, typing.Any] | None, HubRefusal | None]]:
+    client = await ensure_server(paths, release=release, server_command=command)
+    try:
+        targets: list[tuple[str, str]] = []
+        if all_workspaces:
+            if len(target_args) > 1:
+                raise _UsageError(
+                    "migrate-remote --all takes [PRODUCT], not a workspace"
+                )
+            product = await _resolve_product(
+                client, target_args[0] if target_args else None
+            )
+            overview = await client.overview()
+            targets = [
+                (product, view.workspace)
+                for view in overview.workspaces
+                if view.product == product
+            ]
+        else:
+            if len(target_args) == 1:
+                product_name: str | None = None
+                workspace = target_args[0]
+            elif len(target_args) == 2:
+                product_name, workspace = target_args[0], target_args[1]
+            else:
+                raise _UsageError("expected [PRODUCT] WORKSPACE")
+            product = await _resolve_product(client, product_name)
+            targets = [(product, workspace)]
+        outcomes: list[tuple[str, dict[str, typing.Any] | None, HubRefusal | None]] = []
+        for product_name, workspace in targets:
+            try:
+                result = await client.migrate_remote(product_name, workspace)
+            except HubRefusal as exc:
+                outcomes.append((workspace, None, exc))
+            else:
+                outcomes.append(
+                    (workspace, typing.cast(dict[str, typing.Any], result), None)
+                )
+        return outcomes
+    finally:
+        await client.close()
+
+
 async def _cmd_boundary(
     paths: HubPaths,
     command: collections.abc.Sequence[str] | None,
@@ -1066,6 +1146,43 @@ def main(
                     "--service otel --service jaeger"
                 )
         return _EXIT_OK
+    if args.command == "migrate-remote":
+        try:
+            outcomes = _run_blocking(
+                _cmd_migrate_remote(
+                    hub_paths,
+                    server_command,
+                    release,
+                    target_args=list(args.target_args),
+                    all_workspaces=bool(args.all),
+                )
+            )
+        except _UsageError as exc:
+            print(f"finecode-hub: error: {exc}", file=sys.stderr)
+            return _EXIT_USAGE
+        except ServerReleaseMismatch as exc:
+            _print_mismatch(exc)
+            return _EXIT_MISMATCH
+        except HubRefusal as exc:
+            if as_json:
+                _print_refusal_json(exc)
+            else:
+                _print_refusal_human(exc)
+            return _EXIT_REFUSAL
+        refused = False
+        for workspace, result, refusal in outcomes:
+            if refusal is not None:
+                refused = True
+                if as_json:
+                    _print_json({"workspace": workspace, "refusal": refusal.to_wire()})
+                else:
+                    print(f"remote migration {workspace}: {refusal.reason.value}")
+            elif as_json:
+                _print_json({"workspace": workspace, "result": result})
+            else:
+                for entry in (result or {}).get("clones") or []:
+                    print(_migration_clone_line(workspace, entry))
+        return _EXIT_REFUSAL if refused else _EXIT_OK
     if args.command in ("start", "stop", "recreate"):
         try:
             result = _run_blocking(
@@ -1097,6 +1214,8 @@ def main(
                 f"boundary {result.get('boundaryState')} container {result.get('container')}"
             )
             _print_service_reports(result)
+            for entry in result.get("remoteMigration") or []:
+                print(_migration_clone_line(None, entry))
             for report in result.get("startCommands") or []:
                 command_text = " ".join(
                     str(part) for part in report.get("command") or []
