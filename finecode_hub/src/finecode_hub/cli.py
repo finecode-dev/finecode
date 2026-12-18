@@ -164,6 +164,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "move-ownership", help="Move a product's ownership to this install."
     )
     _ = move.add_argument("name", nargs="?", help="the product to move")
+    otel = sub.add_parser("otel", help="Turn a product's otel setting on or off.")
+    otel_sub = otel.add_subparsers(dest="otel_command", required=True)
+    otel_on_parser = otel_sub.add_parser("on", help="Turn otel on for a product.")
+    _ = otel_on_parser.add_argument("name", nargs="?", help="the product")
+    otel_off_parser = otel_sub.add_parser("off", help="Turn otel off for a product.")
+    _ = otel_off_parser.add_argument("name", nargs="?", help="the product")
     unregister = sub.add_parser("unregister", help="Unregister a product.")
     _ = unregister.add_argument("name", nargs="?", help="the product to remove")
     start = sub.add_parser("start", help="Start one workspace's container.")
@@ -435,7 +441,8 @@ def _print_status_human(overview: model.Overview) -> None:
         owner = product.owner
         if product.owned_here:
             print(
-                f"product {product.name} owner {owner.id} ({owner.prefix}) owned here"
+                f"product {product.name} otel {'on' if product.otel_on else 'off'} "
+                f"owner {owner.id} ({owner.prefix}) owned here"
             )
         else:
             print(
@@ -474,10 +481,13 @@ def _print_status_human(overview: model.Overview) -> None:
         if view.prepared_under_definition:
             print("  prepared under an older definition")
     for view in overview.services:
-        print(
+        line = (
             f"service {view.product}/{view.service} {view.state} "
             f"container {view.container or '-'}"
         )
+        if view.url is not None:
+            line = f"{line} {view.url}"
+        print(line)
     for wrapper in overview.unregistered_wrappers:
         print(f"unregistered wrapper {wrapper.product} {wrapper.path}")
     for made in overview.made_paths:
@@ -508,6 +518,14 @@ def _print_service_reports(result: dict[str, typing.Any]) -> None:
     forwarder = result.get("forwarder")
     if isinstance(forwarder, dict):
         _print_service_report(forwarder)
+    refreshed = result.get("forwarders")
+    if isinstance(refreshed, list):
+        for report in refreshed:
+            if isinstance(report, dict):
+                print(
+                    f"forwarder {report.get('workspace')} {report.get('outcome')} "
+                    f"{report.get('state')} {report.get('container') or '-'}"
+                )
 
 
 async def _cmd_services(
@@ -799,6 +817,23 @@ async def _cmd_move_ownership(
         await client.close()
 
 
+async def _cmd_otel(
+    paths: HubPaths,
+    command: collections.abc.Sequence[str] | None,
+    release: str,
+    *,
+    name: str | None,
+    on: bool,
+) -> dict[str, typing.Any]:
+    client = await ensure_server(paths, release=release, server_command=command)
+    try:
+        product = await _resolve_product(client, name)
+        result = await client.set_otel(product, on)
+        return {"product": product, **typing.cast(dict[str, typing.Any], result)}
+    finally:
+        await client.close()
+
+
 async def _cmd_unregister(
     paths: HubPaths,
     command: collections.abc.Sequence[str] | None,
@@ -993,6 +1028,43 @@ def main(
             _print_json(result)
         else:
             _print_service_reports(result)
+        return _EXIT_OK
+    if args.command == "otel":
+        on = args.otel_command == "on"
+        try:
+            result = _run_blocking(
+                _cmd_otel(
+                    hub_paths,
+                    server_command,
+                    release,
+                    name=args.name,
+                    on=on,
+                )
+            )
+        except _UsageError as exc:
+            print(f"finecode-hub: error: {exc}", file=sys.stderr)
+            return _EXIT_USAGE
+        except ServerReleaseMismatch as exc:
+            _print_mismatch(exc)
+            return _EXIT_MISMATCH
+        except HubRefusal as exc:
+            if as_json:
+                _print_refusal_json(exc)
+            else:
+                _print_refusal_human(exc)
+            return _EXIT_REFUSAL
+        if as_json:
+            _print_json(result)
+        else:
+            product = str(result.get("product"))
+            print(f"otel {'on' if on else 'off'} {product}")
+            if on:
+                print(f"finecode-hub services start {product}")
+            else:
+                print(
+                    f"finecode-hub services stop {product} "
+                    "--service otel --service jaeger"
+                )
         return _EXIT_OK
     if args.command in ("start", "stop", "recreate"):
         try:

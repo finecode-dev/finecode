@@ -86,8 +86,7 @@ def _definition(primary_url: str, second_url: str) -> bytes:
         "[[repositories]]\n"
         'path = "extensions/second"\n'
         f'url = "{second_url}"\n'
-        "optional = true\n"
-        + CONTAINER_TABLE
+        "optional = true\n" + CONTAINER_TABLE
     ).encode()
 
 

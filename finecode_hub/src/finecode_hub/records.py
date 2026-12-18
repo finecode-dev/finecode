@@ -14,7 +14,7 @@ import stat
 import time
 import typing
 from pathlib import Path
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from finecode_jsonrpc import JsonObject, JsonValue
 
@@ -220,6 +220,7 @@ class InstallRecord(TypedDict):
 class ProductRecord(TypedDict):
     owner: str
     supported_hub_versions: str | None
+    otel_on: NotRequired[bool]
 
 
 class RegistryRecord(TypedDict):
@@ -307,6 +308,7 @@ class InstallEntry:
 class ProductEntry:
     owner: str
     supported_hub_versions: str | None
+    otel_on: bool
     extra: JsonObject
 
 
@@ -389,7 +391,7 @@ def _split_extra(
 
 
 _INSTALL_KEYS = frozenset({"prefix", "command", "socket", "release"})
-_PRODUCT_KEYS = frozenset({"owner", "supported_hub_versions"})
+_PRODUCT_KEYS = frozenset({"owner", "supported_hub_versions", "otel_on"})
 _ENTRY_KEYS = frozenset(
     {
         "id",
@@ -449,9 +451,16 @@ def _parse_product_entry(data: object) -> ProductEntry:
         if raw_supported is not None and not isinstance(raw_supported, str):
             raise RecordDamaged(None)
         supported = raw_supported
+    otel_on = False
+    if "otel_on" in data:
+        raw_otel_on = data["otel_on"]
+        if not isinstance(raw_otel_on, bool):
+            raise RecordDamaged(None)
+        otel_on = raw_otel_on
     return ProductEntry(
         owner=data["owner"],
         supported_hub_versions=supported,
+        otel_on=otel_on,
         extra=_split_extra(data, _PRODUCT_KEYS),
     )
 
@@ -717,6 +726,8 @@ def registry_to_json(registry: Registry) -> JsonObject:
         }
         if entry.supported_hub_versions is not None:
             document["supported_hub_versions"] = entry.supported_hub_versions
+        if entry.otel_on:
+            document["otel_on"] = True
         products[key] = typing.cast(JsonObject, document)
     return typing.cast(
         JsonObject,

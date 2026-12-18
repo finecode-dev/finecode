@@ -88,5 +88,5 @@ async def test_overview_lists_unknown_labelled_services_and_unobservable(
     fake2 = FakeEngine(paths)
     fake2.unavailable_on.add("list_containers")
     overview2 = await _engine(paths, fake2).overview_with_boundaries()
-    assert len(overview2.services) == 1
+    assert len(overview2.services) == 3
     assert overview2.services[0].state == "unobservable"

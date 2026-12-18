@@ -185,6 +185,7 @@ def _set_range(paths: HubPaths, specifier: str, product: str = "p") -> None:
         registry.products[product] = ProductEntry(
             owner=entry.owner,
             supported_hub_versions=specifier,
+            otel_on=False,
             extra=entry.extra,
         )
 

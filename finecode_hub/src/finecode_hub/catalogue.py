@@ -9,6 +9,7 @@ from pathlib import Path
 from finecode_hub.boundaries.docker import DockerEngine
 from finecode_hub.boundaries.engine import ContainerEngine
 from finecode_hub.boundaries.ops import boundary_specs
+from finecode_hub.boundaries.services import ProductServices
 from finecode_hub.errors import HubRefusal, ReasonName
 from finecode_hub.gitsafe.runner import HubGit
 
@@ -70,7 +71,10 @@ def release_catalogue(
             product_ops.reconfirm_product_spec(paths, git),
             product_ops.set_credentials_spec(paths),
             product_ops.record_supported_range_spec(paths),
-            product_ops.unregister_product_spec(paths, boundary_engine),
+            product_ops.set_otel_spec(paths),
+            product_ops.unregister_product_spec(
+                paths, boundary_engine, services=ProductServices(paths, boundary_engine)
+            ),
             product_ops.move_ownership_spec(paths),
             product_ops.propose_layout_spec(paths),
             *boundary_specs(paths, boundary_engine),

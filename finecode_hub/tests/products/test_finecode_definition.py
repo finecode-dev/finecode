@@ -38,3 +38,17 @@ def test_finecode_start_command_sets_the_autostart_variable() -> None:
         and "start-wm-server.sh" in text
         for text in joined
     )
+
+
+def test_finecode_start_command_sets_the_otlp_endpoint() -> None:
+    """FineCode's WM exports to the product's otel stack through its forwarder."""
+    parsed = parse_definition((REPO_ROOT / "finecode-product.toml").read_bytes())
+    assert parsed.unknown_keys == ()
+    assert parsed.container is not None
+    joined = [" ".join(command) for command in parsed.container.start]
+    assert any(
+        "FINECODE_WM_AUTOSTART=1" in text
+        and "FINECODE_OTLP_ENDPOINT=http://otel-lgtm:4317" in text
+        and "start-wm-server.sh" in text
+        for text in joined
+    )

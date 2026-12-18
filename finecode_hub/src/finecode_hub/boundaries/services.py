@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import enum
+import os
 import typing
 from dataclasses import dataclass
+from pathlib import Path
 from typing import NotRequired, TypedDict
 
 from finecode_jsonrpc import JsonObject
@@ -16,12 +18,13 @@ from finecode_hub.engine import OperationContext, OperationSpec
 from finecode_hub.errors import HubRefusal, ReasonName
 from finecode_hub.paths import HubPaths
 from finecode_hub.products.records import read_product_data
-from finecode_hub.records import IfServerDies, write_record_atomic
+from finecode_hub.records import IfServerDies, read_registry, write_record_atomic
 
 from .engine import (
     ContainerEngine,
     ContainerInfo,
     ContainerStatus,
+    EngineAbsent,
     EngineCommandFailed,
     EngineUnavailable,
     label_of,
@@ -35,14 +38,18 @@ from .service_templates import (
     FORWARDER_TEMPLATE_VERSION,
     FORWARDER_WORKSPACE_LABEL,
     KNOWN_SERVICES,
+    OTEL_STACK,
     SERVICE_LABEL,
     SERVICE_PRODUCT_LABEL,
+    SERVICE_TEMPLATE_LABEL,
     GeneratedService,
     KnownService,
     ServiceTemplate,
     forwarder_definition,
     forwarder_project,
+    service_config_files,
     service_definition,
+    service_volume_names,
     services_network,
 )
 
@@ -125,8 +132,17 @@ class ServicesParamsJson(TypedDict):
     services: NotRequired[list[str]]
 
 
+class ServicesForwarderReportJson(TypedDict):
+    workspace: str
+    outcome: ServiceOutcome
+    container: str | None
+    state: BoundaryState
+    detail: str | None
+
+
 class ServicesResultJson(TypedDict):
     services: list[ServiceReportJson]
+    forwarders: NotRequired[list[ServicesForwarderReportJson]]
 
 
 def _failed(
@@ -176,6 +192,14 @@ class ProductServices:
         self._engine = engine
         self._locks: dict[str, asyncio.Lock] = {}
 
+    def otel_on(self, product: str) -> bool:
+        """Whether the product's otel setting is on; absent reads as off.
+
+        Registry writes are atomic renames, so this read takes no lock.
+        """
+        entry = read_registry(self._paths.registry_path).products.get(product)
+        return entry.otel_on if entry is not None else False
+
     def _lock_for(self, product: str) -> asyncio.Lock:
         lock = self._locks.get(product)
         if lock is None:
@@ -201,6 +225,104 @@ class ProductServices:
             services_network(product), {SERVICE_PRODUCT_LABEL: product}
         )
 
+    def _ensure_telemetry_dir(self, product: str) -> None:
+        path = self._paths.telemetry_dir(product)
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise HubRefusal(
+                ReasonName.SERVICE_FAILED,
+                f"telemetry copy path is not a directory: {path}",
+                product=product,
+                path=str(path),
+            )
+        if not path.exists():
+            path.mkdir(parents=True, exist_ok=True)
+            os.chmod(path, 0o755)
+
+    @staticmethod
+    def _write_config(source: Path, content: str) -> None:
+        _ = source.write_text(content, encoding="utf-8")
+
+    async def _create_service(
+        self, product: str, template: ServiceTemplate
+    ) -> tuple[str | None, Exception | None]:
+        container_id: str | None = None
+        try:
+            if template.telemetry_mount:
+                self._ensure_telemetry_dir(product)
+            generated = service_definition(self._paths, product, template)
+            _write_generated(generated)
+            _ = await self._engine.pull(template.image)
+            container_id = await self._engine.create(generated.project)
+            for content, target in service_config_files(template):
+                source = generated.project.directory / Path(target).name
+                self._write_config(source, content)
+                await self._engine.copy_in(container_id, source, target)
+            await self._engine.start(container_id)
+        except _FAILURES as exc:
+            return container_id, exc
+        return container_id, None
+
+    async def _ensure_stack_match(
+        self,
+        product: str,
+        template: ServiceTemplate,
+        container: ContainerInfo,
+        state: BoundaryState,
+    ) -> ServiceReport:
+        name = template.service.value
+        outdated = (
+            label_of(container, SERVICE_TEMPLATE_LABEL)
+            != str(template.template_version)
+            or container.status is ContainerStatus.CREATED
+        )
+        if not outdated and state is BoundaryState.RUNNING:
+            return ServiceReport(
+                name, ServiceOutcome.ALREADY_RUNNING, container.id, state, None
+            )
+        if not outdated and state is BoundaryState.STOPPED:
+            try:
+                await self._engine.start(container.id)
+            except _FAILURES as exc:
+                return _failed(
+                    name,
+                    container.id,
+                    await self._state_after(container.id),
+                    _message(exc),
+                )
+            return ServiceReport(
+                name,
+                ServiceOutcome.STARTED,
+                container.id,
+                await self._state_after(container.id),
+                None,
+            )
+        try:
+            if state is BoundaryState.RUNNING:
+                await self._engine.stop(container.id, SERVICES_STOP_GRACE_S)
+            await self._engine.remove(container.id)
+        except _FAILURES as exc:
+            return _failed(
+                name,
+                container.id,
+                await self._state_after(container.id),
+                _message(exc),
+            )
+        container_id, error = await self._create_service(product, template)
+        if error is not None:
+            return _failed(
+                name,
+                container_id,
+                await self._state_after(container_id),
+                _message(error),
+            )
+        return ServiceReport(
+            name,
+            ServiceOutcome.STARTED,
+            container_id,
+            await self._state_after(container_id),
+            None,
+        )
+
     async def _ensure_one_service(
         self, product: str, template: ServiceTemplate
     ) -> ServiceReport:
@@ -222,6 +344,10 @@ class ProductServices:
         if len(matches) == 1:
             container = matches[0]
             state = state_of(container.status)
+            if template.template_version is not None:
+                return await self._ensure_stack_match(
+                    product, template, container, state
+                )
             if state is BoundaryState.RUNNING:
                 return ServiceReport(
                     name, ServiceOutcome.ALREADY_RUNNING, container.id, state, None
@@ -250,16 +376,13 @@ class ProductServices:
             return _failed(
                 name, container.id, state, f"service {name} is {state.value}"
             )
-        container_id: str | None = None
-        try:
-            generated = service_definition(self._paths, product, template)
-            _write_generated(generated)
-            _ = await self._engine.pull(template.image)
-            container_id = await self._engine.create(generated.project)
-            await self._engine.start(container_id)
-        except _FAILURES as exc:
+        container_id, error = await self._create_service(product, template)
+        if error is not None:
             return _failed(
-                name, container_id, await self._state_after(container_id), _message(exc)
+                name,
+                container_id,
+                await self._state_after(container_id),
+                _message(error),
             )
         return ServiceReport(
             name,
@@ -423,7 +546,10 @@ class ProductServices:
                 await self._ensure_network(product)
             except _FAILURES as exc:
                 network_error = exc
+            otel_on = self.otel_on(product)
             for template in KNOWN_SERVICES:
+                if template.service in OTEL_STACK and not otel_on:
+                    continue
                 if network_error is not None:
                     reports.append(
                         _failed(
@@ -480,6 +606,18 @@ class ProductServices:
             return ServiceReport(
                 "forwarder", ServiceOutcome.STOPPED, container.id, after, None
             )
+
+    async def refresh_forwarders(
+        self, product: str, running: tuple[tuple[str, str], ...]
+    ) -> tuple[tuple[str, ServiceReport], ...]:
+        async with self._lock_for(product):
+            reports: list[tuple[str, ServiceReport]] = []
+            for workspace, workspace_project in running:
+                report = await self._ensure_forwarder(
+                    product, workspace, workspace_project
+                )
+                reports.append((workspace, report))
+            return tuple(reports)
 
     async def start_services(
         self, product: str, names: tuple[KnownService, ...]
@@ -576,6 +714,47 @@ class ProductServices:
                 )
             return tuple(reports)
 
+    async def remove_stopped_otel_stack(self, product: str) -> tuple[str, ...]:
+        """Remove stopped otel-stack containers and their volumes."""
+        async with self._lock_for(product):
+            removed: list[str] = []
+            current = "otel-stack"
+            removed_services: set[str] = set()
+            try:
+                containers = await self._list()
+                observation = observe_services(containers, product)
+                stack_values = {service.value for service in OTEL_STACK}
+                for item in observation.services:
+                    if item.service not in stack_values:
+                        continue
+                    if state_of(item.container.status) in (
+                        BoundaryState.RUNNING,
+                        BoundaryState.PARTLY_STOPPED,
+                    ):
+                        continue
+                    current = item.container.name
+                    await self._engine.remove(item.container.id)
+                    removed.append(item.container.name)
+                    removed_services.add(item.service)
+                for template in KNOWN_SERVICES:
+                    if template.service not in OTEL_STACK:
+                        continue
+                    for volume in service_volume_names(product, template):
+                        current = volume
+                        await self._engine.remove_volume(volume)
+                        if template.service.value in removed_services:
+                            removed.append(volume)
+            except EngineAbsent:
+                return ()
+            except _FAILURES as exc:
+                raise HubRefusal(
+                    ReasonName.SERVICE_FAILED,
+                    f"removing the otel stack failed: {_message(exc)}",
+                    product=product,
+                    services=[current],
+                ) from exc
+            return tuple(removed)
+
 
 def _product_of(context: OperationContext) -> str:
     product = context.target.product
@@ -622,8 +801,13 @@ def services_specs(
     async def run_start(context: OperationContext, params: JsonObject) -> JsonObject:
         product = _product_of(context)
         names = _names_param(params, product)
+        otel_on = services.otel_on(product)
         if names is None:
-            selected = tuple(template.service for template in KNOWN_SERVICES)
+            selected = tuple(
+                template.service
+                for template in KNOWN_SERVICES
+                if template.service not in OTEL_STACK or otel_on
+            )
         else:
             known = {
                 template.service.value: template.service for template in KNOWN_SERVICES
@@ -636,6 +820,15 @@ def services_specs(
                         product=product,
                         service=name,
                     )
+            stack_names = [name for name in names if known[name] in OTEL_STACK]
+            if stack_names and not otel_on:
+                raise HubRefusal(
+                    ReasonName.OTEL_OFF,
+                    f"Otel is off for {product}; turn it on with: "
+                    f"finecode-hub otel on {product}",
+                    product=product,
+                    services=stack_names,
+                )
             selected = tuple(known[name] for name in names)
         reports = await services.start_services(product, selected)
         refusal = _failed_refusal(product, reports)
@@ -644,6 +837,31 @@ def services_specs(
         result: ServicesResultJson = {
             "services": [report_json(report) for report in reports]
         }
+        if otel_on and KnownService.OTEL in selected:
+            running: list[tuple[str, str]] = []
+            data = read_product_data(paths, product)
+            if data is not None:
+                for item in list_workspace_records(paths):
+                    if not isinstance(item, WorkspaceRecord):
+                        continue
+                    if item.product != product or item.container is None:
+                        continue
+                    observation = await observe(engine, paths, item, data.layout_root)
+                    if observation.own_state is BoundaryState.RUNNING:
+                        running.append((item.workspace, item.container.project))
+            refreshed = await services.refresh_forwarders(
+                product, tuple(sorted(running))
+            )
+            result["forwarders"] = [
+                {
+                    "workspace": workspace,
+                    "outcome": report.outcome,
+                    "container": report.container,
+                    "state": report.state,
+                    "detail": report.detail,
+                }
+                for workspace, report in sorted(refreshed, key=lambda pair: pair[0])
+            ]
         return typing.cast(JsonObject, result)
 
     async def run_stop(context: OperationContext, params: JsonObject) -> JsonObject:
@@ -658,7 +876,13 @@ def services_specs(
                 product=product,
             ) from exc
         data = read_product_data(paths, product)
-        if data is not None:
+        stack_names = {service.value for service in OTEL_STACK}
+        stop_stack_only = (
+            bool(names)
+            and all(name in stack_names for name in names)
+            and not services.otel_on(product)
+        )
+        if data is not None and not stop_stack_only:
             blockers: list[str] = []
             for item in list_workspace_records(paths):
                 if not isinstance(item, WorkspaceRecord):

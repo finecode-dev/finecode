@@ -1023,6 +1023,7 @@ async def _place_and_record(
                 registry.products[product] = ProductEntry(
                     owner=paths.install.id,
                     supported_hub_versions=None,
+                    otel_on=False,
                     extra={},
                 )
 

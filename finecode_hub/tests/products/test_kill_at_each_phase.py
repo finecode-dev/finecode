@@ -140,8 +140,7 @@ def _definition(primary_url: str) -> bytes:
         "\n"
         "[[repositories]]\n"
         'path = "."\n'
-        f'url = "{primary_url}"\n'
-        + CONTAINER_TABLE
+        f'url = "{primary_url}"\n' + CONTAINER_TABLE
     ).encode()
 
 

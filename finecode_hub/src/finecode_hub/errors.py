@@ -72,6 +72,7 @@ class ReasonName(enum.StrEnum):
     ENDPOINT_DIR_UNSAFE = "endpoint-dir-unsafe"
     HIDDEN_PATH_UNSAFE = "hidden-path-unsafe"
     SERVICE_FAILED = "service-failed"
+    OTEL_OFF = "otel-off"
     UNKNOWN_SERVICE = "unknown-service"
     SERVICE_RUNNING = "service-running"
 

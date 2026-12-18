@@ -36,6 +36,7 @@ def _overview_sample() -> JsonObject:
                 "owner": _install(),
                 "ownedHere": True,
                 "supportedHubVersions": ">=0.1",
+                "otelOn": False,
             },
             {
                 "name": "q",
@@ -46,6 +47,7 @@ def _overview_sample() -> JsonObject:
                     "socket": "/o/sock",
                 },
                 "ownedHere": False,
+                "otelOn": False,
             },
         ],
         "operations": [],
@@ -337,3 +339,36 @@ def test_overview_wire_round_trips_services_and_tolerates_absence() -> None:
     older = _overview_sample()
     _ = older.pop("services")
     assert wire.parse_overview(older).services == ()
+
+
+def test_overview_wire_round_trips_otel_on_and_url_and_tolerates_absence() -> None:
+    """`otelOn` and service `url` round-trip; peers without them parse."""
+    from finecode_hub import wire
+
+    older = _overview_sample()
+    parsed_older = wire.parse_overview(older)
+    assert parsed_older.products[0].otel_on is False
+
+    overview: typing.Any = _overview_sample()
+    overview["products"] = [
+        {**overview["products"][0], "otelOn": True},
+        {**overview["products"][1], "otelOn": False},
+    ]
+    overview["services"] = [
+        {
+            "product": "p",
+            "service": "otel",
+            "state": "running",
+            "container": "otel-1",
+            "url": "http://127.0.0.1:49153",
+        }
+    ]
+    parsed = wire.parse_overview(overview)
+    assert parsed.products[0].otel_on is True
+    assert parsed.products[1].otel_on is False
+    assert parsed.services[0].url == "http://127.0.0.1:49153"
+    assert wire.overview_to_wire(parsed) == overview
+
+    bad: typing.Any = _overview_sample()
+    bad["products"] = [{**bad["products"][0], "otelOn": "yes"}]
+    assert wire.parse_overview(bad).products == ()

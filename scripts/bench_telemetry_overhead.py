@@ -9,8 +9,11 @@ Usage (run with the dev_workspace interpreter):
         --record issues/109-.../records/m5b-<date>.json \
         --only transport --mode off --base /tmp/finecode-base
 
-Rows: transport, startup, phase, rss, idle, reporting, retained.
-Modes: off, on-sink, on-closed. The sink is always a separate process.
+Rows: transport, startup, phase, rss, idle, reporting, retained, exit,
+sustained. Modes: off, on-sink, on-closed, on-forwarder. The sink is
+only ever a separate process; on-forwarder's endpoint is a Hub forwarder
+program (its source text) whose upstream does not resolve, started and
+killed by the harness.
 """
 
 from __future__ import annotations
@@ -31,6 +34,26 @@ from finecode_common import env_layout
 
 REPO = Path(__file__).resolve().parent.parent
 RECORD_SCHEMA_VERSION = 1
+
+
+def _memory_facts() -> dict:
+    facts: dict = {"available_kib": None, "swap_total_kib": None, "swap_free_kib": None}
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            name, _, rest = line.partition(":")
+            try:
+                value = int(rest.split()[0])
+            except (IndexError, ValueError):
+                continue
+            if name == "MemAvailable":
+                facts["available_kib"] = value
+            elif name == "SwapTotal":
+                facts["swap_total_kib"] = value
+            elif name == "SwapFree":
+                facts["swap_free_kib"] = value
+    except OSError:
+        pass
+    return facts
 
 
 def _host_facts() -> dict:
@@ -67,6 +90,7 @@ def save_record(path: Path, record: dict) -> None:
 
 
 def record_row(record: dict, row: dict) -> None:
+    row.setdefault("host_memory", _memory_facts())
     record["rows"] = [r for r in record["rows"] if r["id"] != row["id"]]
     record["rows"].append(row)
 
@@ -156,6 +180,30 @@ def start_sink(tmp: Path) -> tuple[subprocess.Popen, str]:
             break
     assert address, "sink never printed its address"
     return proc, address
+
+
+def start_forwarder() -> tuple[subprocess.Popen, str]:
+    """Start the Hub forwarder program on a free port; upstream never resolves."""
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    source = (
+        REPO / "finecode_hub/src/finecode_hub/boundaries/forwarder_program.py"
+    ).read_text(encoding="utf-8")
+    proc = subprocess.Popen(
+        [sys.executable, "-c", source, f"{port}=otel-lgtm.invalid:4317"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    assert _wait_port("127.0.0.1", port, timeout=30.0), "forwarder never listened"
+    return proc, f"127.0.0.1:{port}"
+
+
+def stop_forwarder(proc: subprocess.Popen) -> None:
+    proc.kill()
+    proc.wait(timeout=15)
 
 
 def stop_sink(proc: subprocess.Popen) -> None:
@@ -312,7 +360,7 @@ from finecode_jsonrpc import JsonRpcServerSession
 
 async def _amain() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", required=True, choices=["off", "on-sink", "on-closed"])
+    parser.add_argument("--mode", required=True, choices=["off", "on-sink", "on-closed", "on-forwarder"])
     parser.add_argument("--sink", default="")
     parser.add_argument("--direction", required=True, choices=["wm-to-er", "er-to-wm"])
     parser.add_argument("--fanout", type=int, required=True)
@@ -341,7 +389,7 @@ async def _amain() -> None:
 
     if args.mode != "off":
         # on-closed exports to a closed port and fails.
-        endpoint = args.sink if args.mode == "on-sink" else "http://127.0.0.1:1"
+        endpoint = args.sink if args.mode in ("on-sink", "on-forwarder") else "http://127.0.0.1:1"
         if OtelHopObserver is not None:
             from finecode_extension_runner.shared_telemetry.providers import setup_providers
 
@@ -457,8 +505,8 @@ def run_transport_matrix(
                 ("base", _env_for(base)),
                 ("branch", _env_for("")),
             ):
-                if mode == "on-sink" and not sink_addr:
-                    raise AssertionError("on-sink needs a sink address")
+                if mode in ("on-sink", "on-forwarder") and not sink_addr:
+                    raise AssertionError(f"{mode} needs an endpoint address")
                 cmd = [
                     sys.executable,
                     str(harness),
@@ -471,7 +519,7 @@ def run_transport_matrix(
                     "--requests",
                     "2000",
                 ]
-                if mode == "on-sink":
+                if mode in ("on-sink", "on-forwarder"):
                     cmd += ["--sink", f"http://{sink_addr}"]
                 env = dict(extra_env)
                 proc = subprocess.run(
@@ -555,6 +603,7 @@ def run_startup_row(
     endpoint = {
         "off": None,
         "on-sink": f"http://{sink_addr}",
+        "on-forwarder": f"http://{sink_addr}",
         "on-closed": "http://127.0.0.1:1",
     }[mode]
     for label, env in (("base", _env_for(base)), ("branch", _env_for(""))):
@@ -1127,9 +1176,7 @@ def run_reporting_row(record: dict, base: str, sink_addr: str, tmp: Path) -> Non
         stop_wm(proc)
     wm_healthy_logs = _wm_log_files_since(healthy_mark)
     assert wm_healthy_logs, "healthy run wrote no WM log"
-    er_log_dir = (
-        env_layout.env_address(workspace, "dev_workspace") / "logs" / "runner"
-    )
+    er_log_dir = env_layout.env_address(workspace, "dev_workspace") / "logs" / "runner"
     er_healthy_logs = _log_files_since(er_log_dir, "*.log", healthy_mark)
     assert er_healthy_logs, "healthy run wrote no ER log"
     wm_counts = _count_levels(wm_healthy_logs)
@@ -1260,17 +1307,165 @@ def run_retained_row(record: dict, base: str, tmp: Path) -> None:
     record_row(record, {"id": "retained/caps", **sample, "failures": []})
 
 
+def _p95_ms(samples_s: list[float]) -> float:
+    ordered = sorted(samples_s)
+    return ordered[max(0, int(len(ordered) * 0.95) - 1)] * 1000.0
+
+
+def _mode_endpoint(mode: str, addr: str) -> str | None:
+    if mode == "off":
+        return None
+    if mode == "on-closed":
+        return "http://127.0.0.1:1"
+    return f"http://{addr}"
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def run_exit_row(record: dict, mode: str, addr: str, tmp: Path) -> None:
+    """Row: WM startup/exit and runner exit p95 over repeated real WM starts."""
+    import signal as _signal
+
+    row_start_memory = _memory_facts()
+    workspace = make_workspace(tmp / f"ws-exit-{mode}")
+    endpoint = _mode_endpoint(mode, addr)
+    startup_s: list[float] = []
+    wm_exit_s: list[float] = []
+    runner_exit_s: list[float] = []
+    for i in range(10):
+        started = time.monotonic()
+        proc, port = start_wm(workspace, tmp, wm_env(endpoint), f"exit-{mode}-{i}")
+        startup_s.append(time.monotonic() - started)
+        runner_pid = -1
+        try:
+            with socket.create_connection(("127.0.0.1", port)) as sock:
+                _send(sock, "workspace/addDir", {"dirPath": str(workspace)}, 1)
+                _read(sock, expect_id=1, timeout=180.0)
+            runner_pid = _wait_er_child(proc, timeout=120.0)
+            stop_at = time.monotonic()
+            proc.send_signal(_signal.SIGINT)
+            wm_gone: float | None = None
+            runner_gone: float | None = None
+            deadline = stop_at + 60.0
+            while time.monotonic() < deadline and (
+                wm_gone is None or runner_gone is None
+            ):
+                now = time.monotonic()
+                if wm_gone is None and proc.poll() is not None:
+                    wm_gone = now - stop_at
+                if runner_gone is None and not _pid_alive(runner_pid):
+                    runner_gone = now - stop_at
+                if wm_gone is None or runner_gone is None:
+                    time.sleep(0.05)
+            assert wm_gone is not None, "WM did not exit within 60s of stop request"
+            assert runner_gone is not None, "runner did not exit within 60s"
+            wm_exit_s.append(wm_gone)
+            runner_exit_s.append(runner_gone)
+        finally:
+            if proc.poll() is None:
+                stop_wm(proc)
+    record_row(
+        record,
+        {
+            "id": f"exit/{mode}",
+            "host_memory_at_row_start": row_start_memory,
+            "wm_startup_p95_ms": _p95_ms(startup_s),
+            "wm_startup_samples_s": startup_s,
+            "wm_exit_p95_ms": _p95_ms(wm_exit_s),
+            "wm_exit_samples_s": wm_exit_s,
+            "runner_exit_p95_ms": _p95_ms(runner_exit_s),
+            "runner_exit_samples_s": runner_exit_s,
+        },
+    )
+
+
+def _count_log_lines(paths: list[Path]) -> tuple[int, int]:
+    import re as _re
+
+    warning_plus = _re.compile(r"\| (WARNING|ERROR|CRITICAL)")
+    total = 0
+    warnings = 0
+    for path in paths:
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        total += len(lines)
+        warnings += sum(1 for line in lines if warning_plus.search(line))
+    return total, warnings
+
+
+def run_sustained_row(record: dict, mode: str, addr: str, tmp: Path) -> None:
+    """Row: 10-minute run; WARNING+ per process and log line rate halves."""
+    row_start_memory = _memory_facts()
+    workspace = make_workspace(tmp / f"ws-sustained-{mode}")
+    endpoint = _mode_endpoint(mode, addr)
+    er_log_dir = env_layout.env_address(workspace, "dev_workspace") / "logs" / "runner"
+    mark = time.time()
+    proc, port = start_wm(workspace, tmp, wm_env(endpoint), f"sustained-{mode}")
+    try:
+        with socket.create_connection(("127.0.0.1", port)) as sock:
+            _send(sock, "workspace/addDir", {"dirPath": str(workspace)}, 1)
+            _read(sock, expect_id=1, timeout=180.0)
+        _wait_er_child(proc, timeout=120.0)
+        run_start = time.monotonic()
+
+        def _counts() -> tuple[int, int, int, int]:
+            wm_total, wm_warn = _count_log_lines(_wm_log_files_since(mark))
+            er_total, er_warn = _count_log_lines(
+                _log_files_since(er_log_dir, "*.log", mark)
+            )
+            return wm_total + er_total, wm_warn, er_total, er_warn
+
+        time.sleep(max(0.0, 300.0 - (time.monotonic() - run_start)))
+        total_5, wm_warn_5, _, er_warn_5 = _counts()
+        time.sleep(max(0.0, 300.0 - (time.monotonic() - run_start - 300.0)))
+        total_10, wm_warn_10, _, er_warn_10 = _counts()
+    finally:
+        stop_wm(proc)
+    record_row(
+        record,
+        {
+            "id": f"sustained/{mode}",
+            "host_memory_at_row_start": row_start_memory,
+            "wm_warning_plus": wm_warn_10,
+            "er_warning_plus": er_warn_10,
+            "log_lines_minutes_1_5_per_minute": total_5 / 5.0,
+            "log_lines_minutes_6_10_per_minute": (total_10 - total_5) / 5.0,
+            "total_lines_at_5min": total_5,
+            "total_lines_at_10min": total_10,
+        },
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--record", required=True)
     parser.add_argument(
         "--only",
         default=",".join(
-            ["transport", "startup", "phase", "idle", "reporting", "retained"]
+            [
+                "transport",
+                "startup",
+                "phase",
+                "idle",
+                "reporting",
+                "retained",
+                "exit",
+                "sustained",
+            ]
         ),
     )
     parser.add_argument(
-        "--mode", default="off", choices=["off", "on-sink", "on-closed"]
+        "--mode",
+        default="off",
+        choices=["off", "on-sink", "on-closed", "on-forwarder"],
     )
     parser.add_argument("--base", default="")
     parser.add_argument("--work", default="")
@@ -1282,11 +1477,16 @@ def main() -> None:
     only = set(args.only.split(","))
     sink_proc = None
     sink_addr = ""
+    forwarder_proc = None
+    forwarder_addr = ""
     if args.mode == "on-sink" or "idle" in only or "reporting" in only:
         sink_proc, sink_addr = start_sink(tmp)
+    if args.mode == "on-forwarder":
+        forwarder_proc, forwarder_addr = start_forwarder()
+    endpoint_addr = forwarder_addr if args.mode == "on-forwarder" else sink_addr
     try:
         if "transport" in only:
-            run_transport_matrix(record, args.base, args.mode, sink_addr, tmp)
+            run_transport_matrix(record, args.base, args.mode, endpoint_addr, tmp)
             save_record(Path(args.record), record)
             record_row(
                 record,
@@ -1304,7 +1504,7 @@ def main() -> None:
             )
             save_record(Path(args.record), record)
         if "startup" in only:
-            run_startup_row(record, args.base, args.mode, sink_addr, tmp)
+            run_startup_row(record, args.base, args.mode, endpoint_addr, tmp)
             save_record(Path(args.record), record)
             record_row(
                 record,
@@ -1326,9 +1526,17 @@ def main() -> None:
         if "retained" in only:
             run_retained_row(record, args.base, tmp)
             save_record(Path(args.record), record)
+        if "exit" in only:
+            run_exit_row(record, args.mode, endpoint_addr, tmp)
+            save_record(Path(args.record), record)
+        if "sustained" in only:
+            run_sustained_row(record, args.mode, endpoint_addr, tmp)
+            save_record(Path(args.record), record)
     finally:
         if sink_proc is not None:
             stop_sink(sink_proc)
+        if forwarder_proc is not None:
+            stop_forwarder(forwarder_proc)
 
 
 if __name__ == "__main__":

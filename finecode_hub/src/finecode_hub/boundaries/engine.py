@@ -40,6 +40,16 @@ class MountInfo:
 
 
 @dataclass(frozen=True)
+class PublishedPort:
+    """One host-published port of a container."""
+
+    private_port: int
+    protocol: str
+    host_ip: str
+    host_port: int
+
+
+@dataclass(frozen=True)
 class ContainerInfo:
     """One container: identity, state, project label and mounts."""
 
@@ -50,6 +60,7 @@ class ContainerInfo:
     mounts: tuple[MountInfo, ...]
     image_id: str
     hub_labels: tuple[tuple[str, str], ...] = ()
+    published: tuple[PublishedPort, ...] = ()
 
 
 def label_of(container: ContainerInfo, key: str) -> str | None:
@@ -126,6 +137,12 @@ class ContainerEngine(Protocol):
     async def stop(self, container_id: str, grace_s: float) -> None: ...
 
     async def remove(self, container_id: str) -> None: ...
+
+    async def copy_in(
+        self, container_id: str, source: Path, destination: str
+    ) -> None: ...
+
+    async def remove_volume(self, name: str) -> None: ...
 
     async def remove_network(self, name: str) -> None: ...
 

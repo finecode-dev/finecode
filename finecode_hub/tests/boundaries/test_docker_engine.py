@@ -16,7 +16,9 @@ from finecode_hub.boundaries.engine import (
     EngineAbsent,
     EngineCommandFailed,
     EngineUnavailable,
+    PublishedPort,
 )
+from tests.support.fake_engine import FakeEngine
 from tests.support.stub_docker import install_stub_docker
 
 
@@ -248,3 +250,181 @@ async def test_ensure_network_refuses_a_foreign_network(tmp_path: Path) -> None:
     with pytest.raises(EngineCommandFailed) as exc:
         await engine.ensure_network("fchs-x", {"dev.finecode.hub.service-product": "p"})
     assert "fchs-x" in exc.value.output_tail or "fchs-x" in " ".join(exc.value.argv)
+
+
+def _inspect_payload(ports: object, *, include_networks: bool = True) -> str:
+    entry: dict[str, object] = {
+        "Id": "cid1",
+        "Name": "/x",
+        "Image": "sha256:abc",
+        "State": {"Status": "running"},
+        "Config": {"Labels": {}},
+        "Mounts": [],
+    }
+    if include_networks:
+        entry["NetworkSettings"] = {"Ports": ports}
+    return json.dumps([entry])
+
+
+async def test_stop_allows_the_whole_grace_period_before_the_call_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A container that ignores SIGTERM takes the full grace to stop; that is not a failure."""
+    engine, _log, _work = _setup(tmp_path, {"stop": {"stdout": ""}})
+    bounds: list[float | None] = []
+    real_run = engine._run  # pyright: ignore[reportPrivateUsage]
+
+    async def recording_run(
+        args: typing.Sequence[str],
+        *,
+        bound_s: float | None = None,
+        **kwargs: typing.Any,
+    ) -> typing.Any:
+        bounds.append(bound_s)
+        return await real_run(args, bound_s=bound_s, **kwargs)
+
+    monkeypatch.setattr(engine, "_run", recording_run)
+    await engine.stop("cid", 30.0)
+    assert len(bounds) == 1
+    assert bounds[0] is not None and bounds[0] > 30.0
+
+
+async def test_exposed_but_unpublished_port_reads_as_none_published(
+    tmp_path: Path,
+) -> None:
+    """Docker reports an image's EXPOSEd, unpublished port as `"6379/tcp": null`."""
+    payload = _inspect_payload(
+        {"6379/tcp": None, "3000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "49153"}]}
+    )
+    engine, _log, _work = _setup(
+        tmp_path, {"ps": {"stdout": "cid1\n"}, "inspect": {"stdout": payload}}
+    )
+    containers = await engine.list_containers()
+    assert containers[0].published == (
+        PublishedPort(
+            private_port=3000, protocol="tcp", host_ip="127.0.0.1", host_port=49153
+        ),
+    )
+
+
+async def test_published_ports_are_parsed_and_absent_map_is_empty(
+    tmp_path: Path,
+) -> None:
+    """Published ports come from inspect; absent maps read as none."""
+    payload = _inspect_payload(
+        {"3000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "49153"}]}
+    )
+    engine, _log, _work = _setup(
+        tmp_path, {"ps": {"stdout": "cid1\n"}, "inspect": {"stdout": payload}}
+    )
+    containers = await engine.list_containers()
+    published = containers[0].published
+    assert published == (
+        PublishedPort(
+            private_port=3000, protocol="tcp", host_ip="127.0.0.1", host_port=49153
+        ),
+    )
+
+    for label, ports, include in (
+        ("null", None, True),
+        ("missing", None, False),
+    ):
+        payload = _inspect_payload(ports, include_networks=include)
+        engine, _log, _work = _setup(
+            tmp_path / label,
+            {"ps": {"stdout": "cid1\n"}, "inspect": {"stdout": payload}},
+        )
+        containers = await engine.list_containers()
+        assert containers[0].published == ()
+
+    bad = _inspect_payload({"3000/tcp": "oops"})
+    engine, _log, _work = _setup(
+        tmp_path / "bad",
+        {"ps": {"stdout": "cid1\n"}, "inspect": {"stdout": bad}},
+    )
+    with pytest.raises(EngineUnavailable):
+        _ = await engine.list_containers()
+
+
+async def test_copy_in_runs_docker_cp_and_raises_on_failure(tmp_path: Path) -> None:
+    """`copy_in` copies one file into a container and names refusals."""
+    source = tmp_path / "config.yaml"
+    _ = source.write_text("key: value\n", encoding="utf-8")
+    engine, log, _work = _setup(tmp_path, {"cp": {"stdout": ""}})
+    await engine.copy_in("cid1", source, "/otel-lgtm/otelcol-config.yaml")
+    argv_seen = [typing.cast(list[str], e["argv"]) for e in _log_entries(log)]
+    assert argv_seen == [["cp", str(source), "cid1:/otel-lgtm/otelcol-config.yaml"]]
+
+    failing, _log, _work = _setup(
+        tmp_path / "fail", {"cp": {"exit": 1, "stderr": "no such container"}}
+    )
+    with pytest.raises(EngineCommandFailed):
+        await failing.copy_in("cid1", source, "/dest")
+
+
+async def test_remove_volume_treats_no_such_volume_as_done(tmp_path: Path) -> None:
+    """Removing an absent volume succeeds; other refusals are named."""
+    engine, log, _work = _setup(
+        tmp_path,
+        {"volume": {"exit": 1, "stderr": "Error: remove proj_data: no such volume"}},
+    )
+    await engine.remove_volume("proj_data")
+    argv_seen = [typing.cast(list[str], e["argv"]) for e in _log_entries(log)]
+    assert argv_seen == [["volume", "rm", "proj_data"]]
+
+    failing, _log, _work = _setup(
+        tmp_path / "fail",
+        {"volume": {"exit": 1, "stderr": "volume is in use"}},
+    )
+    with pytest.raises(EngineCommandFailed):
+        await failing.remove_volume("proj_data")
+
+
+async def test_fake_engine_publishes_copies_and_removes_volumes(tmp_path: Path) -> None:
+    """The fake assigns host ports, records copies and drops volumes."""
+    project_file = tmp_path / "compose.json"
+    _ = project_file.write_text(
+        json.dumps(
+            {
+                "services": {
+                    "otel": {
+                        "image": "img:1",
+                        "labels": {"dev.finecode.hub.service-product": "p"},
+                        "ports": [
+                            {"target": 3000, "host_ip": "127.0.0.1", "protocol": "tcp"}
+                        ],
+                        "volumes": [
+                            {"type": "volume", "source": "data", "target": "/data"}
+                        ],
+                    }
+                },
+                "volumes": {"data": {}},
+                "networks": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    project = ComposeProject(name="fchs-otel", file=project_file, directory=tmp_path)
+    fake = FakeEngine()
+    container_id = await fake.create(project)
+    source = tmp_path / "config.yaml"
+    _ = source.write_bytes(b"copied-bytes")
+    await fake.copy_in(container_id, source, "/dest/config.yaml")
+    assert fake.copies == [(container_id, "/dest/config.yaml", b"copied-bytes")]
+
+    await fake.start(container_id)
+    published = fake.containers[container_id].published
+    assert len(published) == 1
+    assert published[0].private_port == 3000
+    assert published[0].host_ip == "127.0.0.1"
+    assert published[0].host_port > 0
+
+    volume_name = "fchs-otel_data"
+    assert volume_name in fake.volumes
+    await fake.remove_volume(volume_name)
+    assert volume_name not in fake.volumes
+    await fake.remove_volume(volume_name)
+
+    fake.fail_on.add("copy_in")
+    with pytest.raises(EngineCommandFailed):
+        await fake.copy_in(container_id, source, "/dest/other.yaml")

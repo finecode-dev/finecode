@@ -143,7 +143,8 @@ the Hub's service label (`dev.finecode.hub.service-product`). It
 publishes no host port; a workspace reaches it at `falkordb:6379` from
 inside its container, through a per-workspace forwarder container
 that sits on the workspace's own network (alias `falkordb`) and on
-the product's services network and forwards only to FalkorDB. No
+the product's services network and forwards to FalkorDB (and, once
+the forwarder template includes them, to the otel stack below). No
 service shares a network with a workspace container, so nothing
 reaches another workspace's container through a service.
 
@@ -154,7 +155,8 @@ failure. A workspace stop stops only its own forwarder, never
 FalkorDB. `finecode-hub services start [PRODUCT] [--service NAME]...`
 and `finecode-hub services stop [PRODUCT] [--service NAME]...` start
 and stop a product's services; the stop is refused while a workspace
-of the product runs. FalkorDB's data lives in its own volume: it does
+of the product runs, with one exception for the otel stack (see Otel
+below). FalkorDB's data lives in its own volume: it does
 not come from (or go to) the devcontainer's FalkorDB volume, so a
 graph you built in the devcontainer workspace is not here until
 FineCode rebuilds it.
@@ -167,6 +169,35 @@ the same product name again reclaims them. Each product's telemetry
 copy lives at `~/.local/state/finecode-hub-telemetry/<product>/`
 (fixed for good, independent of which install owns the product);
 unregistration deletes it.
+
+## Otel
+
+Each product can run its own otel stack: one `otel-lgtm` container
+(Grafana, Loki, Tempo and Prometheus) and one Jaeger container,
+both defined only by the Hub release's templates. The stack mounts
+only the product's telemetry copy, read-only, and publishes Grafana
+and the Jaeger UI on the host's loopback at engine-chosen ports;
+`finecode-hub status` shows the setting and those URLs, and the
+ports change at each container start. Workspaces reach only
+`otel-lgtm:4317` (OTLP gRPC) and `otel-lgtm:4318` (OTLP HTTP)
+through their forwarder, and nothing else of the stack.
+
+The setting is per product and off by default:
+
+- `finecode-hub otel on [PRODUCT]` turns it on and starts nothing.
+  While it is on, a services start and every workspace start start
+  the stack when it is not running; a workspace already running
+  reaches it without a restart.
+- `finecode-hub otel off [PRODUCT]` turns it off and stops nothing;
+  the stored telemetry is kept. While it is off, nothing starts the
+  stack, and `finecode-hub services stop <product> --service otel
+  --service jaeger` may stop it even while workspaces run.
+
+Exports to `otel-lgtm` while the stack is off fail contained; they
+do not fail workspace starts. The telemetry copy's WAL stream
+appears once a later release copies it. `docker-compose.otel.yml`
+and `scripts/observability.sh` serve only the devcontainer route,
+not Hub products.
 
 ## API
 

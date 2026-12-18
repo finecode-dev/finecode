@@ -35,6 +35,7 @@ from .products.api import (
     UnregisterResultJson,
 )
 from .products.credential_refs import refs_to_json
+from .products.ops import SetOtelResultJson
 from .products.records import CredentialRef, Source
 from .records import RecordLoaded, read_record
 
@@ -523,6 +524,15 @@ class HubClient:
             product,
             {"supportedHubVersions": specifier},
             timeout=timeout,
+        )
+
+    async def set_otel(
+        self, product: str, on: bool, *, timeout: float | None = None
+    ) -> SetOtelResultJson:
+        """Write one product's otel setting; starts and stops nothing."""
+        result = await self._change("set_otel", product, {"on": on}, timeout=timeout)
+        return typing.cast(
+            SetOtelResultJson, _checked_result(result, "set_otel", ("on", "changed"))
         )
 
     async def move_ownership(

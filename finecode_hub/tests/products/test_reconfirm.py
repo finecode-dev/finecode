@@ -93,8 +93,7 @@ def _definition(primary_url: str, second_url: str, optional: bool = True) -> byt
         "[[repositories]]\n"
         'path = "extensions/second"\n'
         f'url = "{second_url}"\n'
-        f"optional = {'true' if optional else 'false'}\n"
-        + CONTAINER_TABLE
+        f"optional = {'true' if optional else 'false'}\n" + CONTAINER_TABLE
     ).encode()
 
 
@@ -225,6 +224,7 @@ def _allow_release(paths: HubPaths, product: str = "p") -> None:
         registry.products[product] = ProductEntry(
             owner=entry.owner,
             supported_hub_versions=">=0.0",
+            otel_on=False,
             extra=entry.extra,
         )
 

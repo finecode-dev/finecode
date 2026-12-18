@@ -194,3 +194,48 @@ def test_source_text_runs_through_python_c(procs: list[subprocess.Popen[str]]) -
         assert roundtrip(listen, b"via-python-c") == b"via-python-c"
     finally:
         upstream.close()
+
+
+def test_absent_upstream_on_one_route_leaves_the_other_forwarding(
+    procs: list[subprocess.Popen[str]],
+) -> None:
+    """One absent upstream does not stop the other route forwarding."""
+    ports: set[int] = set()
+    while len(ports) < 4:
+        ports.add(free_port())
+    falkor_up, falkor_listen, otel_up, otel_listen = sorted(ports)
+    falkor = EchoUpstream(falkor_up)
+    falkor.start()
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "finecode_hub.boundaries.forwarder_program",
+            f"{falkor_listen}=127.0.0.1:{falkor_up}",
+            f"{otel_listen}=127.0.0.1:{otel_up}",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    procs.append(proc)
+    otel = EchoUpstream(otel_up)
+    try:
+        wait_listening(falkor_listen, proc)
+        wait_listening(otel_listen, proc)
+        assert roundtrip(falkor_listen, b"falkor-bytes") == b"falkor-bytes"
+        otel.start()
+        deadline = time.monotonic() + 10
+        result = b""
+        while time.monotonic() < deadline and result != b"otel-bytes":
+            try:
+                result = roundtrip(otel_listen, b"otel-bytes")
+            except OSError:
+                result = b""
+            if result != b"otel-bytes":
+                time.sleep(0.05)
+        assert result == b"otel-bytes"
+        assert proc.poll() is None
+    finally:
+        falkor.close()
+        otel.close()

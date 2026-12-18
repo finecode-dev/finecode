@@ -18,5 +18,5 @@ prepare = [
   ["sh", ".devcontainer/setup-installations.sh"],
 ]
 start = [
-  ["env", "FINECODE_WM_AUTOSTART=1", "sh", ".devcontainer/start-wm-server.sh"],
+  ["env", "FINECODE_WM_AUTOSTART=1", "FINECODE_OTLP_ENDPOINT=http://otel-lgtm:4317", "sh", ".devcontainer/start-wm-server.sh"],
 ]

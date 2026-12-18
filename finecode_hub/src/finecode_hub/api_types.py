@@ -136,6 +136,7 @@ class ProductView(TypedDict):
     owner: InstallRef
     ownedHere: bool
     supportedHubVersions: NotRequired[str | None]
+    otelOn: NotRequired[bool]
 
 
 class WorkspaceViewWire(TypedDict):
@@ -169,6 +170,7 @@ class ServiceViewWire(TypedDict):
     service: str
     state: str
     container: str | None
+    url: NotRequired[str | None]
 
 
 class Overview(TypedDict):

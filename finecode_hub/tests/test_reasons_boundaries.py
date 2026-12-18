@@ -126,3 +126,17 @@ def test_service_reasons_and_concerns_round_trip() -> None:
         assert parsed is not None, reason
         assert parsed.reason is reason
         assert parsed.concerns == concerns, reason
+
+
+def test_otel_off_reason_round_trips() -> None:
+    """The otel-off refusal survives a wire round trip with its concerns."""
+    refusal = HubRefusal(
+        ReasonName.OTEL_OFF,
+        "finecode-hub otel on finecode",
+        product="finecode",
+        services=["otel"],
+    )
+    parsed = HubRefusal.from_wire(typing.cast(JsonValue, refusal.to_wire()))
+    assert parsed is not None
+    assert parsed.reason is ReasonName.OTEL_OFF
+    assert parsed.concerns == {"product": "finecode", "services": ["otel"]}

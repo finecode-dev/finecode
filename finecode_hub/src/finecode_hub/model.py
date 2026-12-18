@@ -120,6 +120,7 @@ class ProductView:
     owner: InstallRef
     owned_here: bool
     supported_hub_versions: str | None
+    otel_on: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -165,6 +166,7 @@ class ServiceView:
     service: str
     state: str
     container: str | None
+    url: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)

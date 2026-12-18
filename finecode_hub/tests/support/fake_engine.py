@@ -22,6 +22,7 @@ from finecode_hub.boundaries.engine import (
     ImageInfo,
     MountInfo,
     MountKind,
+    PublishedPort,
 )
 from finecode_hub.paths import HubPaths
 
@@ -58,6 +59,10 @@ class FakeEngine:
         self.start_failures: set[str] = set()
         self.start_failures_once: set[str] = set()
         self.engine_made: list[Path] = []
+        self.volumes: set[str] = set()
+        self.copies: list[tuple[str, str, bytes]] = []
+        self._compose_ports: dict[str, list[tuple[int, str, str]]] = {}
+        self._next_host_port = 49152
         self._counter = 0
 
     # -- test helpers ------------------------------------------------------
@@ -205,6 +210,30 @@ class FakeEngine:
                             destination=target,
                         )
                     )
+        declared_volumes = parsed.get("volumes") if isinstance(parsed, dict) else None
+        if isinstance(declared_volumes, dict):
+            for key in declared_volumes:
+                if isinstance(key, str):
+                    self.volumes.add(f"{project.name}_{key}")
+        ports_spec: list[tuple[int, str, str]] = []
+        if isinstance(service, dict):
+            raw_ports = service.get("ports")
+            if isinstance(raw_ports, list):
+                for port_entry in raw_ports:
+                    if not isinstance(port_entry, dict):
+                        continue
+                    target = port_entry.get("target")
+                    host_ip = port_entry.get("host_ip")
+                    protocol = port_entry.get("protocol")
+                    if isinstance(target, int) and isinstance(host_ip, str):
+                        ports_spec.append(
+                            (
+                                target,
+                                protocol if isinstance(protocol, str) else "tcp",
+                                host_ip,
+                            )
+                        )
+        self._compose_ports[container_id] = ports_spec
         self.networks.add(f"{project.name}_default")
         self.containers[container_id] = ContainerInfo(
             id=container_id,
@@ -249,10 +278,24 @@ class FakeEngine:
                 1,
                 f"start failed for project {container.project}",
             )
+        published: list[PublishedPort] = []
+        for private_port, protocol, host_ip in self._compose_ports.get(
+            container_id, []
+        ):
+            published.append(
+                PublishedPort(
+                    private_port=private_port,
+                    protocol=protocol,
+                    host_ip=host_ip,
+                    host_port=self._next_host_port,
+                )
+            )
+            self._next_host_port += 1
         self.containers[container_id] = dataclasses.replace(
             container,
             status=ContainerStatus.RUNNING,
             mounts=self._resolve_tmpfs_mounts(container),
+            published=tuple(published),
         )
 
     def _resolve_tmpfs_mounts(self, container: ContainerInfo) -> tuple[MountInfo, ...]:
@@ -285,6 +328,21 @@ class FakeEngine:
         await self._enter("remove")
         self._log("remove", container_id)
         _ = self.containers.pop(container_id, None)
+
+    @staticmethod
+    def _read_source(source: Path) -> bytes:
+        return source.read_bytes()
+
+    async def copy_in(self, container_id: str, source: Path, destination: str) -> None:
+        await self._enter("copy_in")
+        data = self._read_source(source)
+        self.copies.append((container_id, destination, data))
+        self._log("copy_in", container_id, destination)
+
+    async def remove_volume(self, name: str) -> None:
+        await self._enter("remove_volume")
+        self._log("remove_volume", name)
+        self.volumes.discard(name)
 
     async def remove_network(self, name: str) -> None:
         await self._enter("remove_network")

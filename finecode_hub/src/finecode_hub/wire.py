@@ -417,11 +417,18 @@ def _parse_product_view(data: object) -> model.ProductView:
         if supported_raw is not None and not isinstance(supported_raw, str):
             raise WireError("Bad product: supportedHubVersions is not a string")
         supported = supported_raw
+    otel_on = False
+    if "otelOn" in item:
+        otel_raw = item.get("otelOn")
+        if not isinstance(otel_raw, bool):
+            raise WireError("Bad product: otelOn is not a boolean")
+        otel_on = otel_raw
     return model.ProductView(
         name=name,
         owner=owner,
         owned_here=owned_here,
         supported_hub_versions=supported,
+        otel_on=otel_on,
     )
 
 
@@ -590,11 +597,15 @@ def _parse_service_view(entry: object) -> model.ServiceView:
     container = entry.get("container")
     if container is not None and not isinstance(container, str):
         raise WireError("Bad service view: container is not a string")
+    url = entry.get("url")
+    if url is not None and not isinstance(url, str):
+        raise WireError("Bad service view: url is not a string")
     return model.ServiceView(
         product=_require_str(entry.get("product"), "product"),
         service=_require_str(entry.get("service"), "service"),
         state=_require_str(entry.get("state"), "state"),
         container=container,
+        url=url,
     )
 
 
@@ -691,6 +702,7 @@ def overview_to_wire(value: model.Overview) -> Overview:
             "name": entry.name,
             "owner": _install_ref_to_wire(entry.owner),
             "ownedHere": entry.owned_here,
+            "otelOn": entry.otel_on,
         }
         if entry.owned_here:
             view["supportedHubVersions"] = entry.supported_hub_versions
@@ -724,15 +736,17 @@ def overview_to_wire(value: model.Overview) -> Overview:
         }
         for item in value.made_paths
     ]
-    service_views: list[ServiceViewWire] = [
-        {
+    service_views: list[ServiceViewWire] = []
+    for item in value.services:
+        service_view: ServiceViewWire = {
             "product": item.product,
             "service": item.service,
             "state": item.state,
             "container": item.container,
         }
-        for item in value.services
-    ]
+        if item.url is not None:
+            service_view["url"] = item.url
+        service_views.append(service_view)
     return {
         "install": _install_ref_to_wire(value.install),
         "release": value.release,

@@ -294,6 +294,7 @@ class Engine:
                 supported_hub_versions=record.supported_hub_versions
                 if owned_here
                 else None,
+                otel_on=record.otel_on,
             )
             products.append(view)
         operation_states: list[model.OperationState] = []
@@ -488,12 +489,24 @@ class Engine:
                     )
                 else:
                     state = combine_states([state_of(c.status) for c in matches])
+                    url: str | None = None
+                    if (
+                        state is BoundaryState.RUNNING
+                        and template.published_port is not None
+                    ):
+                        for published in matches[0].published:
+                            if published.private_port == template.published_port:
+                                url = (
+                                    f"http://{published.host_ip}:{published.host_port}"
+                                )
+                                break
                     service_views.append(
                         model.ServiceView(
                             product=product_name,
                             service=template.service.value,
                             state=state.value,
                             container=matches[0].id,
+                            url=url,
                         )
                     )
             service_views.extend(

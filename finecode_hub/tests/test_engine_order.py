@@ -332,6 +332,7 @@ async def test_release_catalogue_is_own_code_and_loads_no_extension(
         "reconfirm_product",
         "set_credentials",
         "record_supported_range",
+        "set_otel",
         "unregister_product",
         "move_ownership",
         "propose_layout",
@@ -372,6 +373,7 @@ async def test_release_catalogue_is_own_code_and_loads_no_extension(
         "reconfirm_product",
         "set_credentials",
         "record_supported_range",
+        "set_otel",
         "unregister_product",
         "move_ownership",
         "propose_layout",
@@ -402,6 +404,7 @@ async def test_workspace_config_naming_an_operation_has_no_effect(
         "reconfirm_product",
         "set_credentials",
         "record_supported_range",
+        "set_otel",
         "unregister_product",
         "move_ownership",
         "propose_layout",
@@ -431,7 +434,7 @@ async def test_overview_lists_owner_only_for_foreign_products(
     products = {view["name"]: view for view in _result(status)["products"]}
     assert products["p1"]["supportedHubVersions"] == ">=0.1"
     assert products["p1"]["ownedHere"] is True
-    assert set(products["p2"]) == {"name", "owner", "ownedHere"}
+    assert set(products["p2"]) == {"name", "owner", "ownedHere", "otelOn"}
     assert products["p2"]["ownedHere"] is False
     assert products["p2"]["owner"]["socket"] == "/other/sock"
     assert products["p2"]["owner"]["command"] == "/other/bin/finecode-hub"

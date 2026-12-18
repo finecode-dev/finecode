@@ -22,12 +22,15 @@ from finecode_hub.records import (
     MAX_RECORD_BYTES,
     OperationEntry,
     ProductEntry,
+    RecordDamaged,
     RecordLoaded,
     RecordMissing,
     RecordUnreadable,
     StateLock,
     UnreadableCause,
+    parse_registry,
     read_record,
+    registry_to_json,
     update_operations,
     update_registry,
     write_record_atomic,
@@ -269,7 +272,7 @@ def test_unknown_fields_survive_rewrite(tmp_path: Path) -> None:
 
     def change_registry(registry: typing.Any) -> None:
         registry.products["p2"] = ProductEntry(
-            owner="i1", supported_hub_versions=None, extra={}
+            owner="i1", supported_hub_versions=None, otel_on=False, extra={}
         )
 
     def change_operations(operations: typing.Any) -> None:
@@ -649,7 +652,7 @@ def test_update_registry_keeps_unknown_keys(tmp_path: Path) -> None:
 
     def _add(registry: typing.Any) -> None:
         registry.products["p2"] = ProductEntry(
-            owner="i1", supported_hub_versions=None, extra={}
+            owner="i1", supported_hub_versions=None, otel_on=False, extra={}
         )
 
     with StateLock(paths).hold():
@@ -659,3 +662,39 @@ def test_update_registry_keeps_unknown_keys(tmp_path: Path) -> None:
     assert data["installs"]["i1"]["future_install_key"] == 1
     assert data["products"]["p1"]["future_product_key"] == 2
     assert data["products"]["p2"]["owner"] == "i1"
+
+
+def test_product_entry_otel_on_parses_absent_bool_and_refuses_other() -> None:
+    """`otel_on` defaults off, round-trips only when on, and refuses non-bools.
+
+    A product registered before the setting existed must read as off, and
+    a hand-edited non-boolean must make the registry unreadable rather
+    than silently parse as something else.
+    """
+    base: dict[str, typing.Any] = {
+        "format": 1,
+        "installs": {},
+        "products": {"p": {"owner": "i1"}},
+    }
+    absent = parse_registry(typing.cast(JsonObject, base))
+    assert absent.products["p"].otel_on is False
+    absent_doc: typing.Any = registry_to_json(absent)
+    assert "otel_on" not in absent_doc["products"]["p"]
+
+    on_raw: dict[str, typing.Any] = {
+        "format": 1,
+        "installs": {},
+        "products": {"p": {"owner": "i1", "otel_on": True}},
+    }
+    on = parse_registry(typing.cast(JsonObject, on_raw))
+    assert on.products["p"].otel_on is True
+    on_doc: typing.Any = registry_to_json(on)
+    assert on_doc["products"]["p"]["otel_on"] is True
+
+    bad_raw: dict[str, typing.Any] = {
+        "format": 1,
+        "installs": {},
+        "products": {"p": {"owner": "i1", "otel_on": "yes"}},
+    }
+    with pytest.raises(RecordDamaged):
+        _ = parse_registry(typing.cast(JsonObject, bad_raw))

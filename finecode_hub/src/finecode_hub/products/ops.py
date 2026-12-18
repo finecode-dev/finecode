@@ -6,6 +6,7 @@ import os
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TypedDict
 
 import psutil  # type: ignore[import-untyped]
 from finecode_jsonrpc import JsonObject
@@ -20,7 +21,7 @@ from finecode_hub.boundaries.engine import (
 )
 from finecode_hub.boundaries.observe import BoundaryState, observe, state_of
 from finecode_hub.boundaries.records import WorkspaceRecord, list_workspace_records
-from finecode_hub.boundaries.services import observe_services
+from finecode_hub.boundaries.services import ProductServices, observe_services
 from finecode_hub.boundaries.telemetry import delete_retired, retire_copy
 from finecode_hub.engine import OperationContext, OperationSpec
 from finecode_hub.errors import Concerns, HubRefusal, ReasonName
@@ -52,6 +53,15 @@ from finecode_hub.records import (
     read_registry,
     update_registry,
 )
+
+
+class SetOtelParamsJson(TypedDict):
+    on: bool
+
+
+class SetOtelResultJson(TypedDict):
+    on: bool
+    changed: bool
 
 
 def _never_clear(_state: model.OperationState) -> bool:
@@ -251,6 +261,7 @@ def record_supported_range_spec(paths: HubPaths) -> OperationSpec:
                 registry.products[product] = ProductEntry(
                     owner=entry.owner,
                     supported_hub_versions=specifier,
+                    otel_on=entry.otel_on,
                     extra=entry.extra,
                 )
 
@@ -266,6 +277,54 @@ def record_supported_range_spec(paths: HubPaths) -> OperationSpec:
         requires_registered_product=True,
         exempt_from_ownership=False,
         allowed_outside_version_range=True,
+        initial_workspace_exclusion=True,
+        run=run,
+    )
+
+
+def set_otel_spec(paths: HubPaths) -> OperationSpec:
+    """The otel setting product operation: writes the registry entry only."""
+
+    async def run(context: OperationContext, params: JsonObject) -> JsonObject:
+        raw_on = params.get("on") if isinstance(params, dict) else None
+        if not isinstance(raw_on, bool):
+            raise HubRefusal(
+                ReasonName.INVALID_REQUEST,
+                "The otel setting needs a boolean 'on'",
+                operation="set_otel",
+                key="on",
+            )
+        on = raw_on
+        product = context.target.product
+        assert product is not None
+        with StateLock(paths).hold():
+
+            def _set(registry: Registry) -> bool:
+                entry = registry.products.get(product)
+                if entry is None:
+                    raise _unknown_product("set_otel", product)
+                changed = entry.otel_on != on
+                registry.products[product] = ProductEntry(
+                    owner=entry.owner,
+                    supported_hub_versions=entry.supported_hub_versions,
+                    otel_on=on,
+                    extra=entry.extra,
+                )
+                return changed
+
+            changed = update_registry(paths.registry_path, _set)
+        result: SetOtelResultJson = {"on": on, "changed": changed}
+        return wire.as_json(result)
+
+    return OperationSpec(
+        name="set_otel",
+        scope=OperationScope.PRODUCT,
+        time_bound_s=60.0,
+        if_server_dies=IfServerDies.DISCARDED,
+        may_clear=_never_clear,
+        requires_registered_product=True,
+        exempt_from_ownership=False,
+        allowed_outside_version_range=False,
         initial_workspace_exclusion=True,
         run=run,
     )
@@ -287,6 +346,7 @@ def move_ownership_spec(paths: HubPaths) -> OperationSpec:
                 registry.products[product] = ProductEntry(
                     owner=paths.install.id,
                     supported_hub_versions=entry.supported_hub_versions,
+                    otel_on=entry.otel_on,
                     extra=entry.extra,
                 )
 
@@ -385,7 +445,11 @@ def _deletable_dir(path: Path) -> bool:
     return True
 
 
-def unregister_product_spec(paths: HubPaths, engine: ContainerEngine) -> OperationSpec:
+def unregister_product_spec(
+    paths: HubPaths,
+    engine: ContainerEngine,
+    services: ProductServices | None = None,
+) -> OperationSpec:
     """The unregistration product operation: refuse, commit, then delete."""
 
     async def run(context: OperationContext, params: JsonObject) -> JsonObject:
@@ -429,6 +493,7 @@ def unregister_product_spec(paths: HubPaths, engine: ContainerEngine) -> Operati
                     product=product,
                     workspaces=blockers,
                 )
+        engine_listed = False
         try:
             containers = await engine.list_containers()
         except EngineAbsent:
@@ -440,6 +505,7 @@ def unregister_product_spec(paths: HubPaths, engine: ContainerEngine) -> Operati
                 product=product,
             ) from exc
         else:
+            engine_listed = True
             services_obs = observe_services(containers, product)
             running_services = [
                 item
@@ -482,6 +548,12 @@ def unregister_product_spec(paths: HubPaths, engine: ContainerEngine) -> Operati
                     product=product,
                     workspaces=running_forwarder_workspaces,
                 )
+        stack_removed: tuple[str, ...] = ()
+        if engine_listed:
+            stack_services = (
+                services if services is not None else ProductServices(paths, engine)
+            )
+            stack_removed = await stack_services.remove_stopped_otel_stack(product)
         retired_copy: Path | None = None
         with StateLock(paths).hold():
             registry = read_registry(paths.registry_path)
@@ -513,7 +585,7 @@ def unregister_product_spec(paths: HubPaths, engine: ContainerEngine) -> Operati
 
             update_registry(paths.registry_path, _pop)
             retired_copy = retire_copy(paths, product, context.operation_id)
-        removed: list[str] = []
+        removed: list[str] = ["otel-stack"] if stack_removed else []
         if record_gone:
             delete_product_data(paths, product)
             removed.append("product-record")

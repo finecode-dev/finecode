@@ -30,6 +30,7 @@ from .engine import (
     ImageInfo,
     MountInfo,
     MountKind,
+    PublishedPort,
 )
 
 _WHOLE_LIMIT = 16 * 1024 * 1024
@@ -192,6 +193,62 @@ class DockerEngine:
                     destination=destination,
                 )
             )
+        published: list[PublishedPort] = []
+        network_settings = entry.get("NetworkSettings")
+        raw_ports: object = None
+        if isinstance(network_settings, dict):
+            raw_ports = network_settings.get("Ports")
+        if raw_ports is not None:
+            if not isinstance(raw_ports, dict):
+                raise EngineUnavailable(
+                    "inconsistent answer: container ports are malformed"
+                )
+            for key in sorted(raw_ports):
+                bindings = raw_ports[key]
+                if bindings is None:
+                    # Trap: `docker inspect` reports a port the image EXPOSEs but
+                    # nobody published as `"6379/tcp": null`, not `[]`. Refusing it
+                    # made every service container unobservable on a real engine;
+                    # fake-engine tests never produce it.
+                    continue
+                if not isinstance(bindings, list):
+                    raise EngineUnavailable(
+                        "inconsistent answer: container ports are malformed"
+                    )
+                port_text, _, protocol = key.partition("/")
+                try:
+                    private_port = int(port_text)
+                except ValueError as exc:
+                    raise EngineUnavailable(
+                        "inconsistent answer: container ports are malformed"
+                    ) from exc
+                for binding in bindings:
+                    if not isinstance(binding, dict):
+                        raise EngineUnavailable(
+                            "inconsistent answer: container ports are malformed"
+                        )
+                    host_ip = binding.get("HostIp")
+                    host_port_value = binding.get("HostPort")
+                    if not isinstance(host_ip, str) or not isinstance(
+                        host_port_value, str
+                    ):
+                        raise EngineUnavailable(
+                            "inconsistent answer: container ports are malformed"
+                        )
+                    try:
+                        host_port = int(host_port_value)
+                    except ValueError as exc:
+                        raise EngineUnavailable(
+                            "inconsistent answer: container ports are malformed"
+                        ) from exc
+                    published.append(
+                        PublishedPort(
+                            private_port=private_port,
+                            protocol=protocol or "tcp",
+                            host_ip=host_ip,
+                            host_port=host_port,
+                        )
+                    )
         clean_name = name.removeprefix("/")
         return ContainerInfo(
             id=ident,
@@ -201,6 +258,7 @@ class DockerEngine:
             mounts=tuple(mounts),
             image_id=image_id,
             hub_labels=hub_labels,
+            published=tuple(published),
         )
 
     async def list_containers(self) -> tuple[ContainerInfo, ...]:
@@ -333,10 +391,34 @@ class DockerEngine:
 
     async def stop(self, container_id: str, grace_s: float) -> None:
         grace = str(int(grace_s)) if float(grace_s).is_integer() else str(grace_s)
-        _ = await self._run_checked(("stop", "-t", grace, container_id))
+        # Trap: a container that ignores SIGTERM (otel-lgtm) uses the whole grace
+        # before Docker kills it, so a bound equal to the grace reports a stop
+        # that is working as failed. The bound adds the ordinary call bound.
+        _ = await self._run_checked(
+            ("stop", "-t", grace, container_id),
+            bound_s=float(grace_s) + self._call_bound_s,
+        )
 
     async def remove(self, container_id: str) -> None:
         _ = await self._run_checked(("rm", container_id))
+
+    async def copy_in(self, container_id: str, source: Path, destination: str) -> None:
+        _ = await self._run_checked(
+            ("cp", str(source), f"{container_id}:{destination}")
+        )
+
+    async def remove_volume(self, name: str) -> None:
+        result = await self._run(("volume", "rm", name), bound_s=self._call_bound_s)
+        if result.exit_status == 0:
+            return
+        text = (result.stdout + result.stderr_tail).decode("utf-8", "replace")
+        if "no such volume" in text:
+            return
+        raise EngineCommandFailed(
+            self._argv(("volume", "rm", name)),
+            result.exit_status,
+            decode_tail(result.stderr_tail),
+        )
 
     async def remove_network(self, name: str) -> None:
         result = await self._run(("network", "rm", name), bound_s=self._call_bound_s)
