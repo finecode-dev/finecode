@@ -9,7 +9,8 @@ dependencies = [
   "finecode_jsonrpc>=0.1.2,<0.2",
   "loguru==0.7.*",
   "packaging>=24",
-  "psutil==7.2.*"
+  "psutil==7.2.*",
+  "tomli-w~=1.2"
 ]
 
 [project.scripts]

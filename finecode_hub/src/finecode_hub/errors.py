@@ -75,6 +75,8 @@ class ReasonName(enum.StrEnum):
     OTEL_OFF = "otel-off"
     UNKNOWN_SERVICE = "unknown-service"
     SERVICE_RUNNING = "service-running"
+    FILE_UNSUPPLIED = "file-unsupplied"
+    TEMPLATES_HOST_DIR_UNUSABLE = "templates-host-dir-unusable"
     REMOTE_MIGRATION_REFUSED = "remote-migration-refused"
     REMOTE_MIGRATION_UNFINISHED = "remote-migration-unfinished"
 
@@ -119,6 +121,8 @@ class Concerns(TypedDict, total=False):
     workspaces: list[str]
     service: str
     services: list[str]
+    fileList: str
+    root: str
 
 
 class Refusal(TypedDict):
@@ -247,6 +251,10 @@ def _check_concerns(raw: dict[str, JsonValue]) -> Concerns:
         concerns["workspaces"] = typing.cast(list[str], list(workspaces))
     if isinstance(value := raw.get("service"), str):
         concerns["service"] = value
+    if isinstance(value := raw.get("fileList"), str):
+        concerns["fileList"] = value
+    if isinstance(value := raw.get("root"), str):
+        concerns["root"] = value
     services_concern = raw.get("services")
     if isinstance(services_concern, list) and all(
         isinstance(item, str) for item in services_concern

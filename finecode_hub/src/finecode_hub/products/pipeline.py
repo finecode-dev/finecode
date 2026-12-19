@@ -15,6 +15,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from finecode_hub.boundaries import targets
+from finecode_hub.create.roots import ProtectedPaths
+from finecode_hub.create.supply import supply_layer
 from finecode_hub.errors import HubRefusal, ReasonName
 from finecode_hub.gitsafe.credentials import GitCredential
 from finecode_hub.gitsafe.errors import GitSafetyError
@@ -52,7 +54,7 @@ from finecode_hub.products.layout import (
 )
 from finecode_hub.products.proposals import query_budget, sweep_proposals
 from finecode_hub.products.reader import (
-    check_templates_exist,
+    check_template_dirs,
     read_file_at_commit,
     read_host_file,
 )
@@ -319,11 +321,14 @@ async def fetch_product(
                 raise _stale(named_url.text, tip, "definition-changed")
     definition = parse_definition(definition_bytes)
     await asyncio.to_thread(
-        check_templates_exist,
+        check_template_dirs,
         primary_dir,
         confirmed.commit,
         definition.templates,
         budget=budget,
+    )
+    await asyncio.to_thread(
+        _supply_and_pin, paths, confirmed, primary_dir, definition, budget
     )
 
     seen: set[str] = set()
@@ -344,7 +349,14 @@ async def fetch_product(
             )
         seen.add(key)
         if repo is primary_def:
-            tips = await asyncio.to_thread(_read_tips, primary_dir, budget)
+            # The confirmed-commit pin lives only in the Hub-owned
+            # repository; the staged store holds the fetched refs alone.
+            read_tips = await asyncio.to_thread(_read_tips, primary_dir, budget)
+            tips = {
+                name: oid
+                for name, oid in read_tips.items()
+                if not name.startswith(b"refs/finecode-hub/")
+            }
             fetched.append(
                 FetchedRepository(
                     definition=repo,
@@ -687,47 +699,52 @@ def _invalid_templates(message: str, value: str, layout_root: str) -> HubRefusal
     )
 
 
-def _check_templates_host_dir(confirmed: ConfirmedRegistration) -> None:
-    """The templates host directory is an existing directory outside ``<L>``.
+def _supply_and_pin(
+    paths: HubPaths,
+    confirmed: ConfirmedRegistration,
+    primary_dir: Path,
+    definition: ProductDefinition,
+    budget: Budget,
+) -> None:
+    """Supply-check the personal layer and pin the confirmed commit."""
+    try:
+        mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+    except OSError:
+        mountinfo = ""
+    _ = supply_layer(
+        definition,
+        host_dir=Path(confirmed.templates_host_dir)
+        if confirmed.templates_host_dir is not None
+        else None,
+        primary_repo=primary_dir,
+        commit=confirmed.commit,
+        protected=ProtectedPaths(
+            layout_root=Path(confirmed.layout_root),
+            state_dir=paths.state_dir,
+            endpoints_root=paths.endpoints_root,
+        ),
+        mountinfo=mountinfo,
+        budget=budget,
+    )
+    ref = f"refs/finecode-hub/confirmed/{confirmed.commit}".encode()
+    oid = ObjectId(bytes.fromhex(confirmed.commit))
+    current = _read_tips(primary_dir, budget).get(ref)
+    if current != oid:
+        StoreWriter(primary_dir).update_ref(ref, oid, expected=current)
 
-    It is recorded only in the product record; nothing is ever written
-    under it or copied from it here.
+
+def _check_templates_host_dir(confirmed: ConfirmedRegistration) -> None:
+    """Only an empty or non-absolute host directory is refused here.
+
+    Every other host-directory check runs in ``fetch_product`` through
+    the supply check, which names the new reason.
     """
     value = confirmed.templates_host_dir
     if value is None:
         return
-    candidate = Path(value)
-    if value == "" or not candidate.is_absolute():
+    if value == "" or not Path(value).is_absolute():
         raise _invalid_templates(
             f"Templates host directory is not an absolute path: {value!r}",
-            value,
-            confirmed.layout_root,
-        )
-    try:
-        entry = os.lstat(candidate)
-    except FileNotFoundError as exc:
-        raise _invalid_templates(
-            f"Templates host directory is missing: {value}",
-            value,
-            confirmed.layout_root,
-        ) from exc
-    except OSError as exc:
-        raise _invalid_templates(
-            f"Templates host directory cannot be read: {value} ({exc})",
-            value,
-            confirmed.layout_root,
-        ) from exc
-    if stat.S_ISLNK(entry.st_mode) or not stat.S_ISDIR(entry.st_mode):
-        raise _invalid_templates(
-            f"Templates host directory is not a directory: {value}",
-            value,
-            confirmed.layout_root,
-        )
-    layout_real = Path(os.path.realpath(confirmed.layout_root))
-    candidate_real = Path(os.path.realpath(candidate))
-    if candidate_real == layout_real or layout_real in candidate_real.parents:
-        raise _invalid_templates(
-            f"Templates host directory lies inside the layout root: {value}",
             value,
             confirmed.layout_root,
         )

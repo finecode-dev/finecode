@@ -28,3 +28,10 @@ site/
 /issues/
 
 .agents/
+
+# Published placeholder templates for new workspaces (tracked on purpose)
+!/templates/personal/source/.env
+!/templates/personal/source/finecode-user.toml
+!/templates/personal/source/finecode-workspace-user.toml
+!/templates/personal/home/.claude/
+!/templates/personal/home/.claude/settings.json

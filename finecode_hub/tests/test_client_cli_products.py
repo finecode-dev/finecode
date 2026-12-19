@@ -279,6 +279,8 @@ async def test_cli_register_confirms_by_prompt_or_digest_and_refuses_without_eit
             assert record.commit
 
             other_layout = tmp_path / "layout-prompt"
+            templates_host = tmp_path / "templates-host"
+            templates_host.mkdir()
             monkeypatch.setattr(sys, "stdin", _TtyInput("y\n"))
             with contextlib.redirect_stdout(io.StringIO()):
                 prompt_code = await _cli_main(
@@ -291,7 +293,7 @@ async def test_cli_register_confirms_by_prompt_or_digest_and_refuses_without_eit
                         str(other_layout),
                         *forge_fixture.flags,
                         "--templates-dir",
-                        str(tmp_path),
+                        str(templates_host),
                     ],
                     paths,
                     server_command,
@@ -831,3 +833,41 @@ def test_proposal_shows_image_user_capabilities_and_each_command(
     assert "capability: SYS_PTRACE" in out
     assert "prepare: sh 'a b'" in out
     assert "start: run now" in out
+
+
+def test_proposal_human_output_names_each_listed_file_and_template(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The human proposal names each personal file, home file and template."""
+    proposal: products_api.ProposalJson = {
+        "source": {"kind": "host-file", "path": "/p.toml", "ref": None},
+        "commit": "c" * 40,
+        "definition": {
+            "format": 1,
+            "repositories": [
+                {"path": ".", "url": "git@example.com:a/b.git", "optional": False}
+            ],
+            "personal_files": [".env"],
+            "home_files": [".claude/settings.json"],
+            "templates": ["templates/personal"],
+            "setup": [],
+            "unknownKeys": [],
+            "container": {
+                "image": "img:1",
+                "user": None,
+                "capabilities": [],
+                "prepare": [],
+                "start": [],
+            },
+        },
+        "definitionDigest": "d" * 64,
+        "unknownKeys": [],
+        "credentials": [],
+        "existingStores": [],
+        "layoutRootExists": False,
+    }
+    cli._print_proposal_human(proposal)
+    out = capsys.readouterr().out
+    assert "personal file: .env" in out
+    assert "home file: .claude/settings.json" in out
+    assert "template: templates/personal" in out

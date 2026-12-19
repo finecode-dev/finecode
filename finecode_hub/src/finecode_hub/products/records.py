@@ -102,6 +102,7 @@ class DefinitionJson(TypedDict):
     format: int
     repositories: list[RepositoryJson]
     personal_files: list[str]
+    home_files: typing.NotRequired[list[str]]
     templates: list[str]
     setup: list[list[str]]
     unknownKeys: list[str]
@@ -361,8 +362,13 @@ def _definition_from_json(raw: object) -> ProductDefinition:
     ):
         raise _Damaged("definition unknownKeys is not a list of strings")
     personal = raw.get("personal_files", [])
+    home = raw.get("home_files", [])
     templates = raw.get("templates", [])
-    if not isinstance(personal, list) or not isinstance(templates, list):
+    if (
+        not isinstance(personal, list)
+        or not isinstance(home, list)
+        or not isinstance(templates, list)
+    ):
         raise _Damaged("definition file lists are not lists")
     setup = raw.get("setup", [])
     if not isinstance(setup, list):
@@ -383,6 +389,7 @@ def _definition_from_json(raw: object) -> ProductDefinition:
         personal_files=tuple(
             _require_path(entry, "personal file") for entry in personal
         ),
+        home_files=tuple(_require_path(entry, "home file") for entry in home),
         templates=tuple(_require_path(entry, "template") for entry in templates),
         setup=tuple(tuple(command) for command in setup),
         unknown_keys=tuple(unknown),
@@ -536,6 +543,7 @@ def _definition_to_json_record(definition: ProductDefinition) -> DefinitionJson:
             for repo in definition.repositories
         ],
         "personal_files": [entry.as_posix() for entry in definition.personal_files],
+        "home_files": [entry.as_posix() for entry in definition.home_files],
         "templates": [entry.as_posix() for entry in definition.templates],
         "setup": [list(command) for command in definition.setup],
         "unknownKeys": list(definition.unknown_keys),

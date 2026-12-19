@@ -293,6 +293,7 @@ def _definition_to_json(definition: ProductDefinition) -> DefinitionJson:
             for repo in definition.repositories
         ],
         "personal_files": [entry.as_posix() for entry in definition.personal_files],
+        "home_files": [entry.as_posix() for entry in definition.home_files],
         "templates": [entry.as_posix() for entry in definition.templates],
         "setup": [list(command) for command in definition.setup],
         "unknownKeys": list(definition.unknown_keys),

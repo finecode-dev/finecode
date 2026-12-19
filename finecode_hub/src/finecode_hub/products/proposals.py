@@ -49,7 +49,7 @@ from finecode_hub.products.definition import (
 from finecode_hub.products.layout import check_layout_root, existing_store_state
 from finecode_hub.products.reader import (
     MAX_DEFINITION_BYTES,
-    check_templates_exist,
+    check_template_dirs,
     read_file_at_commit,
     read_host_file,
 )
@@ -256,7 +256,7 @@ async def propose_registration(
             definition = parse_definition(definition_bytes)
             _check_primary_url(_primary_url(definition).text, url.text)
             await asyncio.to_thread(
-                check_templates_exist,
+                check_template_dirs,
                 repo_dir,
                 commit,
                 definition.templates,

@@ -8,7 +8,9 @@ over the bound is ``definition-invalid``. Nothing of the repository runs.
 
 from __future__ import annotations
 
+import enum
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from finecode_hub.errors import HubRefusal, ReasonName
@@ -26,6 +28,28 @@ from finecode_hub.gitsafe.objects import (
 from finecode_hub.gitsafe.repository import BareRepository, open_bare
 
 MAX_DEFINITION_BYTES = 1024 * 1024
+
+
+class UnsuppliedCause(enum.StrEnum):
+    NO_ROOT = "no-root"
+    SYMLINK = "symlink"
+    NOT_REGULAR = "not-regular-file"
+    UNREADABLE = "unreadable"
+    TOO_LARGE = "too-large"
+    NOT_MERGEABLE = "not-mergeable"
+
+
+class PublishedEntryKind(enum.Enum):
+    ABSENT = enum.auto()
+    FILE = enum.auto()
+    UNSUPPLIED = enum.auto()
+
+
+@dataclass(frozen=True)
+class PublishedEntry:
+    kind: PublishedEntryKind
+    data: bytes | None = None
+    cause: UnsuppliedCause | None = None
 
 
 def read_host_file(path: Path, budget: Budget) -> bytes:
@@ -202,18 +226,18 @@ def read_file_at_commit(
     return data
 
 
-def check_templates_exist(
+def check_template_dirs(
     repository: Path,
     commit: str,
     templates: Sequence[PurePosixPath],
     *,
     budget: Budget | None = None,
 ) -> None:
-    """Check every template is a file or directory at the commit.
+    """Check every template is a directory tree at the commit.
 
-    A template the commit does not carry, or that is a symlink or
-    gitlink, is ``definition-invalid`` with key ``templates`` naming it.
-    Nothing is listed beyond the check and nothing is copied.
+    A template the commit does not carry as a tree, or that is a file,
+    symlink or gitlink, is ``definition-invalid`` with key ``templates``
+    naming it. Nothing is listed beyond the check and nothing is copied.
     """
     try:
         opened = _open(repository, MAX_DEFINITION_BYTES, budget)
@@ -245,15 +269,117 @@ def check_templates_exist(
                 kind = "symlink" if mode == FileMode.SYMLINK else "gitlink"
                 raise _invalid(
                     "templates",
-                    f"Template is a {kind}, not a file or directory: {template}",
+                    f"Template is a {kind}, not a directory: {template}",
                 )
-            if mode not in (
-                FileMode.TREE,
-                FileMode.REGULAR,
-                FileMode.EXECUTABLE,
-            ):
+            if mode != FileMode.TREE:
                 raise _invalid(
                     "templates",
-                    f"Template is a {mode.name.lower()}, "
-                    f"not a file or directory: {template}",
+                    f"Template is a {mode.name.lower()}, not a directory: {template}",
                 )
+
+
+def _propagates(exc: BaseException) -> bool:
+    return isinstance(exc, GitSafetyError) and (
+        exc.cause is ReadRefusalCause.CANCELLED
+        or (
+            exc.cause is ReadRefusalCause.LIMIT_EXCEEDED
+            and exc.detail == "budget exhausted"
+        )
+    )
+
+
+def published_entry(
+    repository: Path,
+    commit: str,
+    template: PurePosixPath,
+    relative: PurePosixPath,
+    *,
+    budget: Budget,
+) -> PublishedEntry:
+    """Read one entry below a published template root at a commit.
+
+    A missing component, or a blob where a directory is expected, is
+    ABSENT (the next root may supply it); a symlink or gitlink at any
+    component, a tree at the path, or an over-bound blob is
+    UNSUPPLIED; a regular or executable blob within the bound is FILE.
+    A commit the repository does not have, or a repository it cannot
+    open, is UNSUPPLIED with UNREADABLE. Cancellation and budget
+    exhaustion propagate.
+    """
+    parts = template.parts + relative.parts
+    if not parts:
+        return PublishedEntry(PublishedEntryKind.ABSENT)
+    try:
+        opened = _open(repository, MAX_DEFINITION_BYTES, budget)
+    except GitSafetyError as exc:
+        if _propagates(exc):
+            raise
+        return PublishedEntry(
+            PublishedEntryKind.UNSUPPLIED, cause=UnsuppliedCause.UNREADABLE
+        )
+    with opened:
+        try:
+            peeled = _commit_at(opened, commit)
+            tree_obj = opened.objects.read(peeled)
+            if tree_obj.kind != ObjectKind.COMMIT:
+                return PublishedEntry(
+                    PublishedEntryKind.UNSUPPLIED, cause=UnsuppliedCause.UNREADABLE
+                )
+            tree = parse_commit(tree_obj.data).tree
+            for part in parts[:-1]:
+                entry = _entry_at(opened, tree, part.encode("utf-8"))
+                if entry is None:
+                    return PublishedEntry(PublishedEntryKind.ABSENT)
+                mode, oid = entry
+                if mode in (FileMode.SYMLINK, FileMode.GITLINK):
+                    return PublishedEntry(
+                        PublishedEntryKind.UNSUPPLIED, cause=UnsuppliedCause.SYMLINK
+                    )
+                if mode != FileMode.TREE:
+                    return PublishedEntry(PublishedEntryKind.ABSENT)
+                tree = oid
+            entry = _entry_at(opened, tree, parts[-1].encode("utf-8"))
+            if entry is None:
+                return PublishedEntry(PublishedEntryKind.ABSENT)
+            mode, oid = entry
+            if mode in (FileMode.SYMLINK, FileMode.GITLINK):
+                return PublishedEntry(
+                    PublishedEntryKind.UNSUPPLIED, cause=UnsuppliedCause.SYMLINK
+                )
+            if mode == FileMode.TREE:
+                return PublishedEntry(
+                    PublishedEntryKind.UNSUPPLIED, cause=UnsuppliedCause.NOT_REGULAR
+                )
+            if mode not in (FileMode.REGULAR, FileMode.EXECUTABLE):
+                return PublishedEntry(
+                    PublishedEntryKind.UNSUPPLIED, cause=UnsuppliedCause.NOT_REGULAR
+                )
+            try:
+                data = opened.objects.read(oid).data
+            except GitSafetyError as exc:
+                if _propagates(exc):
+                    raise
+                if (
+                    exc.cause is ReadRefusalCause.LIMIT_EXCEEDED
+                    and exc.detail.startswith("object exceeds")
+                ):
+                    return PublishedEntry(
+                        PublishedEntryKind.UNSUPPLIED, cause=UnsuppliedCause.TOO_LARGE
+                    )
+                return PublishedEntry(
+                    PublishedEntryKind.UNSUPPLIED, cause=UnsuppliedCause.UNREADABLE
+                )
+            if len(data) > MAX_DEFINITION_BYTES:
+                return PublishedEntry(
+                    PublishedEntryKind.UNSUPPLIED, cause=UnsuppliedCause.TOO_LARGE
+                )
+            return PublishedEntry(PublishedEntryKind.FILE, data=data)
+        except (_Missing, _NotUsable, GitSafetyError) as exc:
+            if _propagates(exc):
+                raise
+            return PublishedEntry(
+                PublishedEntryKind.UNSUPPLIED, cause=UnsuppliedCause.UNREADABLE
+            )
+    return PublishedEntry(
+        PublishedEntryKind.UNSUPPLIED, cause=UnsuppliedCause.UNREADABLE
+    )

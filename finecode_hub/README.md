@@ -81,6 +81,28 @@ Existing wrappers without a Hub record are proposals only (`propose-layout
 NAME --layout-root L` lists them beside today's records) until personal
 files land.
 
+### The templates host directory
+
+A product's `personal_files` and `home_files` are supplied, in order, by
+the host directory named with `--templates-dir` and then by each
+published template directory (`templates`) at the confirmed commit. The
+host directory is laid out like the workspace it feeds:
+
+```text
+<host-dir>/source/<personal file>
+<host-dir>/home/<home file>
+```
+
+The first root that holds an entry supplies the file, byte for byte;
+nothing else in either root is copied, and no other content is
+inspected (except that the two assistant settings files must parse, so
+the Hub can force its managed keys into them — a supplied Codex file is
+rewritten as TOML, which does not keep its comments). Re-confirming
+with a new `--templates-dir`, or with none, records the directory the
+confirmation names. The host directory must be a real directory outside
+the layout root, the state directory and the endpoints root, and hold
+no mount reaching one of them; a refusal names it and the cause.
+
 ## Boundaries
 
 `start [PRODUCT] WORKSPACE`, `stop [PRODUCT] WORKSPACE` and

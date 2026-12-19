@@ -607,8 +607,12 @@ def _print_proposal_human(proposal: products_api.ProposalJson) -> None:
     for repository in proposal["definition"]["repositories"]:
         optional = " (optional)" if repository["optional"] else ""
         print(f"  {repository['path']} {repository['url']}{optional}")
-    if proposal["definition"]["templates"]:
-        print(f"templates: {', '.join(proposal['definition']['templates'])}")
+    for entry in proposal["definition"]["personal_files"]:
+        print(f"personal file: {entry}")
+    for entry in proposal["definition"].get("home_files", []):
+        print(f"home file: {entry}")
+    for entry in proposal["definition"]["templates"]:
+        print(f"template: {entry}")
     for command in proposal["definition"]["setup"]:
         print(f"setup: {' '.join(command)}")
     container = proposal["definition"].get("container")

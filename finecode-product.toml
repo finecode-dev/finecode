@@ -5,6 +5,10 @@ setup = [
   ["sh", ".devcontainer/setup-shell.sh"],
 ]
 
+personal_files = [".env", "finecode-user.toml", "finecode-workspace-user.toml"]
+home_files = [".claude/settings.json", ".codex/config.toml"]
+templates = ["templates/personal"]
+
 [[repositories]]
 path = "."
 url = "git@github.com:finecode-dev/finecode.git"

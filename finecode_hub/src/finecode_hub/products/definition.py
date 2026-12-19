@@ -19,6 +19,20 @@ from finecode_hub.gitsafe.urls import RemoteUrl, UrlRefused, parse_remote_url
 
 SUPPORTED_FORMAT = 1
 
+ISSUES_LINK: Final = PurePosixPath("issues")
+CLAUDE_SETTINGS: Final = PurePosixPath(".claude/settings.json")
+CODEX_CONFIG: Final = PurePosixPath(".codex/config.toml")
+HUB_HOME_DIRS: Final = (PurePosixPath(".pi"), PurePosixPath(".pi/agent"))
+LOGIN_FILES: Final = frozenset(
+    {
+        PurePosixPath(".claude/.credentials.json"),
+        PurePosixPath(".claude.json"),
+        PurePosixPath(".codex/auth.json"),
+        PurePosixPath(".pi/agent/auth.json"),
+    }
+)
+MAX_TEMPLATE_BYTES: Final = 1024 * 1024
+
 
 class Capability(enum.StrEnum):
     """A Linux capability the Hub may grant a product container."""
@@ -60,6 +74,7 @@ class ProductDefinition:
     setup: tuple[tuple[str, ...], ...]
     unknown_keys: tuple[str, ...]
     container: ContainerSettings | None = None
+    home_files: tuple[PurePosixPath, ...] = ()
 
 
 def definition_digest(data: bytes) -> str:
@@ -79,6 +94,104 @@ def _check_relative_path(text: object, key: str) -> PurePosixPath:
     if path.is_absolute() or ".." in path.parts:
         raise _invalid(key, f"Definition path escapes the product: {text!r}")
     return path
+
+
+def _invalid_named(key: str, path_text: str, message: str) -> HubRefusal:
+    return HubRefusal(ReasonName.DEFINITION_INVALID, message, key=key, path=path_text)
+
+
+def _is_above(path: PurePosixPath, other: PurePosixPath) -> bool:
+    return (
+        bool(path.parts)
+        and len(path.parts) < len(other.parts)
+        and other.parts[: len(path.parts)] == path.parts
+    )
+
+
+def _check_listed_path(text: object, key: str) -> PurePosixPath:
+    if not isinstance(text, str) or text == "":
+        raise _invalid_named(
+            key, str(text), f"Definition path is not a relative path: {text!r}"
+        )
+    if text.startswith("/") or any(
+        part in ("", ".", "..", ".git") for part in text.split("/")
+    ):
+        raise _invalid_named(
+            key, text, f"Definition path is not an allowed relative path: {text!r}"
+        )
+    path = PurePosixPath(text)
+    if path.is_absolute():
+        raise _invalid_named(
+            key, text, f"Definition path escapes the product: {text!r}"
+        )
+    return path
+
+
+def _check_file_list(
+    value: object, key: str, repositories: tuple[RepositoryDef, ...], *, home: bool
+) -> tuple[PurePosixPath, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise _invalid(key, f"Definition key {key!r} is not a list")
+    entries = [_check_listed_path(entry, key) for entry in value]
+    seen: set[PurePosixPath] = set()
+    for entry in entries:
+        if entry in seen:
+            raise _invalid_named(
+                key,
+                entry.as_posix(),
+                f"Definition repeats listed path: {entry.as_posix()!r}",
+            )
+        seen.add(entry)
+    for entry in entries:
+        for other in entries:
+            if other is not entry and _is_above(entry, other):
+                raise _invalid_named(
+                    key,
+                    entry.as_posix(),
+                    f"Definition listed path lies above another listed path: {entry.as_posix()!r}",
+                )
+    for entry in entries:
+        text = entry.as_posix()
+        if home:
+            for settings in (CLAUDE_SETTINGS, CODEX_CONFIG):
+                if _is_above(entry, settings) or _is_above(settings, entry):
+                    raise _invalid_named(
+                        key,
+                        text,
+                        f"Definition home file conflicts with a settings file: {text!r}",
+                    )
+            if entry == PurePosixPath(".pi"):
+                raise _invalid_named(
+                    key,
+                    text,
+                    f"Definition home file is the Hub-made directory: {text!r}",
+                )
+            for login in LOGIN_FILES:
+                if entry == login:
+                    raise _invalid_named(
+                        key, text, f"Definition home file is a login file: {text!r}"
+                    )
+        else:
+            for repo in repositories:
+                if entry == repo.path or _is_above(entry, repo.path):
+                    raise _invalid_named(
+                        key,
+                        text,
+                        f"Definition personal file is at or above a repository path: {text!r}",
+                    )
+            if (
+                entry == ISSUES_LINK
+                or _is_above(entry, ISSUES_LINK)
+                or _is_above(ISSUES_LINK, entry)
+            ):
+                raise _invalid_named(
+                    key,
+                    text,
+                    f"Definition personal file conflicts with the issues link: {text!r}",
+                )
+    return tuple(entries)
 
 
 def _check_path_list(value: object, key: str) -> tuple[PurePosixPath, ...]:
@@ -186,6 +299,7 @@ def parse_definition(data: bytes) -> ProductDefinition:
             "format",
             "repositories",
             "personal_files",
+            "home_files",
             "templates",
             "setup",
             "container",
@@ -259,7 +373,15 @@ def parse_definition(data: bytes) -> ProductDefinition:
         seen.add(name)
 
     setup = _check_setup(document.get("setup"))
-    personal_files = _check_path_list(document.get("personal_files"), "personal_files")
+    personal_files = _check_file_list(
+        document.get("personal_files"),
+        "personal_files",
+        tuple(repositories),
+        home=False,
+    )
+    home_files = _check_file_list(
+        document.get("home_files"), "home_files", tuple(repositories), home=True
+    )
     templates = _check_path_list(document.get("templates"), "templates")
     container = _check_container(document.get("container"), unknown)
     return ProductDefinition(
@@ -270,4 +392,5 @@ def parse_definition(data: bytes) -> ProductDefinition:
         setup=setup,
         unknown_keys=tuple(unknown),
         container=container,
+        home_files=home_files,
     )

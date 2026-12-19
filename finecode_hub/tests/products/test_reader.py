@@ -5,11 +5,16 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path, PurePosixPath
 from types import ModuleType
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
 from finecode_hub.errors import HubRefusal, ReasonName
+from finecode_hub.gitsafe.limits import Budget
 from tests.support import forge
+
+if TYPE_CHECKING:
+    from finecode_hub.products.reader import PublishedEntry
 
 
 def _load() -> ModuleType:
@@ -114,11 +119,11 @@ def test_missing_symlink_gitlink_and_oversize_are_refused_naming_the_path(
 def test_missing_template_is_refused_and_present_ones_pass(
     tmp_path: Path,
 ) -> None:
-    """Templates are files or directories of the confirmed commit.
+    """Only directories may be published template roots.
 
-    A template the commit does not carry is refused naming it; a file
-    and a directory template pass, so creation copies only what the
-    confirmed commit published.
+    A template the commit does not carry, or carries as a file, is
+    refused naming it; a directory passes, so creation copies only
+    what the confirmed commit published under a root.
     """
     reader = _load()
     repo = forge.init_repo(tmp_path / "repo")
@@ -133,15 +138,117 @@ def test_missing_template_is_refused_and_present_ones_pass(
     _ = forge.git(repo, "commit", "-q", "-m", "templates")
     commit = forge.git(repo, "rev-parse", "HEAD").decode("utf-8").strip()
 
-    reader.check_templates_exist(
-        repo / ".git",
-        commit,
-        [PurePosixPath("templates/personal"), PurePosixPath("templates/single.toml")],
+    reader.check_template_dirs(
+        repo / ".git", commit, [PurePosixPath("templates/personal")]
     )
-    with pytest.raises(HubRefusal) as exc_info:
-        reader.check_templates_exist(
-            repo / ".git", commit, [PurePosixPath("templates/absent")]
+    for name in ("templates/single.toml", "templates/absent"):
+        with pytest.raises(HubRefusal) as exc_info:
+            reader.check_template_dirs(repo / ".git", commit, [PurePosixPath(name)])
+        assert exc_info.value.reason == ReasonName.DEFINITION_INVALID
+        assert exc_info.value.concerns.get("key") == "templates"
+        assert name in exc_info.value.message
+
+
+def _template_repo(tmp_path: Path) -> tuple[Path, str]:
+    repo = forge.init_repo(tmp_path / "repo")
+    base = repo / "templates" / "personal"
+    _ = (base / "source").mkdir(parents=True)
+    _ = (base / "source" / ".env").write_bytes(b"secret\n")
+    _ = (base / "source" / "link").symlink_to(base / "source" / ".env")
+    _ = (base / "source" / "dir").mkdir()
+    _ = (base / "source" / "dir" / "x").write_bytes(b"x\n")
+    _ = (base / "big").mkdir()
+    _ = (base / "big" / "f").write_bytes(b"x" * (1024 * 1024 + 1))
+    _ = (base / "blobsource").write_bytes(b"blob\n")
+    _ = (base / "linkdir").symlink_to(base / "source")
+    _ = (repo / "templates" / "filetmpl").write_bytes(b"f\n")
+    _ = forge.git(repo, "add", "-A")
+    _ = forge.git(
+        repo,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000",
+        "ab" * 20,
+        "templates/personal/gitsource",
+    )
+    _ = forge.git(repo, "commit", "-q", "-m", "templates")
+    commit = forge.git(repo, "rev-parse", "HEAD").decode("utf-8").strip()
+    return repo, commit
+
+
+def test_template_file_symlink_gitlink_and_missing_are_refused_naming_it(
+    tmp_path: Path,
+) -> None:
+    """A published template root must be a directory at the commit.
+
+    Files, symlinks, gitlinks and missing roots are refused naming
+    the entry, so no root can masquerade as a directory of files.
+    """
+    reader = _load()
+    repo, commit = _template_repo(tmp_path)
+    _ = (repo / "templates" / "linktmpl").symlink_to(repo / "templates" / "personal")
+    _ = forge.git(repo, "add", "-A")
+    _ = forge.git(repo, "commit", "-q", "-m", "link")
+    commit = forge.git(repo, "rev-parse", "HEAD").decode("utf-8").strip()
+    _ = forge.git(
+        repo,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000",
+        "cd" * 20,
+        "templates/gittmpl",
+    )
+    _ = forge.git(repo, "commit", "-q", "-m", "gitlink")
+    commit = forge.git(repo, "rev-parse", "HEAD").decode("utf-8").strip()
+    for name in (
+        "templates/filetmpl",
+        "templates/linktmpl",
+        "templates/gittmpl",
+        "templates/absent",
+    ):
+        with pytest.raises(HubRefusal) as exc_info:
+            reader.check_template_dirs(repo / ".git", commit, [PurePosixPath(name)])
+        assert exc_info.value.reason == ReasonName.DEFINITION_INVALID, name
+        assert exc_info.value.concerns.get("key") == "templates", name
+        assert name in exc_info.value.message, name
+
+
+def test_published_entry_kinds(tmp_path: Path) -> None:
+    """A published root supplies, passes over, or refuses an entry.
+
+    A regular file within the bound is supplied byte for byte; a
+    missing component or a blob in place of a directory passes to the
+    next root; a symlink, gitlink, directory or oversize at or above
+    the path refuses, naming the cause.
+    """
+    reader = _load()
+    repo, commit = _template_repo(tmp_path)
+    template = PurePosixPath("templates/personal")
+    budget = Budget(60.0)
+
+    def entry(relative: str) -> PublishedEntry:
+        return cast(
+            "PublishedEntry",
+            reader.published_entry(
+                repo / ".git", commit, template, PurePosixPath(relative), budget=budget
+            ),
         )
-    assert exc_info.value.reason == ReasonName.DEFINITION_INVALID
-    assert exc_info.value.concerns.get("key") == "templates"
-    assert "templates/absent" in exc_info.value.message
+
+    absent = entry("source/missing")
+    assert absent.kind is reader.PublishedEntryKind.ABSENT
+    assert entry("blobsource/.env").kind is reader.PublishedEntryKind.ABSENT
+    supplied = entry("source/.env")
+    assert supplied.kind is reader.PublishedEntryKind.FILE
+    assert supplied.data == b"secret\n"
+    for relative, cause in (
+        ("source/link", reader.UnsuppliedCause.SYMLINK),
+        ("linkdir/.env", reader.UnsuppliedCause.SYMLINK),
+        ("gitsource/.env", reader.UnsuppliedCause.SYMLINK),
+        ("source/dir", reader.UnsuppliedCause.NOT_REGULAR),
+        ("big/f", reader.UnsuppliedCause.TOO_LARGE),
+    ):
+        got = entry(relative)
+        assert got.kind is reader.PublishedEntryKind.UNSUPPLIED, relative
+        assert got.cause is cause, relative
