@@ -137,7 +137,7 @@ protocol even though the runner never became reachable. (Regression-tested in
     interpreter variant of a matrixed action by sending `actions/run` to that
     variant's env.
   - Options keys (camelCase):
-    - `meta`: `{ "trigger": "user|system|unknown", "devEnv": "ide|cli|ai|git_hook|ci", "orchestrationDepth": int }`
+    - `meta`: `{ "trigger": "user|system|scheduled|unknown", "devEnv": "ide|cli|ai|git_hook|ci", "orchestrationDepth": int }`
       - `orchestrationDepth`: cross-boundary hop counter, defaults to `0`. The ER propagates it unchanged via `RunActionMeta.orchestration_depth`.
     - `partialResultToken`: `int | string` (used to correlate `$/progress`)
     - `resultFormats`: `["json", "string"]` (defaults to `["json"]`)

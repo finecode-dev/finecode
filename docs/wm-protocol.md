@@ -623,7 +623,7 @@ Any valid import path resolving to the same registered action class is accepted
 (e.g. the short alias `"fine_lint.LintAction"` or the canonical
 `"fine_lint.lint_action.LintAction"` both work).
 
-`trigger` values: `"user"`, `"system"`, `"unknown"` (default: `"unknown"`)
+`trigger` values: `"user"`, `"system"`, `"scheduled"`, `"unknown"` (default: `"unknown"`)
 
 `devEnv` values: `"ide"`, `"cli"`, `"ai"`, `"precommit"`, `"ci"` (default: `"cli"`)
 

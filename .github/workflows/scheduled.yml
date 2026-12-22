@@ -1,0 +1,133 @@
+name: Scheduled checks
+
+on:
+  schedule:
+    # Weekly on Mondays at 06:00 UTC.
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DEV_WORKSPACE_PYTHON_VERSION: '3.14'
+
+jobs:
+  audit-scheduled:
+    name: Scheduled audit
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: 'true'
+
+      - name: Determine FineCode log level
+        run: |
+          if [ "${RUNNER_DEBUG:-0}" = "1" ]; then
+            echo "FINECODE_LOG_LEVEL=DEBUG" >> "$GITHUB_ENV"
+          else
+            echo "FINECODE_LOG_LEVEL=INFO" >> "$GITHUB_ENV"
+          fi
+
+      - name: Set up Python ${{ env.DEV_WORKSPACE_PYTHON_VERSION }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.DEV_WORKSPACE_PYTHON_VERSION }}
+
+      - name: Configure uv cache
+        id: uv_env
+        run: |
+          echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
+          echo "generation=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore venvs cache
+        id: venvs_cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            .venvs
+            **/.venvs
+          key: ${{ runner.os }}-venvs-layout2-${{ hashFiles('**/pyproject.toml', '**/preset.toml') }}
+
+      - name: Restore uv cache
+        id: uv_cache
+        if: steps.venvs_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/uv-cache
+          key: uv-${{ steps.uv_env.outputs.generation }}-${{ steps.venvs_cache.outputs.cache-primary-key }}
+          restore-keys: |
+            uv-${{ steps.uv_env.outputs.generation }}-${{ runner.os }}-venvs-
+
+      - name: Install dependencies
+        id: install
+        run: sh scripts/setup-dev-workspace.sh
+
+      # Keep dev_env as `ci` (auto-detected from CI=true) and mark the run with
+      # `--trigger=scheduled`. Add further periodic checks (e.g. lock_dependencies)
+      # as additional steps or separate scheduled jobs using the same flag.
+      - name: Audit code
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          source .venvs/dev_workspace/bin/activate
+          mkdir -p "$RUNNER_TEMP/diagnostics-results"
+          python -m finecode run --log-level="$FINECODE_LOG_LEVEL" --trigger=scheduled --results-file="$RUNNER_TEMP/diagnostics-results/audit_code.json" audit_code
+
+      - name: Upload diagnostics results
+        uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        with:
+          name: scheduled-diagnostics-results-${{ runner.os }}
+          path: ${{ runner.temp }}/diagnostics-results/
+          if-no-files-found: error
+        timeout-minutes: 10
+
+      - name: Save venvs cache
+        if: ${{ always() && steps.install.outcome == 'success' && steps.venvs_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            .venvs
+            **/.venvs
+          key: ${{ steps.venvs_cache.outputs.cache-primary-key }}
+
+      - name: Trim uv cache to reusable entries
+        id: uv_trim
+        if: ${{ always() && steps.install.outcome != 'skipped' && steps.uv_cache.outcome == 'success' }}
+        run: |
+          manifest=".venvs/dev_workspace/cache/wheelhouse/manifest.json"
+          if [ -f "$manifest" ]; then
+            names=$(python -c "import json,sys; print(' '.join(json.load(open(sys.argv[1]))))" "$manifest")
+          else
+            names=$(python -c "import pathlib,sys; sys.path.insert(0,'scripts'); import list_dev_workspace_editables as m; print(' '.join(m.resolve_workspace_packages(pathlib.Path.cwd())))")
+          fi
+          uv cache clean finecode $names
+          uv cache prune
+
+      - name: Save uv cache
+        if: ${{ always() && steps.uv_trim.outcome == 'success' }}
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/uv-cache
+          key: ${{ steps.uv_cache.outputs.cache-primary-key }}
+
+      - name: Upload FineCode logs
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with:
+          name: finecode-logs-scheduled
+          path: |
+            .venvs/*/logs
+            **/.venvs/*/logs
+          if-no-files-found: warn
+          retention-days: 14

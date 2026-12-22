@@ -20,6 +20,7 @@ if typing.TYPE_CHECKING:
 FINECODE_CONFIG_ENV_PREFIX = "FINECODE_CONFIG_"
 FINECODE_SERVICE_CONFIG_ENV_PREFIX = "FINECODE_SERVICE_CONFIG_"
 _VALID_DEV_ENVS = {"ide", "cli", "ai", "ci", "git_hook"}
+_VALID_TRIGGERS = {"user", "system", "scheduled", "unknown"}
 
 
 def _parse_env_bool(name: str, default: bool) -> bool:
@@ -411,6 +412,7 @@ def run(ctx) -> None:
     map_payload_fields: set[str] = set()
     shared_server: bool = False
     dev_env: str = detect_dev_env()
+    trigger: str = "user"
     wal_enabled: bool | None = None
     verbose: bool = False
     interpreter_selectors: list[str] = []
@@ -478,6 +480,16 @@ def run(ctx) -> None:
             if dev_env not in _VALID_DEV_ENVS:
                 click.echo(
                     f"Invalid --dev-env value '{dev_env}'. Valid values: {', '.join(sorted(_VALID_DEV_ENVS))}",
+                    err=True,
+                )
+                sys.exit(1)
+        elif arg == "--trigger" or arg.startswith("--trigger="):
+            trigger = (
+                arg.removeprefix("--trigger=") if arg.startswith("--trigger=") else ""
+            )
+            if trigger not in _VALID_TRIGGERS:
+                click.echo(
+                    f"Invalid --trigger value '{trigger}'. Valid values: {', '.join(sorted(_VALID_TRIGGERS))}",
                     err=True,
                 )
                 sys.exit(1)
@@ -623,6 +635,7 @@ def run(ctx) -> None:
                 own_server=not shared_server,
                 log_level=log_level,
                 dev_env=dev_env,
+                trigger=trigger,
                 wal_enabled=wal_enabled,
                 verbose=verbose,
                 interpreter_selectors=interpreter_selectors,

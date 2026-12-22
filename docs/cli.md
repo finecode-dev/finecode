@@ -64,6 +64,7 @@ python -m finecode run [options] <action> [<action> ...] [payload] [--config.<ke
 | `--no-save-results` | Do not write action results to the cache directory |
 | `--results-file=<path>` | Also write *this run's* results to `<path>`, unmerged, on every exit path, and report the path on stderr. See [Per-run results file](#per-run-results-file) |
 | `--dev-env=<env>` | Override the detected dev environment. One of: `ai`, `ci`, `cli`, `ide`, `git_hook` (default: auto-detected — see [Dev environment detection](#dev-environment-detection)) |
+| `--trigger=<trigger>` | Set what initiated the action run. One of: `scheduled`, `system`, `unknown`, `user` (default: `user` — see [Action trigger and scheduled workflows](#action-trigger-and-scheduled-workflows)) |
 | `--interpreter=<impl>@<version>` | For a matrixed action, restrict execution to the named interpreter(s). Repeatable; a bare version means `cpython`; `all` means the full axis, ignoring `default_interpreters`. |
 | `--resource-usage[=SEC]` | Print one `[resources]` stderr line per interval plus a peaks summary at the end (see [Resource usage in CI](#resource-usage-in-ci)). Accepted range `0 < SEC ≤ 600`; bare flag polls every 15 s. |
 | `--no-resource-usage` | Disable the reporter, including its CI default. |
@@ -370,6 +371,38 @@ python -m finecode run --dev-env=git_hook lint
 ```
 
 Valid values: `ai`, `ci`, `cli`, `ide`, `git_hook`.
+
+## Action trigger and scheduled workflows
+
+FineCode separates *where* a run executes (`RunActionMeta.dev_env`) from *what initiated* it (`RunActionMeta.trigger`):
+
+| Trigger | Meaning |
+|---|---|
+| `user` | Explicitly invoked by a user (default for `python -m finecode run`) |
+| `system` | Initiated automatically by an editor or framework subsystem |
+| `scheduled` | Initiated on a schedule (for example, a cron-driven CI job) |
+| `unknown` | Caller did not specify a trigger |
+
+Scheduled workflows use `--trigger=scheduled` with the existing `dev_env` (normally `ci`, auto-detected from `CI`) and invoke existing actions directly:
+
+- **Not a new `DevEnv`:** a scheduled CI job still runs inside CI, so keeping `dev_env = ci` preserves auto-enabled `--verbose` log streaming, the `ci` bucket in `default_interpreters`, and `workspace_packages_install.ci`.
+- **Not a `precommit`-style wrapper action:** `precommit` exists because git hooks share staged-file discovery state and need a single fixed hook entry point. Scheduled jobs have no shared discovery payload and typically run different actions on different cadences directly from CI.
+
+```yaml
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+jobs:
+  audit-scheduled:
+    runs-on: ubuntu-26.04
+    steps:
+      # ... checkout, Python setup, cache restore, sh scripts/setup-dev-workspace.sh ...
+      - run: python -m finecode run --log-level="$FINECODE_LOG_LEVEL" --trigger=scheduled audit_code
+```
+
+See `.github/workflows/scheduled.yml` for a complete GitHub Actions example.
 
 ---
 
