@@ -185,6 +185,7 @@ class RunResultFormat(enum.Enum):
 class RunActionTrigger(enum.StrEnum):
     USER = "user"
     SYSTEM = "system"
+    SCHEDULED = "scheduled"
     UNKNOWN = "unknown"
 
 

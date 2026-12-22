@@ -779,7 +779,7 @@ Lock files should be committed to the repository. CI should install from them, n
 python -m finecode prepare-envs
 ```
 
-To update lock files, run `lock_dependencies` locally or in a scheduled CI job and commit the result. For multi-platform projects, use a CI matrix to generate lock files on each target platform.
+To update lock files, run `lock_dependencies` locally or in a scheduled CI job with `--trigger=scheduled` (see `.github/workflows/scheduled.yml` for the workflow pattern) and commit the result. For multi-platform projects, use a CI matrix to generate lock files on each target platform.
 
 ## `requires-python`: no upper bound
 

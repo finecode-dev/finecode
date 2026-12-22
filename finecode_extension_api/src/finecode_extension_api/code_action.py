@@ -60,6 +60,7 @@ class CallerRunContextKwargs:
 class RunActionTrigger(enum.StrEnum):
     USER = "user"
     SYSTEM = "system"
+    SCHEDULED = "scheduled"
     UNKNOWN = "unknown"
 
 

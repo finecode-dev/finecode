@@ -129,6 +129,7 @@ async def run_actions(
     own_server: bool = False,
     log_level: str = "INFO",
     dev_env: str = "cli",
+    trigger: str = "user",
     wal_enabled: bool = False,
     verbose: bool = False,
     interpreter_selectors: list[str] | None = None,
@@ -390,7 +391,7 @@ async def run_actions(
                 batch_options = {
                     "concurrently": concurrently,
                     "resultFormats": result_formats,
-                    "trigger": "user",
+                    "trigger": trigger,
                     **selection_options,
                     # Ask the WM to type-safely merge streamed partials per project/action
                     # and return the merged result, so the returned/saved data is complete
